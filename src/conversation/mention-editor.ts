@@ -1,0 +1,224 @@
+type Kind = "folder" | "file" | "session" | "skill";
+type Chip = { token: string; kind: Kind; label: string; title: string };
+type Segment = string | Chip;
+
+export type MentionContext = {
+  sessionTitles: Map<string, string>;
+  skillNames: Set<string>;
+};
+
+// A mention becomes a chip once whitespace follows it, so typing a query stays plain text.
+const MENTION =
+  /(?:^|\s)(@"(?:[^"\\]|\\.)*"|@[^\s@"`]+|#[^\s#]+|\/[\w:-]+)(?=\s)/g;
+
+// Lucide paths; see public/lucide-icon-license.txt.
+const iconPaths = {
+  folder:
+    "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z",
+  file: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M10 9H8M16 13H8M16 17H8",
+  session:
+    "M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2zM18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1",
+  skill:
+    "M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0zM20 3v4M22 5h-4M4 17v2M5 18H3",
+};
+const KIND_NAMES: Record<Kind, string> = {
+  folder: "Folder",
+  file: "File",
+  session: "Session",
+  skill: "Skill",
+};
+
+function pathKey(body: string) {
+  if (!body.startsWith('"')) return body;
+  try {
+    return String(JSON.parse(body));
+  } catch {
+    return null;
+  }
+}
+
+function pathLabels(paths: string[]) {
+  const parts = (path: string) => path.replace(/\/$/, "").split("/");
+  const counts = new Map<string, number>();
+  for (const path of new Set(paths)) {
+    const name = parts(path).at(-1) ?? path;
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return (path: string) => {
+    const segments = parts(path);
+    const name = segments.at(-1) ?? path;
+    return (counts.get(name) ?? 0) > 1 && segments.length > 1
+      ? segments.slice(-2).join("/")
+      : name;
+  };
+}
+
+export function segmentsOf(text: string, context: MentionContext): Segment[] {
+  const found: { start: number; token: string; kind: Kind; key: string }[] = [];
+  for (const match of text.matchAll(MENTION)) {
+    const token = match[1] ?? "";
+    const start = (match.index ?? 0) + match[0].length - token.length;
+    const body = token.slice(1);
+    if (token[0] === "@") {
+      const key = pathKey(body);
+      if (key)
+        found.push({
+          start,
+          token,
+          kind: key.endsWith("/") ? "folder" : "file",
+          key,
+        });
+    } else if (token[0] === "#") {
+      if (context.sessionTitles.has(body))
+        found.push({ start, token, kind: "session", key: body });
+    } else if (context.skillNames.has(body)) {
+      found.push({ start, token, kind: "skill", key: body });
+    }
+  }
+  const pathLabel = pathLabels(
+    found
+      .filter(({ kind }) => kind === "file" || kind === "folder")
+      .map(({ key }) => key),
+  );
+  const segments: Segment[] = [];
+  let at = 0;
+  for (const { start, token, kind, key } of found) {
+    if (start > at) segments.push(text.slice(at, start));
+    const label =
+      kind === "session"
+        ? (context.sessionTitles.get(key) ?? key)
+        : kind === "skill"
+          ? key.replace(/^skill:/, "")
+          : pathLabel(key);
+    const detail = kind === "file" || kind === "folder" ? key : label;
+    segments.push({
+      token,
+      kind,
+      label,
+      title: `${KIND_NAMES[kind]}: ${detail}`,
+    });
+    at = start + token.length;
+  }
+  if (at < text.length) segments.push(text.slice(at));
+  return segments;
+}
+
+function chipIcon(kind: Kind) {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  const path = document.createElementNS(namespace, "path");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "shrink-0 text-muted-foreground");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  path.setAttribute("d", iconPaths[kind]);
+  svg.append(path);
+  return svg;
+}
+
+function chipNode({ token, kind, label, title }: Chip) {
+  const chip = document.createElement("span");
+  chip.contentEditable = "false";
+  chip.dataset.token = token;
+  chip.title = title;
+  chip.setAttribute("aria-label", title);
+  chip.className =
+    "mx-px inline-flex max-w-[min(14rem,calc(100%-2px))] h-5 items-center gap-1 rounded-md border border-border bg-muted relative -top-0.5 px-1.5 align-middle text-xs leading-none text-foreground select-none";
+  const text = document.createElement("span");
+  text.className = "truncate";
+  text.textContent = label;
+  chip.append(chipIcon(kind), text);
+  return chip;
+}
+
+export function render(root: HTMLElement, segments: Segment[]) {
+  const nodes: Node[] = segments.map((segment) =>
+    typeof segment === "string"
+      ? document.createTextNode(segment)
+      : chipNode(segment),
+  );
+  const last = segments.at(-1);
+  // A trailing newline needs a line break element to show its empty line.
+  if (typeof last === "string" && last.endsWith("\n")) {
+    const end = document.createElement("br");
+    end.dataset.end = "";
+    nodes.push(end);
+  }
+  root.replaceChildren(...nodes);
+}
+
+function serializeNode(child: Node): string {
+  if (child.nodeType === Node.TEXT_NODE) return child.textContent ?? "";
+  if (!(child instanceof HTMLElement)) return "";
+  if (child.dataset.token !== undefined) return child.dataset.token;
+  if (child.tagName === "BR")
+    return child.dataset.end === undefined ? "\n" : "";
+  // Browsers can wrap dropped or restored lines in blocks.
+  const inner = serialize(child);
+  return child.tagName === "DIV" ? `\n${inner}` : inner;
+}
+
+export function serialize(parent: Node): string {
+  let out = "";
+  for (const child of parent.childNodes) out += serializeNode(child);
+  return out;
+}
+
+function offsetOf(root: HTMLElement, node: Node, offset: number) {
+  const range = document.createRange();
+  range.selectNodeContents(root);
+  range.setEnd(node, offset);
+  return serialize(range.cloneContents()).length;
+}
+
+/** Selection start and end in the serialized draft, or undefined outside root. */
+export function selectionOffsets(root: HTMLElement) {
+  const selection = getSelection();
+  if (!selection?.rangeCount) return undefined;
+  const range = selection.getRangeAt(0);
+  if (
+    !root.contains(range.startContainer) ||
+    !root.contains(range.endContainer)
+  )
+    return undefined;
+  return [
+    offsetOf(root, range.startContainer, range.startOffset),
+    offsetOf(root, range.endContainer, range.endOffset),
+  ] as const;
+}
+
+export function placeCaret(root: HTMLElement, offset: number) {
+  const range = document.createRange();
+  range.setStart(root, root.childNodes.length);
+  let rest = offset;
+  for (const [index, child] of [...root.childNodes].entries()) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      const length = child.textContent?.length ?? 0;
+      if (rest <= length) {
+        range.setStart(child, rest);
+        break;
+      }
+      rest -= length;
+      continue;
+    }
+    if (rest <= 0) {
+      range.setStart(root, index);
+      break;
+    }
+    rest -= serializeNode(child).length;
+    if (rest <= 0) {
+      range.setStart(root, index + 1);
+      break;
+    }
+  }
+  range.collapse(true);
+  const selection = getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+}

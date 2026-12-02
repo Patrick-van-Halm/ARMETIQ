@@ -1,0 +1,50 @@
+{
+  "name": "armetiq",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MPL-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tauri dev",
+    "dev:web": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:install": "tauri build --bundles nsis && powershell -NoProfile -Command \"$ErrorActionPreference = 'Stop'; $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json; $metadata = cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 --no-deps; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $target = ($metadata | ConvertFrom-Json).target_directory; $installer = Get-ChildItem -LiteralPath (Join-Path $target 'release/bundle/nsis') -Filter ($config.productName + '_' + $config.version + '_*-setup.exe') -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1; if (-not $installer) { throw 'Built NSIS installer not found.' }; exit (Start-Process -FilePath $installer.FullName -ArgumentList '/P' -Wait -PassThru).ExitCode\"",
+    "bench:tools": "node tools/benchmarks/run.mjs",
+    "test:bench": "node --test --test-concurrency=1 tools/benchmarks/*.test.mjs tools/benchmarks/sessions/*.test.mjs tools/benchmarks/output/*.test.mjs tools/benchmarks/workspace/*.test.mjs tools/benchmarks/app/*.test.mjs tools/benchmarks/coverage/*.test.mjs tools/benchmarks/projects/*.test.mjs",
+    "check": "npm run check:web && npm run check:rust && npm run check:slop",
+    "check:slop": "node tools/max-file-lines.mjs && npx --yes aislop@latest ci --human",
+    "check:web": "biome check --error-on-warnings && tsc --noEmit",
+    "check:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check && cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --all-features -- -D warnings",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@xyflow/react": "^13.0.3",
+    "class-variance-authority": "^0.7.1",
+    "cmdk": "^1.1.1",
+    "cn": "^0.5.2",
+    "lucide-react": "^0.468.0",
+    "radix-ui": "^1.8.1",
+    "react": "^19",
+    "react-dom": "^19",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "shadcn": "^4.23.1",
+    "sonner": "^2.0.8",
+    "turndown": "^7.2.5",
+    "tw-animate-css": "^1.4.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.8",
+    "@tailwindcss/vite": "^4",
+    "@tauri-apps/cli": "^2",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/turndown": "^5.0.6",
+    "@vitejs/plugin-react": "^5",
+    "biome-anti-slop": "0.1.0",
+    "tailwindcss": "^4",
+    "typescript": "^5.9",
+    "vite": "^7"
+  }
+}

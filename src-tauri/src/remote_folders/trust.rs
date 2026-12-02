@@ -1,0 +1,154 @@
+use super::program;
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
+
+pub(super) const TRUST_ERROR: &str =
+    "Could not verify the SSH host key. Check the host and its known-hosts entries.";
+
+#[derive(Clone)]
+pub(super) struct Trust {
+    app_file: PathBuf,
+    allow_new: bool,
+}
+
+impl Trust {
+    pub(super) fn openssh_option(&self) -> Result<String, String> {
+        let path = self.app_file.to_str().ok_or(TRUST_ERROR)?;
+        if path.contains(['"', '\r', '\n']) || path.contains("${") {
+            return Err(TRUST_ERROR.into());
+        }
+        #[cfg(windows)]
+        let path = path.replace('\\', "/");
+        #[cfg(not(windows))]
+        let path = path.replace('\\', "\\\\");
+        let path = path.replace('%', "%%");
+        Ok(format!(
+            "UserKnownHostsFile=\"{path}\" ~/.ssh/known_hosts ~/.ssh/known_hosts2"
+        ))
+    }
+
+    pub(super) fn open(dir: &Path, allow_new: bool) -> Result<Self, String> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir).map_err(|_| TRUST_ERROR)?;
+        Ok(Self {
+            app_file: dir.join("armetiq_known_hosts"),
+            allow_new,
+        })
+    }
+
+    pub(super) fn lock(&self) -> Result<File, String> {
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.app_file.with_extension("lock"))
+            .map_err(|_| TRUST_ERROR)?;
+        lock.try_lock()
+            .map_err(|_| "Another SSH request is checking host keys. Try again in a moment.")?;
+        match fs::symlink_metadata(&self.app_file) {
+            Ok(metadata) if metadata.is_file() => (),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            _ => return Err(TRUST_ERROR.into()),
+        }
+        Ok(lock)
+    }
+
+    pub(super) fn verify(
+        &self,
+        host: &str,
+        port: u16,
+        algorithm: &str,
+        key: &str,
+    ) -> Result<(), String> {
+        let _lock = self.lock()?;
+        let host = if port == 22 {
+            host.to_ascii_lowercase()
+        } else {
+            format!("[{}]:{port}", host.to_ascii_lowercase())
+        };
+        let user = env::home_dir().ok_or(TRUST_ERROR)?.join(".ssh");
+        let system = if cfg!(windows) {
+            PathBuf::from(env::var_os("ProgramData").ok_or(TRUST_ERROR)?).join("ssh")
+        } else {
+            PathBuf::from("/etc/ssh")
+        };
+        let mut known = false;
+        let mut trusted = false;
+        for file in [
+            self.app_file.clone(),
+            user.join("known_hosts"),
+            user.join("known_hosts2"),
+            system.join("ssh_known_hosts"),
+            system.join("ssh_known_hosts2"),
+        ] {
+            let matches = host_entries(&file, &host)?;
+            for line in matches.lines().filter(|line| !line.starts_with('#')) {
+                let mut fields = line.split_ascii_whitespace();
+                let Some(first) = fields.next() else { continue };
+                known = true;
+                if first == "@revoked" && fields.nth(2) == Some(key) {
+                    return Err("The SSH host key has been revoked.".into());
+                }
+                if !first.starts_with('@') && fields.nth(1) == Some(key) {
+                    trusted = true;
+                }
+            }
+        }
+        if trusted {
+            return Ok(());
+        }
+        if known {
+            return Err("The SSH host key does not match the known key. Verify the server before changing its known-hosts entry.".into());
+        }
+        if !self.allow_new {
+            return Err(
+                "The SSH host key is not trusted. Test the connection before browsing.".into(),
+            );
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&self.app_file).map_err(|_| TRUST_ERROR)?;
+        writeln!(file, "\n{host} {algorithm} {key}").map_err(|_| TRUST_ERROR)?;
+        file.sync_all().map_err(|_| TRUST_ERROR.into())
+    }
+}
+
+fn host_entries(file: &Path, host: &str) -> Result<String, String> {
+    match fs::metadata(file) {
+        Ok(metadata) if metadata.is_file() => (),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(String::new()),
+        _ => return Err(TRUST_ERROR.into()),
+    }
+    // Let OpenSSH match host patterns, hashed names, and non-default ports.
+    let result = program(if cfg!(windows) {
+        "OpenSSH/ssh-keygen.exe"
+    } else {
+        "ssh-keygen"
+    })?
+    .args(["-F", host, "-f"])
+    .arg(file)
+    .output()
+    .map_err(|_| TRUST_ERROR)?;
+    if result.status.code() == Some(1) && result.stdout.is_empty() && result.stderr.is_empty() {
+        return Ok(String::new());
+    }
+    if !result.status.success() || !result.stderr.is_empty() {
+        return Err(TRUST_ERROR.into());
+    }
+    String::from_utf8(result.stdout).map_err(|_| TRUST_ERROR.into())
+}

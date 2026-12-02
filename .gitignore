@@ -1,0 +1,33 @@
+node_modules/
+/dist/
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# Private local evaluation corpus: sources, transcripts, results and archives.
+/tools/benchmarks/
+/tools/tool-output-benchmark-fixture.js
+
+# Local workspace state and unpublished design material.
+/.playwright-mcp/
+/.serena/
+/.zed/
+/.vscode/
+/.idea/
+/src/public/
+/plan.md
+/feedback.md
+/specs/
+.DS_Store
+Thumbs.db
+*.log
+
+# Local configuration, credentials and signing material.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.key.pub
+*.tsbuildinfo

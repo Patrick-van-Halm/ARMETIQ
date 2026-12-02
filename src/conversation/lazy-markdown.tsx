@@ -1,0 +1,29 @@
+import { type ComponentType, lazy, Suspense } from "react";
+
+type MarkdownProps = { text: string; className?: string };
+
+function PlainText({ text, className = "text-sm leading-6" }: MarkdownProps) {
+  return (
+    <div
+      dir="auto"
+      className={`min-w-0 whitespace-pre-wrap wrap-anywhere ${className}`}
+    >
+      {text}
+    </div>
+  );
+}
+
+const MarkdownRenderer = lazy<ComponentType<MarkdownProps>>(() =>
+  import("./markdown").then(
+    ({ Markdown }) => ({ default: Markdown }),
+    () => ({ default: PlainText }),
+  ),
+);
+
+export function Markdown(props: MarkdownProps) {
+  return (
+    <Suspense fallback={<PlainText {...props} />}>
+      <MarkdownRenderer {...props} />
+    </Suspense>
+  );
+}

@@ -1,0 +1,310 @@
+import type { ChatImage } from "./chat-image";
+import {
+  emptyLoopPlan,
+  type LoopPlan,
+  type LoopStep,
+} from "./iterative-prompt";
+import type {
+  AssistantAuthor,
+  CheckoutSessions,
+  PiDialog,
+  TimelineItem,
+  Workspace,
+} from "./pi-events";
+
+export type ModelSettings = {
+  skills: { name: string; description: string }[] | null;
+  models: {
+    provider: string;
+    id: string;
+    name: string;
+    speeds: string[];
+    efforts: string[];
+    contextWindow: number;
+    minimumContextWindow: number;
+    contextLimit: number | null;
+  }[];
+  active: { provider: string; id: string } | null;
+  activeContextWindow: number | null;
+  supportsImages: boolean;
+  efforts: string[];
+  effort: string;
+  speed: string;
+};
+
+export type ModelSettingsChange =
+  | {
+      kind: "model";
+      provider: string;
+      id: string;
+      effort?: string | undefined;
+      speed?: string | undefined;
+    }
+  | { kind: "effort"; level: string }
+  | { kind: "speed"; speed: string }
+  | { kind: "context"; provider: string; id: string; tokens: number | null };
+
+export const effortOrder = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+export function formatEffort(level: string): string {
+  if (level === "off") return "Instant";
+  if (level === "xhigh") return "Extra High";
+  return level.charAt(0).toUpperCase() + level.slice(1);
+}
+
+export type ProviderEntry = { id: string; name: string; canConnect: boolean };
+
+type ProviderAuth = {
+  attempt: symbol;
+
+  message: string;
+  url?: string | undefined;
+  code?: string | undefined;
+  starting?: boolean;
+  cancelling?: boolean;
+  goingBack?: boolean;
+  path?: ProviderAuthStep[];
+  error?: string | undefined;
+};
+
+export type ProviderAuthStep = {
+  stage: "provider" | "method";
+  label: string;
+};
+
+export type QueuedPrompt = { id: string; text: string; images: ChatImage[] };
+
+export type SessionView = {
+  modelSettings: ModelSettings | null;
+  modelSettingsError: string | null;
+  providerAuth: ProviderAuth | null;
+  session: {
+    id: string;
+    processId: string;
+    connected: boolean;
+    ready: boolean;
+    setup: boolean;
+    resumed: boolean;
+    temporary: boolean;
+  } | null;
+  items: TimelineItem[];
+  historyParts: unknown[][] | null;
+  sessionTokens: number | null;
+  contextTokens: number | null;
+  autoCompaction: "running" | "finished" | "failed" | "cancelled" | null;
+  lastMessageAt: number | null;
+  lastActivityAt: number;
+  unread: boolean;
+  blocks: Record<number, string>;
+  liveAuthor: AssistantAuthor | null;
+  draft: string;
+  draftImages: ChatImage[];
+  queue: QueuedPrompt[];
+  /** Queued item being edited; `held` records a skipped auto-send. */
+  queueEdit: { id: string; held: boolean } | null;
+  steeringId: string | null;
+  /** Steers Pi accepted but has not delivered to the model yet. */
+  steered: QueuedPrompt[];
+  loopPlan: LoopPlan;
+  run: {
+    prompt: string;
+    images?: ChatImage[];
+    firstItem: number;
+    queuedId?: string;
+    loop?: LoopStep;
+  } | null;
+  agentStarted: boolean;
+  stopping: boolean;
+  replyError: string | null;
+  error: string | null;
+  notice: {
+    message: string;
+    urgent: boolean;
+    signIn?: boolean;
+    loop?: boolean;
+  } | null;
+  dialogs: PiDialog[];
+};
+
+type StartArgs = {
+  sessionId: string | undefined;
+  checkout: string | undefined;
+  temporary: boolean;
+};
+
+export type Model = SessionView & {
+  listener: "connecting" | "ready" | "failed";
+  listenerError: string | null;
+  workspace: Workspace | null;
+  providerAvailable: boolean;
+  operation:
+    | "picker"
+    | "checkout"
+    | "restore"
+    | "start"
+    | "settings"
+    | "summarize"
+    | "worktree"
+    | "session-history"
+    | null;
+
+  checkouts: CheckoutSessions[];
+  listing: boolean;
+  listError: string | null;
+  startError: { args: StartArgs; message: string; setup: boolean } | null;
+};
+
+export const emptySession: SessionView = {
+  modelSettings: null,
+  modelSettingsError: null,
+  providerAuth: null,
+  session: null,
+  items: [],
+  historyParts: null,
+  sessionTokens: null,
+  contextTokens: null,
+  autoCompaction: null,
+  lastMessageAt: null,
+  lastActivityAt: 0,
+  unread: false,
+  blocks: {},
+  liveAuthor: null,
+  draft: "",
+  draftImages: [],
+  queue: [],
+  queueEdit: null,
+  steeringId: null,
+  steered: [],
+  loopPlan: emptyLoopPlan,
+  run: null,
+  agentStarted: false,
+  stopping: false,
+  replyError: null,
+  error: null,
+  notice: null,
+  dialogs: [],
+};
+
+export const initial: Model = {
+  ...emptySession,
+  listener: "connecting",
+  listenerError: null,
+  workspace: null,
+  providerAvailable: false,
+  operation: null,
+
+  checkouts: [],
+  listing: false,
+  listError: null,
+  startError: null,
+};
+
+// emptySession is typed as a complete SessionView, so its keys list every field.
+const sessionKeys = Object.keys(emptySession) as (keyof SessionView)[];
+
+export function sessionView(state: SessionView): SessionView {
+  return Object.fromEntries(
+    sessionKeys.map((key) => [key, state[key]]),
+  ) as SessionView;
+}
+
+// The sidebar lists the open checkout even before its sessions load.
+export function activeSessionInfo(
+  state: Model,
+  session: SessionView["session"],
+) {
+  const { workspace } = state;
+  const checkouts =
+    state.checkouts.length || !workspace
+      ? state.checkouts
+      : [{ root: workspace.root, branch: workspace.branch, sessions: [] }];
+  const summary = checkouts
+    .find((checkout) => checkout.root === workspace?.root)
+    ?.sessions.find((item) => item.id === session?.id);
+  const title = summary?.title.trim() || (session ? "New session" : "ARMETIQ");
+  return { checkouts, title };
+}
+
+export function recoverPrompt(
+  state: SessionView,
+): Pick<SessionView, "draft" | "draftImages" | "queue"> {
+  const { run, draft, draftImages, queue } = state;
+  if (
+    !run?.prompt ||
+    run.loop ||
+    state.items
+      .slice(run.firstItem)
+      .some((item) => item.kind === "message" && item.role === "user")
+  )
+    return { draft, draftImages, queue };
+  if (!run.queuedId && !draft && !draftImages.length)
+    return { draft: run.prompt, draftImages: run.images ?? [], queue };
+  return {
+    draft,
+    draftImages,
+    queue: [
+      {
+        id: run.queuedId ?? crypto.randomUUID(),
+        text: run.prompt,
+        images: run.images ?? [],
+      },
+      ...queue,
+    ],
+  };
+}
+
+export function canChangeSession(state: Model): boolean {
+  return (
+    state.listener === "ready" &&
+    !state.operation &&
+    !state.providerAuth &&
+    !state.dialogs.length
+  );
+}
+
+export function canUseSession(state: Model): boolean {
+  return canChangeSession(state) && !state.run;
+}
+
+export function isBlankSession(state: Model, checkout?: string): boolean {
+  const { session, run, items, workspace } = state;
+  return Boolean(
+    session?.connected &&
+      session.ready &&
+      !session.setup &&
+      !session.resumed &&
+      !run &&
+      !items.length &&
+      !state.draft.trim() &&
+      !state.draftImages.length &&
+      !state.queue.length &&
+      (!checkout || checkout === workspace?.root),
+  );
+}
+
+export function canConnectProvider(state: Model): boolean {
+  return Boolean(
+    state.session?.connected && state.session.ready && canUseSession(state),
+  );
+}
+
+export function canCompose(state: Model): boolean {
+  // A failed settings fetch should not prevent an established session from using its model.
+  return Boolean(
+    state.session?.connected &&
+      state.session.ready &&
+      !state.session.setup &&
+      canChangeSession(state) &&
+      (state.modelSettings
+        ? state.modelSettings.active
+        : state.modelSettingsError),
+  );
+}

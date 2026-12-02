@@ -1,0 +1,135 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+/* ARMETIQ is dark-only; index.html sets the class so shadcn's dark: styles apply. */
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  color-scheme: dark;
+  --background: oklch(0.165 0.006 255);
+  --foreground: oklch(0.93 0.005 250);
+  --card: oklch(0.2 0.007 255);
+  --card-foreground: var(--foreground);
+  --primary: oklch(0.82 0.13 200);
+  --primary-foreground: oklch(0.18 0.02 220);
+  --secondary: oklch(0.25 0.008 255);
+  --secondary-foreground: var(--foreground);
+  --muted: oklch(0.215 0.007 255);
+  --muted-foreground: oklch(0.67 0.012 255);
+  --accent: oklch(0.26 0.01 255);
+  --accent-foreground: var(--foreground);
+  --destructive: oklch(0.7 0.17 25);
+  --success: oklch(0.78 0.15 155);
+  --warning: oklch(0.82 0.14 80);
+  --border: oklch(0.27 0.008 255);
+  --input: oklch(0.32 0.01 255);
+  --ring: oklch(0.82 0.13 200);
+  --sidebar: oklch(0.14 0.006 255);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+  --radius: 0.5rem;
+}
+
+@theme inline {
+  --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono:
+    "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --animate-step-in: step-in 180ms ease-out;
+
+  @keyframes step-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+}
+
+/* Toasts sit above the composer so they never cover the message box. */
+body:has(#prompt) {
+  --toast-bottom: 8.5rem;
+}
+
+.workspace-menu {
+  animation: workspace-menu-in 160ms ease-out;
+}
+
+.workspace-menu-closing {
+  animation: workspace-menu-out 120ms ease-in forwards;
+}
+
+@keyframes workspace-menu-in {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+}
+
+@keyframes workspace-menu-out {
+  to {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-menu {
+    animation: none;
+  }
+}
+
+@layer base {
+  /* The transcript and other panels scroll inside the desktop viewport. */
+  html,
+  body,
+  #root {
+    @apply h-full overflow-clip;
+  }
+
+  body {
+    @apply relative m-0 bg-background font-sans text-foreground antialiased;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-ring;
+  }
+
+  ::selection {
+    background: oklch(0.82 0.13 200 / 0.3);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--input) transparent;
+  }
+
+  select option {
+    background: var(--card);
+    color: var(--foreground);
+  }
+}

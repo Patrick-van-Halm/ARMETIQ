@@ -1,0 +1,48 @@
+# aislop: AI-slop quality gate. Run with `npm run check:slop` (always uses aislop@latest).
+# Schema: https://github.com/scanaislop/aislop/blob/main/schema/aislop.config.schema.json
+version: 1
+
+engines:
+  format: true
+  lint: true
+  code-quality: true
+  ai-slop: true
+  architecture: false
+  security: true
+
+quality:
+  knip: always
+  # Warn on large files. The 1,000-line hard limit is tools/max-file-lines.mjs,
+  # run by `npm run check:slop`.
+  maxFileLoc: 400
+
+# Pi extensions embedded from src-tauri/src/*.js get these from the Pi runtime.
+imports:
+  provided:
+    - typebox
+    - "@earendil-works/pi-ai"
+    - "@earendil-works/pi-coding-agent"
+
+rules:
+  # Suggests <output>, <select>, <fieldset>, and <dialog> for role="status", custom
+  # listboxes, groups, and anchored popovers. Those swaps change semantics or
+  # behavior (form association, native pickers, modal focus trapping), so ARIA
+  # roles on these custom widgets are intentional.
+  jsx-a11y/prefer-tag-over-role: "off"
+
+exclude:
+  - src-tauri/gen
+  - src-tauri/target
+  - .playwright-mcp
+  - .serena
+  - specs
+  # Snapshots of other personal projects used as benchmark fixtures, kept byte-for-byte.
+  - tools/benchmarks/projects/fixtures
+  - tools/benchmarks/projects/solutions
+  - tools/benchmarks/projects/acceptance
+
+ci:
+  failBelow: 70
+
+telemetry:
+  enabled: false

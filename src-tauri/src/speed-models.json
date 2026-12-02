@@ -1,0 +1,47 @@
+[
+  {
+    "provider": "openai",
+    "api": "openai-responses",
+    "origin": "https://api.openai.com",
+    "models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.6-sol"],
+    "field": "service_tier"
+  },
+  {
+    "provider": "openai",
+    "api": "openai-completions",
+    "origin": "https://api.openai.com",
+    "models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.6-sol"],
+    "field": "service_tier"
+  },
+  {
+    "provider": "openai-codex",
+    "api": "openai-codex-responses",
+    "origin": "https://chatgpt.com",
+    "path": "/backend-api",
+    "models": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra"],
+    "field": "service_tier",
+    "speeds": ["fast", "ultrafast"]
+  },
+  {
+    "provider": "openai-codex",
+    "api": "openai-codex-responses",
+    "origin": "https://chatgpt.com",
+    "path": "/backend-api",
+    "models": ["gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"],
+    "field": "service_tier"
+  },
+  {
+    "provider": "anthropic",
+    "api": "anthropic-messages",
+    "origin": "https://api.anthropic.com",
+    "models": ["claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-2"],
+    "field": "speed"
+  },
+  {
+    "provider": "claude-code",
+    "api": "claude-code-cli",
+    "origin": "claude-code://cli",
+    "models": ["claude-opus-5-5"],
+    "field": "fastMode"
+  }
+]

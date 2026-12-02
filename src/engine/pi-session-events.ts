@@ -1,0 +1,425 @@
+import { applyCompactionEvent, readTokenCount } from "./pi-compaction";
+import {
+  chatMessage,
+  errorText,
+  readAssistantAuthor,
+  readDialog,
+  readMessage,
+  record,
+  streamText,
+} from "./pi-events";
+import { readHistory } from "./pi-session-history";
+import { interruptTool, updateToolActivity } from "./pi-tool-activity";
+import {
+  type ProviderAuthStep,
+  recoverPrompt,
+  type SessionView,
+} from "./pi-workspace-state";
+
+function finishRun(state: SessionView): SessionView {
+  const text = streamText(state.blocks);
+  const now = Date.now();
+  const items = state.items.map((item) =>
+    item.kind === "tool" ? interruptTool(item, now) : item,
+  );
+  if (text) items.push(chatMessage("assistant", text, state.liveAuthor));
+  return {
+    ...state,
+    items,
+    lastMessageAt: text ? Date.now() : state.lastMessageAt,
+    blocks: {},
+    liveAuthor: null,
+    run: null,
+    autoCompaction:
+      state.autoCompaction === "running" ? "cancelled" : state.autoCompaction,
+    agentStarted: false,
+    stopping: false,
+    replyError: null,
+    dialogs: [],
+  };
+}
+
+/** Undelivered steers go back to the front of the queue so nothing is lost. */
+function returnSteers(state: SessionView): SessionView {
+  return state.steered.length
+    ? { ...state, steered: [], queue: [...state.steered, ...state.queue] }
+    : state;
+}
+
+/** Pi delivers steers in order; prefer an exact text match in case an extension reorders. */
+function takeSteer(
+  steered: SessionView["steered"],
+  text: string,
+): SessionView["steered"] {
+  const match = steered.findIndex((item) => item.text.trim() === text.trim());
+  const index = match === -1 ? 0 : match;
+  return steered.filter((_, i) => i !== index);
+}
+
+export function failPrompt(state: SessionView, detail: unknown): SessionView {
+  return {
+    ...finishRun(state),
+    ...recoverPrompt(state),
+    error: `Could not send prompt: ${errorText(detail, "The prompt wasn’t accepted.")}`,
+  };
+}
+
+export function failSteer(state: SessionView, detail: unknown): SessionView {
+  return {
+    ...state,
+    steeringId: null,
+    error: `Could not steer: ${errorText(detail, "The message is still queued.")}`,
+  };
+}
+
+export function failStop(state: SessionView, detail: unknown): SessionView {
+  return {
+    ...state,
+    stopping: false,
+    error: `Could not stop run: ${errorText(detail, "Try stopping the run again.")}`,
+  };
+}
+
+export function finishProviderAuth(
+  state: SessionView,
+  message: string,
+  urgent: boolean,
+): SessionView {
+  return {
+    ...state,
+    providerAuth: null,
+    dialogs: [],
+    notice: { message, urgent, signIn: true },
+  };
+}
+
+export type PiEvent = { processId: string; event: Record<string, unknown> };
+
+export function sessionTarget(session: NonNullable<SessionView["session"]>) {
+  return { sessionId: session.id, processId: session.processId };
+}
+
+export function applyEvent(
+  state: SessionView,
+  event: PiEvent["event"],
+  viewing: boolean,
+): SessionView {
+  if (
+    event.type === "host_history" &&
+    state.session?.connected &&
+    Array.isArray(event.messages)
+  ) {
+    return event.messages.length
+      ? {
+          ...state,
+          historyParts: [...(state.historyParts ?? []), event.messages],
+        }
+      : { ...state, historyParts: [], blocks: {}, liveAuthor: null };
+  }
+  if (event.type === "host_ready" && state.session?.connected) {
+    const messages = Array.isArray(event.messages)
+      ? event.messages
+      : state.historyParts?.flat();
+    const items = messages ? readHistory(messages) : state.items;
+    return {
+      ...state,
+      historyParts: null,
+      session: state.session.ready
+        ? state.session
+        : { ...state.session, ready: true },
+      items,
+      run:
+        event.busy === true && !state.run
+          ? { prompt: "", firstItem: items.length }
+          : state.run,
+      providerAuth:
+        event.authenticating === true && !state.providerAuth
+          ? { attempt: Symbol(), message: "Provider sign-in in progress…" }
+          : state.providerAuth,
+    };
+  }
+  if (event.type === "host_token_usage" && state.session?.connected) {
+    const sessionTokens = readTokenCount(event.tokens);
+    // Pi reports null until it has fresh usage after compaction.
+    const contextTokens =
+      readTokenCount(event.contextTokens) ?? state.contextTokens;
+    return sessionTokens === state.sessionTokens &&
+      contextTokens === state.contextTokens
+      ? state
+      : { ...state, sessionTokens, contextTokens };
+  }
+  if (event.type === "host_engine_restarted" && state.session?.connected) {
+    return { ...state, modelSettings: null, modelSettingsError: null };
+  }
+  if (event.type === "host_error" || event.type === "host_exit") {
+    if (!state.session?.connected) return state;
+    const recovered = recoverPrompt(state);
+    return {
+      ...finishRun(state),
+      historyParts: null,
+      sessionTokens: null,
+      contextTokens: null,
+      session: { ...state.session, connected: false },
+      steeringId: null,
+      steered: [],
+      modelSettings: null,
+      modelSettingsError: null,
+      providerAuth: null,
+      notice: state.providerAuth
+        ? { message: "Provider sign-in interrupted.", urgent: false }
+        : state.notice,
+      ...recovered,
+      queue: [...state.steered, ...recovered.queue],
+      error: errorText(
+        event.message,
+        "The Pi engine disconnected. Reopen the session to continue.",
+      ),
+    };
+  }
+
+  if (
+    event.type === "host_auth_progress" &&
+    state.providerAuth &&
+    typeof event.message === "string"
+  ) {
+    return {
+      ...state,
+      providerAuth: {
+        ...state.providerAuth,
+        message: errorText(event.message, state.providerAuth.message),
+        url:
+          typeof event.url === "string" && event.url.trim()
+            ? event.url
+            : state.providerAuth.url,
+        code:
+          typeof event.code === "string" && event.code.trim()
+            ? event.code
+            : state.providerAuth.code,
+      },
+    };
+  }
+  if (
+    event.type === "host_auth_step" &&
+    state.providerAuth &&
+    typeof event.message === "string" &&
+    Array.isArray(event.path)
+  ) {
+    const path = event.path.flatMap((value): ProviderAuthStep[] => {
+      const entry = record(value);
+      return (entry?.stage === "provider" || entry?.stage === "method") &&
+        typeof entry.label === "string"
+        ? [{ stage: entry.stage, label: entry.label }]
+        : [];
+    });
+    return {
+      ...state,
+      dialogs: [],
+      providerAuth: {
+        attempt: state.providerAuth.attempt,
+        message: event.message,
+        path,
+        ...(state.providerAuth.cancelling ? { cancelling: true } : {}),
+      },
+    };
+  }
+  if (
+    event.type === "host_auth_done" &&
+    state.providerAuth &&
+    typeof event.success === "boolean"
+  ) {
+    const message = event.success
+      ? "Provider connected."
+      : state.providerAuth.cancelling
+        ? "Provider sign-in cancelled."
+        : "Provider sign-in did not complete.";
+    // Invalidate settings so the existing refresh runs against the same session.
+    return {
+      ...finishProviderAuth(
+        state,
+        errorText(event.message, message),
+        !event.success && !state.providerAuth.cancelling,
+      ),
+      modelSettings: null,
+      modelSettingsError: null,
+    };
+  }
+
+  if (event.type === "extension_ui_request") {
+    if (!state.session?.connected) return state;
+    if (
+      event.method === "notify" &&
+      typeof event.message === "string" &&
+      event.message
+    ) {
+      return {
+        ...state,
+        notice: {
+          message: event.message,
+          urgent:
+            event.notifyType === "error" || event.notifyType === "warning",
+        },
+      };
+    }
+    const dialog = readDialog(event);
+    return dialog && !state.dialogs.some((request) => request.id === dialog.id)
+      ? { ...state, dialogs: [...state.dialogs, dialog] }
+      : state;
+  }
+
+  const compacted = applyCompactionEvent(state, event);
+  if (compacted) return compacted;
+
+  if (event.type === "agent_start" && state.session?.connected) {
+    return {
+      ...state,
+      agentStarted: true,
+      run: state.run ?? { prompt: "", firstItem: state.items.length },
+    };
+  }
+  if (
+    event.type === "response" &&
+    event.command === "steer" &&
+    state.steeringId !== null &&
+    event.id === state.steeringId
+  ) {
+    if (event.success !== true) return failSteer(state, event.error);
+    const item = state.queue.find(({ id }) => id === state.steeringId);
+    // An extension handler consumed it, so Pi will never deliver it to the model.
+    const handled = record(event.data)?.disposition === "handled";
+    if (handled && item?.images.length)
+      return failSteer(
+        state,
+        "The screenshot wasn’t sent. The message is still queued.",
+      );
+    return {
+      ...state,
+      steeringId: null,
+      queue: state.queue.filter(({ id }) => id !== state.steeringId),
+      steered: item && !handled ? [...state.steered, item] : state.steered,
+    };
+  }
+  if (!state.run) return state;
+  const settings = state.modelSettings;
+  const fallbackAuthor =
+    state.liveAuthor ??
+    (settings?.active
+      ? {
+          provider: settings.active.provider,
+          model: settings.active.id,
+          effort: settings.effort,
+        }
+      : null);
+  switch (event.type) {
+    case "message_update": {
+      const update = record(event.assistantMessageEvent);
+      if (
+        update?.type !== "text_delta" ||
+        typeof update.delta !== "string" ||
+        !update.delta
+      )
+        return state;
+      const index =
+        typeof update.contentIndex === "number" &&
+        Number.isSafeInteger(update.contentIndex) &&
+        update.contentIndex >= 0
+          ? update.contentIndex
+          : 0;
+      return {
+        ...state,
+        liveAuthor: readAssistantAuthor(
+          update.partial ?? event.message,
+          fallbackAuthor,
+        ),
+        blocks: {
+          ...state.blocks,
+          [index]: (state.blocks[index] ?? "") + update.delta,
+        },
+      };
+    }
+    case "message_end": {
+      const message = record(event.message);
+      const entry = readMessage(
+        message,
+        fallbackAuthor,
+        streamText(state.blocks),
+      );
+      const timestamp = message?.timestamp;
+      const lastMessageAt =
+        typeof timestamp === "number" && timestamp > 0 && timestamp <= 8.64e15
+          ? timestamp
+          : Date.now();
+      if (message?.role === "user") {
+        if (!entry) return state;
+        const steered = state.steered.length > 0;
+        return {
+          ...state,
+          items: [...state.items, steered ? { ...entry, steered } : entry],
+          steered: steered
+            ? takeSteer(state.steered, entry.text)
+            : state.steered,
+          lastMessageAt,
+        };
+      }
+      if (message?.role !== "assistant") return state;
+      const text = entry?.text;
+      return {
+        ...state,
+        blocks: {},
+        liveAuthor: null,
+        lastMessageAt: text ? lastMessageAt : state.lastMessageAt,
+        unread: state.unread || (!viewing && Boolean(text?.trim())),
+        items: entry ? [...state.items, entry] : state.items,
+        replyError:
+          message.stopReason === "error"
+            ? errorText(
+                message.errorMessage,
+                "Could not complete the reply. Check your provider setup and try again.",
+              )
+            : null,
+      };
+    }
+    case "tool_execution_start":
+    case "tool_execution_update":
+    case "tool_execution_end": {
+      const items = updateToolActivity(state.items, event, Date.now());
+      return items === state.items ? state : { ...state, items };
+    }
+    case "response":
+      if (event.success === false) {
+        if (event.command === "prompt") return failPrompt(state, event.error);
+        if (event.command === "abort" && state.stopping)
+          return failStop(state, event.error);
+      }
+      // Extensions can consume a prompt without starting an agent run.
+      if (
+        event.success === true &&
+        event.command === "prompt" &&
+        record(event.data)?.disposition === "handled" &&
+        !state.agentStarted
+      ) {
+        return state.run.images?.length
+          ? failPrompt(
+              state,
+              "The screenshot wasn’t sent. Try a regular chat message.",
+            )
+          : { ...state, run: null, stopping: false };
+      }
+      return state;
+    case "agent_settled":
+      return {
+        ...finishRun(returnSteers(state)),
+        unread:
+          state.unread ||
+          (!viewing && Boolean(streamText(state.blocks).trim())),
+        error: event.aborted === true ? null : state.replyError,
+        notice:
+          state.run.loop && (event.aborted === true || state.run.loop.cancelled)
+            ? { message: "Loop stopped.", urgent: false, loop: true }
+            : event.aborted === true
+              ? { message: "Run cancelled.", urgent: false }
+              : state.notice,
+      };
+    default:
+      return state;
+  }
+}

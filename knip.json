@@ -1,0 +1,17 @@
+{
+  "$schema": "https://unpkg.com/knip@latest/schema.json",
+  "entry": ["src/main.tsx", "src-tauri/src/*.js"],
+  "project": ["src/**/*.{ts,tsx}", "src-tauri/src/*.js"],
+  "ignoreDependencies": [
+    "typebox",
+    "@earendil-works/pi-ai",
+    "@earendil-works/pi-coding-agent",
+    "biome-anti-slop",
+    "tailwindcss",
+    "shadcn",
+    "tw-animate-css"
+  ],
+  "ignoreIssues": {
+    "src/components/ui/**": ["exports", "types"]
+  }
+}

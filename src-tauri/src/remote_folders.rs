@@ -1,0 +1,376 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+mod credentials;
+mod password;
+mod trust;
+
+pub(crate) const TARGET_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_OUTPUT: usize = 1024 * 1024;
+const LIST: &str = r#"set -eu; cd -P -- "${1:-$HOME}"; printf '%s\0' "$PWD"; find -L . -mindepth 1 -maxdepth 1 -type d -printf '%f\0'"#;
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Remote {
+    Wsl {
+        distro: String,
+    },
+    Ssh {
+        host: String,
+        port: u16,
+        user: String,
+        key: Option<PathBuf>,
+        password: Option<String>,
+        #[serde(default)]
+        stored_password: bool,
+        remember_password: Option<bool>,
+        #[serde(default)]
+        trust_new_host: bool,
+    },
+}
+
+#[derive(Serialize)]
+pub struct Folders {
+    path: String,
+    directories: Vec<String>,
+}
+
+pub(crate) fn program(name: &str) -> Result<Command, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let root =
+            std::env::var_os("SystemRoot").ok_or("Windows system directory is unavailable.")?;
+        let path = PathBuf::from(root).join("System32").join(name);
+        let mut command = Command::new(path);
+        command.creation_flags(0x08000000);
+        Ok(command)
+    }
+    #[cfg(not(windows))]
+    Ok(Command::new(name))
+}
+
+pub(crate) fn command_output(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not start the target process ({error})."))?;
+    fn capture(pipe: impl Read + Send + 'static) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+    let stdout = capture(child.stdout.take().expect("stdout is piped"));
+    let stderr = capture(child.stderr.take().expect("stderr is piped"));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if stdout.is_finished() && stderr.is_finished() => break status,
+            Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match other {
+                    Err(_) => "Could not wait for the target process. Its outcome is unknown.",
+                    _ => "The target request timed out. Its outcome is unknown.",
+                }
+                .into());
+            }
+        }
+    };
+    fn collect(reader: thread::JoinHandle<std::io::Result<Vec<u8>>>) -> Result<Vec<u8>, String> {
+        let bytes = reader
+            .join()
+            .ok()
+            .and_then(Result::ok)
+            .ok_or("Could not read target output. The outcome is unknown.")?;
+        if bytes.len() > MAX_OUTPUT {
+            return Err("Target output exceeded the limit. The outcome is unknown.".into());
+        }
+        Ok(bytes)
+    }
+    Ok(Output {
+        status,
+        stdout: collect(stdout)?,
+        stderr: collect(stderr)?,
+    })
+}
+
+pub(crate) fn posix_exit_status(code: u8) -> ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(i32::from(code) << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(u32::from(code))
+    }
+}
+
+fn output(command: Command, failure: &str) -> Result<Vec<u8>, String> {
+    let result = command_output(command, Duration::from_secs(12))?;
+    if !result.status.success() {
+        return Err(failure.into());
+    }
+    Ok(result.stdout)
+}
+
+pub fn distros() -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let Ok(mut command) = program("wsl.exe") else {
+        return Vec::new();
+    };
+    command.args(["--list", "--quiet"]);
+    let Ok(bytes) = output(command, "Could not detect WSL distributions.") else {
+        return Vec::new();
+    };
+    let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.get(1) == Some(&0) {
+        String::from_utf16_lossy(
+            &bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+pub fn list(remote: Remote, path: String, trust_dir: &Path) -> Result<Folders, String> {
+    if path.len() > 4096 || path.contains('\0') || (!path.is_empty() && !path.starts_with('/')) {
+        return Err("Enter an absolute remote path, such as /home/user.".into());
+    }
+    let (command, failure) = match remote {
+        Remote::Wsl { distro } => {
+            if !distros().contains(&distro) {
+                return Err("Choose an installed WSL distribution.".into());
+            }
+            let mut command = program("wsl.exe")?;
+            command.args([
+                "--distribution",
+                &distro,
+                "--exec",
+                "sh",
+                "-c",
+                LIST,
+                "armetiq",
+                &path,
+            ]);
+            (
+                command,
+                "Could not list this WSL folder. Check the path and permissions.",
+            )
+        }
+        Remote::Ssh {
+            host,
+            port,
+            user,
+            key,
+            password,
+            stored_password,
+            remember_password,
+            trust_new_host,
+        } => {
+            validate_ssh(&host, port, &user)?;
+            let trust = trust::Trust::open(trust_dir, trust_new_host)?;
+            let remote_command = format!("sh -c {} armetiq {}", quote(LIST), quote(&path));
+            if password.is_some() || stored_password {
+                if key.is_some() || (stored_password && password.is_some()) {
+                    return Err("Choose one SSH sign-in method.".into());
+                }
+                let account = ssh_account(&host, port, &user);
+                let password = match password {
+                    Some(password) => password,
+                    None => credentials::load(&account)?,
+                };
+                validate_password(&password)?;
+                let folders = parse_folders(password::list(
+                    &host,
+                    port,
+                    &user,
+                    &password,
+                    &remote_command,
+                    trust,
+                )?)?;
+                if let Some(remember) = remember_password {
+                    credentials::update(&account, remember.then_some(password.as_str()))?;
+                }
+                return Ok(folders);
+            }
+            let _lock = trust.lock()?;
+            let command = ssh_command(
+                &host,
+                port,
+                &user,
+                key.as_deref(),
+                &remote_command,
+                &trust,
+                trust_new_host,
+            )?;
+            return parse_folders(output(
+                command,
+                "Could not open this SSH folder. Check the path, authentication, and whether the server’s host key has changed.",
+            )?);
+        }
+    };
+    parse_folders(output(command, failure)?)
+}
+
+fn validate_ssh(host: &str, port: u16, user: &str) -> Result<(), String> {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('-')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+        || user.is_empty()
+        || user.len() > 64
+        || user.starts_with('-')
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || port == 0
+    {
+        return Err("Enter a valid SSH host, user, and port.".into());
+    }
+    Ok(())
+}
+
+fn ssh_account(host: &str, port: u16, user: &str) -> String {
+    format!("{user}@[{}]:{port}", host.to_ascii_lowercase())
+}
+
+fn validate_password(password: &str) -> Result<(), String> {
+    if password.is_empty() || password.len() > 1024 || password.contains('\0') {
+        return Err("Enter an SSH password without a key file (up to 1024 bytes).".into());
+    }
+    Ok(())
+}
+
+fn ssh_command(
+    host: &str,
+    port: u16,
+    user: &str,
+    key: Option<&Path>,
+    remote_command: &str,
+    trust: &trust::Trust,
+    trust_new_host: bool,
+) -> Result<Command, String> {
+    let mut command = program(if cfg!(windows) {
+        "OpenSSH/ssh.exe"
+    } else {
+        "ssh"
+    })?;
+    command.args([
+        "-F",
+        "none",
+        "-T",
+        "-a",
+        "-x",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        if trust_new_host {
+            "StrictHostKeyChecking=accept-new"
+        } else {
+            "StrictHostKeyChecking=yes"
+        },
+        "-o",
+        &trust.openssh_option()?,
+        "-o",
+        "UpdateHostKeys=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "PreferredAuthentications=publickey",
+        "-p",
+        &port.to_string(),
+        "-l",
+        user,
+    ]);
+    if let Some(key) = key {
+        if !key.is_absolute() || !key.is_file() {
+            return Err("Choose a local SSH private key file.".into());
+        }
+        command.args(["-o", "IdentitiesOnly=yes", "-i"]).arg(key);
+    }
+    command.arg("--").arg(host).arg(remote_command);
+    Ok(command)
+}
+
+pub(crate) fn run_ssh(
+    host: &str,
+    port: u16,
+    user: &str,
+    key: Option<&Path>,
+    stored_password: bool,
+    remote_command: &str,
+    trust_dir: &Path,
+) -> Result<Output, String> {
+    validate_ssh(host, port, user)?;
+    let trust = trust::Trust::open(trust_dir, false)?;
+    if stored_password {
+        if key.is_some() {
+            return Err("Choose one SSH sign-in method.".into());
+        }
+        let password = credentials::load(&ssh_account(host, port, user))?;
+        validate_password(&password)?;
+        return password::run(
+            host,
+            port,
+            user,
+            &password,
+            remote_command,
+            trust,
+            TARGET_TIMEOUT,
+        );
+    }
+    let _lock = trust.lock()?;
+    let command = ssh_command(host, port, user, key, remote_command, &trust, false)?;
+    command_output(command, TARGET_TIMEOUT)
+}
+
+fn parse_folders(bytes: Vec<u8>) -> Result<Folders, String> {
+    let text = String::from_utf8(bytes).map_err(|_| "The remote folder list is not UTF-8.")?;
+    let mut fields = text.split_terminator('\0');
+    let path = fields
+        .next()
+        .filter(|p| p.starts_with('/'))
+        .ok_or("The remote target returned an invalid folder listing.")?
+        .to_owned();
+    let mut directories: Vec<_> = fields
+        .filter(|name| !name.is_empty() && *name != "." && *name != ".." && !name.contains('/'))
+        .map(str::to_owned)
+        .collect();
+    directories.sort_unstable();
+    Ok(Folders { path, directories })
+}

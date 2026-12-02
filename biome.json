@@ -1,0 +1,43 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "files": {
+    "includes": [
+      "src/**",
+      "vite.config.ts",
+      "*.json",
+      "src-tauri/tauri.conf.json",
+      "src-tauri/capabilities/*.json",
+      "!!package-lock.json"
+    ]
+  },
+  "plugins": [
+    "./node_modules/biome-anti-slop/plugins/no-chained-type-assertions.grit",
+    "./node_modules/biome-anti-slop/plugins/no-reflect-apply.grit",
+    "./node_modules/biome-anti-slop/plugins/no-reflect-get.grit",
+    "./node_modules/biome-anti-slop/plugins/no-unknown-type-aliases.grit"
+  ],
+  "formatter": {
+    "indentStyle": "space"
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  },
+  "linter": {
+    "rules": {
+      "preset": "recommended",
+      "nursery": {
+        "noFloatingPromises": "error"
+      },
+      "style": {
+        "noNonNullAssertion": "error",
+        "useImportType": "error"
+      },
+      "suspicious": {
+        "noEmptyBlockStatements": "error",
+        "noExplicitAny": "error"
+      }
+    }
+  }
+}

@@ -1,0 +1,178 @@
+//! Model, provider, and skill requests that run while a session is idle.
+
+use std::{
+    path::{Path, PathBuf},
+    process::ChildStdin,
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+
+use super::{
+    AUTH_CANCEL_REQUEST, AUTH_REQUEST, Connection, PROVIDERS_REQUEST, SETTINGS_REQUEST, lock,
+    string, write_command,
+};
+
+pub struct SettingsSession {
+    pub(super) stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pub(super) connection: Arc<Mutex<Connection>>,
+    pub(super) speed: Arc<tempfile::TempDir>,
+    pub(super) speed_file: PathBuf,
+}
+
+impl SettingsSession {
+    pub fn load_skills(&self) -> Result<Vec<crate::prompt_targets::SkillCommand>, String> {
+        let skills = crate::prompt_targets::load_skills(self)?;
+        lock(&self.connection)?.skills.clone_from(&skills);
+        Ok(skills)
+    }
+
+    fn check_auth_extension(&self, names: &[&str]) -> Result<(), String> {
+        self.check_extension("provider-auth.js", names)
+    }
+
+    fn check_extension(&self, file: &str, names: &[&str]) -> Result<(), String> {
+        let list = self.request(json!({"type": "get_commands"}))?;
+        let expected = self.speed.path().join(file).canonicalize();
+        let Ok(expected) = expected else {
+            return Err("The required ARMETIQ extension is unavailable.".into());
+        };
+        let commands = list["commands"]
+            .as_array()
+            .ok_or("The engine did not list its extension commands.")?;
+        if !names.iter().all(|name| {
+            commands.iter().any(|command| {
+                string(command, "name") == *name
+                    && string(command, "source") == "extension"
+                    && command["sourceInfo"]["path"].as_str().is_some_and(|path| {
+                        std::path::Path::new(path)
+                            .canonicalize()
+                            .is_ok_and(|path| path == expected)
+                    })
+            })
+        }) {
+            return Err("The required engine extension is unavailable in this session.".into());
+        }
+        Ok(())
+    }
+
+    pub fn connect_provider(&self, provider: Option<&str>) -> Result<(), String> {
+        // The ID becomes a slash-command argument, so keep it to one plain token.
+        if provider.is_some_and(|id| {
+            id.is_empty()
+                || id.len() > 512
+                || !id
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        }) {
+            return Err("Invalid provider.".into());
+        }
+        self.check_auth_extension(&[AUTH_REQUEST, AUTH_CANCEL_REQUEST])?;
+        let mut state = lock(&self.connection)?;
+        if state.closed || state.busy || !state.dialogs.is_empty() {
+            return Err("Wait until the session is idle before connecting a provider.".into());
+        }
+        let message = provider.map_or_else(
+            || "/armetiq-connect".to_owned(),
+            |id| format!("/armetiq-connect {id}"),
+        );
+        write_command(
+            &self.stdin,
+            &json!({"type": "prompt", "id": AUTH_REQUEST, "message": message}),
+        )?;
+        state.authenticating = true;
+        Ok(())
+    }
+
+    pub fn list_providers(&self) -> Result<Value, String> {
+        self.check_auth_extension(&[PROVIDERS_REQUEST])?;
+        let (sender, receiver) = mpsc::channel();
+        {
+            let mut state = lock(&self.connection)?;
+            if state.closed || state.busy || !state.dialogs.is_empty() {
+                return Err("The session must be idle to list providers.".into());
+            }
+            state.provider_list = Some(sender);
+            write_command(
+                &self.stdin,
+                &json!({"type": "prompt", "id": PROVIDERS_REQUEST, "message": "/armetiq-providers"}),
+            )?;
+        }
+        receiver
+            .recv_timeout(Duration::from_secs(8))
+            .map_err(|_| "The provider list request timed out.".to_owned())?
+    }
+
+    pub fn ultrafast_models(&self) -> Vec<String> {
+        let result = self
+            .check_extension("model-speed.js", &["armetiq-ultrafast"])
+            .and_then(|()| {
+                self.request_with_id(
+                    |id| json!({"type": "prompt", "message": format!("/armetiq-ultrafast {id}")}),
+                )
+            });
+        result
+            .ok()
+            .and_then(|models| serde_json::from_value(models).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn apply_context_limit(&self) -> Result<(), String> {
+        self.check_extension("model-context.js", &["armetiq-context-limit"])?;
+        let applied = self.request_with_id(
+            |id| json!({"type": "prompt", "message": format!("/armetiq-context-limit {id}")}),
+        )?;
+        if applied != true {
+            return Err("Pi could not update the active model's context limit.".into());
+        }
+        Ok(())
+    }
+
+    pub fn request(&self, command: Value) -> Result<Value, String> {
+        self.request_with_id(|_| command)
+    }
+
+    fn request_with_id(&self, command: impl FnOnce(&str) -> Value) -> Result<Value, String> {
+        let (sender, receiver) = mpsc::channel();
+        let id = format!("{SETTINGS_REQUEST}{}", uuid::Uuid::new_v4());
+        let mut command = command(&id);
+        command["id"] = Value::String(id.clone());
+        {
+            let mut state = lock(&self.connection)?;
+            if state.closed || state.busy {
+                return Err(
+                    "The Pi engine disconnected or a run started while changing model settings."
+                        .into(),
+                );
+            }
+            state.pending = Some((id, sender));
+            write_command(&self.stdin, &command)?;
+        }
+        receiver
+            .recv_timeout(Duration::from_secs(8))
+            .map_err(|err| {
+                match err {
+                    mpsc::RecvTimeoutError::Timeout => "The model settings request timed out.",
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        "The Pi engine disconnected while loading model settings."
+                    }
+                }
+                .to_owned()
+            })?
+    }
+
+    pub fn speed_file(&self) -> &Path {
+        &self.speed_file
+    }
+}
+
+impl Drop for SettingsSession {
+    fn drop(&mut self) {
+        if let Ok(mut state) = lock(&self.connection) {
+            state.pending = None;
+            state.provider_list = None;
+            state.configuring = false;
+        }
+    }
+}

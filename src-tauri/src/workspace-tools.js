@@ -1,0 +1,306 @@
+// project_info, git and check: the orientation, repository and verification steps models otherwise
+// spread over several shell lookups, each returned as short cleaned text.
+import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, extname, join, resolve } from "node:path";
+import { createLocalBashOperations } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { cleanDiff, cleanStatus, list, summarizeRun } from "./run-output.js";
+import { exposure } from "./tool-exposure.js";
+
+const text = (body, isError = false) => ({ content: [{ type: "text", text: body }], details: {}, ...(isError ? { isError } : {}) });
+
+function run(command, args, cwd, signal) {
+  return new Promise((done) => {
+    execFile(command, args, { cwd, signal, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) =>
+      done({ ok: !error, stdout: String(stdout ?? ""), stderr: String(stderr ?? error?.message ?? "") }));
+  });
+}
+const git = (args, cwd, signal) => run("git", ["-c", "core.quotepath=off", "--no-pager", ...args], cwd, signal);
+const firstLine = (value) => value.trim().split("\n")[0] ?? "";
+
+function registerGit(pi, cwd) {
+  pi.registerTool({
+    name: "git",
+    exposure: exposure("git"),
+    label: "Git",
+    description: "Read-only git, cleaned: status, diff (staged or against ref), log, show.",
+    promptSnippet: "Repository status, diffs and history",
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal("status"), Type.Literal("diff"), Type.Literal("log"), Type.Literal("show")]),
+      path: Type.Optional(Type.String({ description: "Limit to this file or folder" })),
+      ref: Type.Optional(Type.String({ description: "Commit, branch or range" })),
+      staged: Type.Optional(Type.Boolean({ description: "diff: staged changes" })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "log: commits (default 10)" })),
+    }),
+    async execute(_id, { action, path, ref, staged, limit }, signal, _onUpdate, ctx) {
+      const root = ctx?.cwd ?? cwd;
+      const scope = path ? ["--", path] : [];
+      const refs = ref ? [ref] : [];
+      if (action === "status") {
+        const status = await git(["status", "--porcelain=v1", "--branch", "--untracked-files=all", ...scope], root, signal);
+        if (!status.ok) return text(firstLine(status.stderr), true);
+        const stat = await git(["diff", "--shortstat", "HEAD", ...scope], root, signal);
+        const summary = stat.ok && stat.stdout.trim() ? `\n${stat.stdout.trim().replace(/ changed|\(\+\)|\(-\)/g, "")}` : "";
+        return text(cleanStatus(status.stdout) + summary);
+      }
+      if (action === "log") {
+        const log = await git(["log", `-n${limit ?? 10}`, "--date=short", "--format=%h %ad %an: %s", ...refs, ...scope], root, signal);
+        return log.ok ? text(log.stdout.trim() || "No commits.") : text(firstLine(log.stderr), true);
+      }
+      if (action === "show") {
+        const show = await git(["show", "-U2", "--no-color", "--no-ext-diff", "--format=%h %ad %an%n%n%B", "--date=short", ref ?? "HEAD", ...scope], root, signal);
+        if (!show.ok) return text(firstLine(show.stderr), true);
+        const at = show.stdout.indexOf("\ndiff --git ");
+        const head = (at < 0 ? show.stdout : show.stdout.slice(0, at)).trim().replace(/\n{3,}/g, "\n\n");
+        return text(at < 0 ? head : `${head}\n\n${cleanDiff(show.stdout.slice(at + 1))}`);
+      }
+      const diff = await git(["diff", "-U2", "--no-color", "--no-ext-diff", ...(staged ? ["--cached"] : []), ...refs, ...scope], root, signal);
+      return diff.ok ? text(cleanDiff(diff.stdout)) : text(firstLine(diff.stderr), true);
+    },
+  });
+}
+
+const languages = {
+  ".ts": "TypeScript", ".tsx": "TypeScript", ".mts": "TypeScript", ".cts": "TypeScript", ".js": "JavaScript", ".jsx": "JavaScript",
+  ".mjs": "JavaScript", ".cjs": "JavaScript", ".py": "Python", ".rs": "Rust", ".go": "Go", ".java": "Java", ".kt": "Kotlin",
+  ".cs": "C#", ".c": "C", ".h": "C/C++", ".cpp": "C++", ".cc": "C++", ".hpp": "C++", ".rb": "Ruby", ".php": "PHP",
+  ".swift": "Swift", ".vue": "Vue", ".svelte": "Svelte", ".lua": "Lua", ".sh": "Shell", ".ps1": "PowerShell", ".dart": "Dart",
+  ".scala": "Scala", ".ex": "Elixir", ".exs": "Elixir", ".zig": "Zig",
+};
+const skipDirs = new Set([".git", "node_modules", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next", "out", "vendor", "coverage"]);
+const runners = ["jest", "vitest", "mocha", "ava", "jasmine", "playwright", "tsc", "tsx", "ts-node", "eslint", "biome", "prettier"];
+const programs = ["node", "npm", "pnpm", "yarn", "bun", "deno", "python", "python3", "py", "uv", "pytest", "poetry", "cargo", "go", "dotnet", "java", "mvn", "gradle", "make", "ruby"];
+
+function onPath(name) {
+  const extensions = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
+  return (process.env.PATH ?? "").split(delimiter).some((dir) => dir && extensions.some((ext) => existsSync(join(dir, name + ext.toLowerCase()))
+    || existsSync(join(dir, name + ext))));
+}
+
+function walk(root, limit = 20_000) {
+  const files = [];
+  const queue = [[root, 0]];
+  while (queue.length && files.length < limit) {
+    const [dir, depth] = queue.shift();
+    let entries = [];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (!skipDirs.has(entry.name) && !entry.name.startsWith(".") && depth < 6) queue.push([join(dir, entry.name), depth + 1]);
+      } else files.push(join(dir, entry.name).slice(root.length + 1).replaceAll("\\", "/"));
+    }
+  }
+  return files;
+}
+
+const readJson = (file) => {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+};
+const readText = (file) => {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+};
+
+function nodeFacts(root, has, files) {
+  const lines = [];
+  const pkg = readJson(join(root, "package.json"));
+  if (!pkg) return { lines, test: null };
+  const manager = has("pnpm-lock.yaml") ? "pnpm" : has("yarn.lock") ? "yarn" : has("bun.lockb") || has("bun.lock") ? "bun" : "npm";
+  const scripts = Object.entries(pkg.scripts ?? {});
+  lines.push(`Node package${pkg.name ? ` ${pkg.name}` : ""} · ${manager}${pkg.type === "module" ? " · ESM" : ""}`);
+  if (scripts.length) lines.push(`Scripts: ${scripts.slice(0, 12).map(([name, body]) => `${name} = ${String(body).slice(0, 80)}`).join("; ")}`);
+  const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies });
+  const bin = join(root, "node_modules", ".bin");
+  const installed = existsSync(join(root, "node_modules"));
+  const local = existsSync(bin) ? runners.filter((name) => existsSync(join(bin, name)) || existsSync(join(bin, `${name}.cmd`))) : [];
+  const wanted = runners.filter((name) => deps.includes(name) && !local.includes(name));
+  lines.push(installed
+    ? `node_modules installed${local.length ? `; local tools: ${local.join(", ")}` : ""}${wanted.length ? `; declared but not installed: ${wanted.join(", ")}` : ""}`
+    : `node_modules not installed${deps.length ? ` (${deps.length} dependencies declared)` : ""}`);
+  const testScript = pkg.scripts?.test;
+  const nodeTests = files.some((file) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(file));
+  const test = testScript && !/no test specified/.test(testScript) ? `${manager} test  (${testScript})` : nodeTests ? "node --test" : null;
+  return { lines, test };
+}
+
+function pythonFacts(root, has, files) {
+  const lines = [];
+  const pyproject = readText(join(root, "pyproject.toml"));
+  const python = pyproject || has("setup.py") || has("requirements.txt") || files.some((file) => file.endsWith(".py"));
+  if (!python) return { lines, test: null };
+  const tool = has("uv.lock") ? "uv" : /\[tool\.poetry\]/.test(pyproject) ? "poetry" : null;
+  const env = [".venv", "venv"].find((dir) => existsSync(join(root, dir)));
+  lines.push(`Python${pyproject ? " · pyproject.toml" : ""}${tool ? ` · ${tool}` : ""}${env ? ` · virtualenv ${env}/` : " · no virtualenv"}`);
+  const pytest = /pytest/.test(pyproject) || has("pytest.ini") || has("conftest.py") || /pytest/.test(readText(join(root, "tox.ini")));
+  const tests = files.filter((file) => /(^|\/)(test_[^/]+|[^/]+_test)\.py$/.test(file));
+  if (!tests.length && !pytest) return { lines, test: null };
+  const usesPytest = pytest || tests.some((file) => /^\s*(import pytest|from pytest)/m.test(readText(join(root, file))));
+  const test = usesPytest ? (tool === "uv" ? "uv run pytest" : tool === "poetry" ? "poetry run pytest" : "python -m pytest") : "python -m unittest";
+  return { lines, test: `${test}${usesPytest && !tool && !onPath("pytest") ? "  (pytest not on PATH; check it is installed)" : ""}` };
+}
+
+function otherTests(has, root) {
+  if (has("Cargo.toml")) return "cargo test";
+  if (has("go.mod")) return "go test ./...";
+  if (/^test:/m.test(readText(join(root, "Makefile")))) return "make test";
+  if (has("pom.xml")) return "mvn test";
+  if (has("build.gradle") || has("build.gradle.kts")) return "gradle test";
+  return null;
+}
+
+const versionCommands = {
+  Node: [["node", "--version"]], Python: [["python3", "--version"], ["python", "--version"], ["py", "--version"]],
+  Rust: [["rustc", "--version"]], Go: [["go", "version"]], Java: [["java", "-version"]],
+  "C#": [["dotnet", "--version"]], Ruby: [["ruby", "--version"]], PHP: [["php", "--version"]],
+  Kotlin: [["kotlinc", "-version"]], Swift: [["swift", "--version"]], Scala: [["scalac", "-version"]],
+  C: [["cc", "--version"], ["clang", "--version"], ["gcc", "--version"]],
+  "C++": [["c++", "--version"], ["clang++", "--version"], ["g++", "--version"]],
+  Lua: [["lua", "-v"]], PowerShell: [["pwsh", "--version"]], Dart: [["dart", "--version"]],
+  Elixir: [["elixirc", "--short-version"]], Zig: [["zig", "version"]],
+};
+
+async function languageLine(name, root, signal) {
+  for (const [command, flag] of versionCommands[name] ?? []) {
+    if (signal?.aborted || !onPath(command)) continue;
+    const result = await run(command, [flag], root, signal);
+    const version = result.ok && firstLine(result.stdout.trim() || result.stderr).match(/\bv?\d+(?:\.\d+)+(?:[-+][\w.-]+)?/);
+    if (version) {
+      const toolchain = ["Rust", "C#", "C", "C++", "Kotlin", "Scala"].includes(name) ? `${command} ` : "";
+      return `- ${name} (${toolchain}${version[0]})`;
+    }
+  }
+  if (name === "Node" && process.versions.node) return `- Node (v${process.versions.node}, ARMETIQ runtime)`;
+  return versionCommands[name] ? `- ${name} (version unavailable)` : `- ${name}`;
+}
+
+async function projectInfo(root, signal) {
+  const top = (() => {
+    try {
+      return readdirSync(root, { withFileTypes: true }).filter((entry) => entry.name !== ".git").map((entry) => entry.name + (entry.isDirectory() ? "/" : ""));
+    } catch {
+      return null;
+    }
+  })();
+  if (!top) return text(`Not a folder: ${root}`, true);
+  const has = (name) => top.includes(name);
+  const tracked = await git(["ls-files", "--cached", "--others", "--exclude-standard"], root, signal);
+  const files = tracked.ok ? tracked.stdout.split("\n").filter(Boolean) : walk(root);
+  const counts = new Map();
+  for (const file of files) {
+    const language = languages[extname(file).toLowerCase()];
+    if (language) counts.set(language, (counts.get(language) ?? 0) + 1);
+  }
+  const node = nodeFacts(root, has, files);
+  const python = pythonFacts(root, has, files);
+  const tests = [node.test, python.test, otherTests(has, root)].filter(Boolean);
+  const detected = new Set([...counts].sort((a, b) => b[1] - a[1]).map(([name]) => name));
+  for (const [manifest, language] of [["package.json", "Node"], ["pyproject.toml", "Python"], ["Cargo.toml", "Rust"], ["go.mod", "Go"], ["pom.xml", "Java"], ["Gemfile", "Ruby"]]) {
+    if (has(manifest) || files.some((path) => path.endsWith(`/${manifest}`))) detected.add(language);
+  }
+  if (python.lines.length) detected.add("Python");
+  const [languageLines, status] = await Promise.all([
+    Promise.all([...detected].map((name) => languageLine(name, root, signal))),
+    tracked.ok ? git(["status", "--porcelain=v1", "--branch"], root, signal) : null,
+  ]);
+  const gitLine = status?.ok ? (() => {
+    const [branch] = cleanStatus(status.stdout).split("\n");
+    const changed = status.stdout.split("\n").slice(1).filter(Boolean);
+    const untracked = changed.filter((row) => row.startsWith("??")).length;
+    return `Git: ${branch.replace(/^Branch /, "branch ")}, ${changed.length - untracked} changed, ${untracked} untracked`;
+  })() : "Git: not a repository";
+  const lines = [
+    `Directory: ${root}`,
+    `Files: ${files.length}`,
+    languageLines.length ? "Language:" : "Language: none detected",
+    ...languageLines,
+    ...node.lines,
+    ...python.lines,
+    `Test command: ${tests.length ? tests.join(" | ") : "none found"}`,
+    `On PATH: ${programs.filter(onPath).join(", ") || "none of the usual tools"}`,
+    gitLine,
+    `Top level: ${list(top, 30)}`,
+  ];
+  return text(lines.join("\n"));
+}
+
+function registerCheck(pi, cwd) {
+  const shell = createLocalBashOperations();
+  let logs;
+  pi.registerTool({
+    name: "check",
+    label: "Check",
+    description: "Run a test, build or lint command; returns the exit code, failures with locations and totals. The full output is saved to a log.",
+    promptSnippet: "Run tests or builds and summarize failures",
+    parameters: Type.Object({
+      command: Type.String({ description: "Test, build or lint command" }),
+      timeout: Type.Optional(Type.Number({ description: "Seconds; default 300" })),
+    }),
+    async execute(_id, { command, timeout }, signal, _onUpdate, ctx) {
+      const root = ctx?.cwd ?? cwd;
+      const chunks = [];
+      const started = Date.now();
+      let exitCode = null;
+      let failure = "";
+      try {
+        ({ exitCode } = await shell.exec(command, root, { onData: (data) => chunks.push(Buffer.from(data)), signal, timeout: timeout ?? 300 }));
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        failure = error instanceof Error ? error.message : String(error);
+      }
+      const output = Buffer.concat(chunks).toString("utf8");
+      const { body, clipped } = summarizeRun(output);
+      let log = "";
+      if (clipped) {
+        logs ??= mkdtempSync(join(tmpdir(), "armetiq-check-"));
+        log = join(logs, `${Date.now()}.log`);
+        writeFileSync(log, output, { mode: 0o600 });
+      }
+      // Before the first commit every file is untracked, so the list would say nothing.
+      const committed = (await git(["rev-parse", "--verify", "-q", "HEAD"], root, signal)).ok;
+      const status = committed ? await git(["status", "--porcelain=v1"], root, signal) : { ok: false };
+      const changed = status.ok ? status.stdout.split("\n").filter(Boolean).map((row) => row.slice(3)) : [];
+      const seconds = ((Date.now() - started) / 1000).toFixed(1);
+      const head = failure ? `Did not finish after ${seconds} s: ${failure}` : `Exit ${exitCode} · ${exitCode === 0 ? "passed" : "failed"} · ${seconds} s`;
+      return {
+        ...text([
+        head,
+        body || "(no output)",
+        ...(clipped ? [`[Summary of ${output.length} characters. Full log: ${log}]`] : []),
+        ...(status.ok ? [`Changed files: ${changed.length ? list(changed) : "none"}`] : []),
+        ].join("\n")),
+        details: { exit_code: exitCode },
+      };
+    },
+  });
+}
+
+export function registerWorkspaceTools(pi, cwd) {
+  registerGit(pi, cwd);
+  registerCheck(pi, cwd);
+  pi.registerTool({
+    name: "project_info",
+    exposure: exposure("project_info"),
+    label: "Project info",
+    description: "Directory, project languages and available versions, package manager, scripts, test command, installed runners, tools on PATH and git state. Read-only.",
+    promptSnippet: "Languages, scripts, test command and installed tools",
+    parameters: Type.Object({
+      path: Type.Optional(Type.String({ description: "Project folder; default ." })),
+    }),
+    async execute(_id, { path }, signal, _onUpdate, ctx) {
+      return projectInfo(resolve(ctx?.cwd ?? cwd, path ?? "."), signal);
+    },
+  });
+}

@@ -1,0 +1,447 @@
+import { invoke } from "@tauri-apps/api/core";
+import { type RefObject, useCallback, useEffect, useRef } from "react";
+import {
+  firstLoopStep,
+  type LoopPlan,
+  type LoopStep,
+} from "./iterative-prompt";
+import {
+  type CheckoutSessions,
+  claudeLimitReply,
+  claudeLimitSummary,
+  errorText,
+} from "./pi-events";
+import { failPrompt, failSteer, sessionTarget } from "./pi-session-events";
+import {
+  canChangeSession,
+  canCompose,
+  emptySession,
+  type Model,
+  type SessionView,
+  sessionView,
+} from "./pi-workspace-state";
+
+const imageModelError =
+  "Choose a model that supports images or remove the screenshot.";
+
+export function stampSessionActivity<T extends SessionView>(
+  previous: T,
+  next: T,
+): T {
+  const last = next.items.at(-1);
+  // Mid-run agent replies are progress; only user messages and run completion reorder.
+  const messageMoved =
+    previous.lastMessageAt !== next.lastMessageAt &&
+    !(
+      previous.run &&
+      next.run &&
+      !(last?.kind === "message" && last.role === "user")
+    );
+  if (
+    !next.session ||
+    previous.session?.processId !== next.session.processId ||
+    (previous.draft === next.draft &&
+      previous.draftImages === next.draftImages &&
+      previous.dialogs.length === next.dialogs.length &&
+      Boolean(previous.run) === Boolean(next.run) &&
+      !messageMoved)
+  )
+    return next;
+  return { ...next, lastActivityAt: Date.now() };
+}
+
+export function useSessionViews(
+  current: RefObject<Model>,
+  update: (reduce: (state: Model) => Model) => void,
+  conversationVisible: boolean,
+) {
+  const background = useRef(new Map<string, SessionView>());
+  const viewing = useRef(false);
+  const listRequest = useRef(0);
+
+  const refreshSessions = useCallback(
+    async (showLoading = true) => {
+      if (!current.current.workspace || current.current.listener !== "ready")
+        return;
+      const request = ++listRequest.current;
+      if (showLoading)
+        update((s) => ({ ...s, listing: true, listError: null }));
+      try {
+        const checkouts = await invoke<CheckoutSessions[]>("list_sessions");
+        if (request !== listRequest.current) return;
+        update((s) => ({ ...s, listing: false, listError: null, checkouts }));
+      } catch (error) {
+        if (request !== listRequest.current) return;
+        update((s) => ({
+          ...s,
+          listing: false,
+          listError: errorText(error, "Could not load sessions."),
+        }));
+      }
+    },
+    [current, update],
+  );
+
+  useEffect(() => {
+    const syncFocus = () => {
+      viewing.current =
+        conversationVisible &&
+        document.visibilityState === "visible" &&
+        document.hasFocus();
+      if (viewing.current && current.current.unread)
+        update((state) => ({ ...state, unread: false }));
+    };
+    const blur = () => {
+      viewing.current = false;
+    };
+    syncFocus();
+    window.addEventListener("focus", syncFocus);
+    window.addEventListener("blur", blur);
+    document.addEventListener("visibilitychange", syncFocus);
+    return () => {
+      window.removeEventListener("focus", syncFocus);
+      window.removeEventListener("blur", blur);
+      document.removeEventListener("visibilitychange", syncFocus);
+    };
+  }, [conversationVisible, current, update]);
+
+  const updateSession = useCallback(
+    (processId: string, reduce: (view: SessionView) => SessionView) => {
+      if (current.current.session?.processId === processId) {
+        update((state) => {
+          const view = reduce(state);
+          return view === state ? state : { ...state, ...view };
+        });
+      } else {
+        const previous = background.current.get(processId);
+        if (!previous) return;
+        const view = stampSessionActivity(previous, reduce(previous));
+        background.current.set(processId, view);
+        if (
+          previous.lastActivityAt !== view.lastActivityAt ||
+          previous.unread !== view.unread ||
+          previous.dialogs !== view.dialogs ||
+          previous.run !== view.run
+        )
+          update((state) => ({ ...state }));
+      }
+    },
+    [current, update],
+  );
+
+  const dispatchPrompt = useCallback(
+    async (
+      view: SessionView,
+      source: "queue" | "draft" | "continue" | LoopStep,
+    ) => {
+      const queued = source === "queue" ? view.queue[0] : undefined;
+      // Don't send a follow-up from under the user while they edit it.
+      if (queued && view.queueEdit?.id === queued.id && view.session) {
+        updateSession(view.session.processId, (s) =>
+          s.queueEdit?.id === queued.id
+            ? { ...s, queueEdit: { id: queued.id, held: true } }
+            : s,
+        );
+        return;
+      }
+      const loop = typeof source === "object" ? source : undefined;
+      const validation =
+        loop !== undefined && loop.index === loop.prompts.length;
+      const message = loop
+        ? validation
+          ? loop.question
+          : loop.prompts[loop.index]
+        : source === "continue"
+          ? "Continue where you left off."
+          : source === "queue"
+            ? queued?.text
+            : view.draft;
+      if (
+        !view.session?.connected ||
+        !view.session.ready ||
+        view.run ||
+        view.steeringId ||
+        view.dialogs.length ||
+        !message?.trim()
+      )
+        return;
+      const target = sessionTarget(view.session);
+      const images =
+        source === "draft" ? view.draftImages : (queued?.images ?? []);
+      if (images.length && !view.modelSettings?.supportsImages) {
+        updateSession(target.processId, (s) => ({
+          ...s,
+          error: imageModelError,
+        }));
+        return;
+      }
+      const run = {
+        prompt: message,
+        images,
+        firstItem: view.items.length,
+        ...(queued ? { queuedId: queued.id } : {}),
+        ...(loop ? { loop } : {}),
+      };
+      updateSession(target.processId, (s) => ({
+        ...s,
+        run,
+        draft: source === "draft" ? "" : s.draft,
+        draftImages: source === "draft" ? [] : s.draftImages,
+        queue: queued ? s.queue.slice(1) : s.queue,
+        error: null,
+        notice: null,
+        autoCompaction: source === "queue" ? s.autoCompaction : null,
+        startError: null,
+      }));
+      try {
+        await invoke("send_prompt", {
+          ...target,
+          message,
+          images,
+          validation: validation ? (loop.retry ? "retry" : "check") : null,
+        });
+      } catch (error) {
+        updateSession(target.processId, (s) =>
+          s.run === run ? failPrompt(s, error) : s,
+        );
+      }
+    },
+    [updateSession],
+  );
+
+  function startLoop() {
+    const view = current.current;
+    if (!canCompose(view) || view.run || view.steeringId) return false;
+    const first = firstLoopStep(view.loopPlan);
+    if (!first) return false;
+    void dispatchPrompt(view, first);
+    return true;
+  }
+
+  function sendPrompt(fromQueue = false) {
+    const s = current.current;
+    if (!canCompose(s) || s.run?.loop) return;
+    if (!s.run) {
+      void dispatchPrompt(s, fromQueue ? "queue" : "draft");
+    } else if (!fromQueue && s.draft.trim() && !s.stopping) {
+      if (s.draftImages.length && !s.modelSettings?.supportsImages) return;
+      const item = {
+        id: crypto.randomUUID(),
+        text: s.draft,
+        images: s.draftImages,
+      };
+      update((view) => ({
+        ...view,
+        draft: "",
+        draftImages: [],
+        queue: [...view.queue, item],
+      }));
+    }
+  }
+
+  function continueAfterLimit() {
+    const s = current.current;
+    if (
+      canCompose(s) &&
+      (s.error ? claudeLimitSummary(s.error) : claudeLimitReply(s.items))
+    )
+      void dispatchPrompt(s, "continue");
+  }
+
+  async function steerPrompt(id: string) {
+    const s = current.current;
+    const item = s.queue.find((entry) => entry.id === id);
+    if (
+      !s.session ||
+      !s.agentStarted ||
+      s.run?.loop ||
+      !canCompose(s) ||
+      s.stopping ||
+      s.steeringId ||
+      !item
+    )
+      return;
+    const target = sessionTarget(s.session);
+    if (item.images.length && !s.modelSettings?.supportsImages) {
+      update((view) => ({ ...view, error: imageModelError }));
+      return;
+    }
+    update((view) => ({ ...view, steeringId: id, error: null }));
+    try {
+      await invoke("send_prompt", {
+        ...target,
+        message: item.text,
+        images: item.images,
+        steerId: id,
+      });
+    } catch (error) {
+      updateSession(target.processId, (view) =>
+        view.steeringId === id ? failSteer(view, error) : view,
+      );
+    }
+  }
+
+  function moveQueued(id: string, to: number) {
+    update((s) => {
+      const index = s.queue.findIndex((item) => item.id === id);
+      if (index === -1 || to === index || to < 0 || to >= s.queue.length)
+        return s;
+      const queue = s.queue.slice();
+      queue.splice(to, 0, ...queue.splice(index, 1));
+      return { ...s, queue };
+    });
+  }
+
+  function removeQueued(id: string) {
+    update((s) =>
+      s.steeringId === id
+        ? s
+        : {
+            ...s,
+            queue: s.queue.filter((item) => item.id !== id),
+            queueEdit: s.queueEdit?.id === id ? null : s.queueEdit,
+          },
+    );
+  }
+
+  function startQueueEdit(id: string) {
+    update((s) =>
+      s.steeringId === id || !s.queue.some((item) => item.id === id)
+        ? s
+        : { ...s, queueEdit: { id, held: false } },
+    );
+  }
+
+  /** Saves the edited text, or cancels with `null`, then sends it if a run was waiting. */
+  function finishQueueEdit(text: string | null) {
+    const edit = current.current.queueEdit;
+    if (!edit) return;
+    update((s) => ({
+      ...s,
+      queueEdit: null,
+      queue: text?.trim()
+        ? s.queue.map((item) =>
+            item.id === edit.id ? { ...item, text } : item,
+          )
+        : s.queue,
+    }));
+    if (edit.held) void dispatchPrompt(current.current, "queue");
+  }
+
+  const stashSession = useCallback(() => {
+    const state = current.current;
+    if (state.session && !state.session.setup)
+      background.current.set(state.session.processId, {
+        ...sessionView(state),
+        session: { ...state.session, resumed: true },
+      });
+  }, [current]);
+
+  function getSessionView(id: string): SessionView | undefined {
+    const state = current.current;
+    if (state.session?.id === id && !state.session.setup) return state;
+    for (const view of background.current.values())
+      if (view.session?.id === id) return view;
+    return undefined;
+  }
+
+  async function changeSessionsHistory(
+    checkout: string,
+    sessionIds: string[],
+    action: "archive" | "restore" | "delete",
+  ) {
+    const state = current.current;
+    if (
+      !canChangeSession(state) ||
+      sessionIds.some((id) => {
+        const view = getSessionView(id);
+        return (
+          view?.run ||
+          view?.dialogs.length ||
+          (view?.session?.connected && !view.session.ready)
+        );
+      })
+    )
+      return "Wait for the session to finish working and try again.";
+
+    update((s) => ({ ...s, operation: "session-history" }));
+    let changed = 0;
+    try {
+      for (const sessionId of sessionIds) {
+        const view = getSessionView(sessionId);
+        await invoke("change_session_history", { checkout, sessionId, action });
+        changed++;
+        if (action !== "restore") {
+          if (
+            state.workspace?.root === checkout &&
+            state.session?.id === sessionId
+          ) {
+            if (action === "archive") stashSession();
+            update((s) => ({ ...s, ...emptySession, startError: null }));
+          }
+          if (action === "delete" && view?.session)
+            background.current.delete(view.session.processId);
+        }
+        update((s) => ({
+          ...s,
+          checkouts: s.checkouts.map((item) =>
+            item.root !== checkout
+              ? item
+              : {
+                  ...item,
+                  sessions: item.sessions.flatMap((summary) =>
+                    summary.id !== sessionId
+                      ? [summary]
+                      : action === "delete"
+                        ? []
+                        : [{ ...summary, archived: action === "archive" }],
+                  ),
+                },
+          ),
+        }));
+      }
+      return null;
+    } catch (error) {
+      const message = errorText(error, `Could not ${action} the session.`);
+      return action === "archive" && changed > 0
+        ? `Archived ${changed} of ${sessionIds.length} sessions. ${message}`
+        : message;
+    } finally {
+      await refreshSessions(false);
+      update((s) => ({ ...s, operation: null }));
+    }
+  }
+
+  function changeSessionHistory(
+    checkout: string,
+    sessionId: string,
+    action: "archive" | "restore" | "delete",
+  ) {
+    return changeSessionsHistory(checkout, [sessionId], action);
+  }
+
+  function archiveWorktreeSessions(checkout: string, sessionIds: string[]) {
+    return changeSessionsHistory(checkout, sessionIds, "archive");
+  }
+
+  return {
+    background,
+    viewing,
+    updateSession,
+    dispatchPrompt,
+    startLoop,
+    setLoopPlan: (loopPlan: LoopPlan) => update((s) => ({ ...s, loopPlan })),
+    sendPrompt,
+    continueAfterLimit,
+    steerPrompt,
+    moveQueued,
+    removeQueued,
+    startQueueEdit,
+    finishQueueEdit,
+    stashSession,
+    getSessionView,
+    changeSessionHistory,
+    archiveWorktreeSessions,
+    refreshSessions,
+  };
+}

@@ -1,0 +1,819 @@
+use std::{
+    collections::HashMap,
+    io::{self, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter};
+
+use crate::{
+    external_link::open_https,
+    iterative_prompt::{Attempt, Validation},
+    prompt_image::PromptImage,
+};
+
+mod auth;
+mod settings;
+
+pub use settings::SettingsSession;
+
+use crate::rpc_records::read_records;
+use auth::{auth_notice, finish_auth};
+
+pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
+
+const HISTORY_COMMAND: &str = "/armetiq-history";
+const HISTORY_REQUEST_PREFIX: &str = "armetiq-history-";
+const HISTORY_NOTICE: &str = "armetiq-history:";
+const SETTINGS_REQUEST: &str = "armetiq-settings-";
+const STATS_REQUEST: &str = "armetiq-session-stats";
+const AUTH_REQUEST: &str = "armetiq-connect";
+const AUTH_CANCEL_REQUEST: &str = "armetiq-cancel-auth";
+const AUTH_NOTICE: &str = "armetiq-auth:";
+const AUTH_SECRET: &str = "armetiq-auth-secret:";
+const PROVIDERS_REQUEST: &str = "armetiq-providers";
+const PROVIDERS_NOTICE: &str = "armetiq-providers:";
+const ULTRAFAST_NOTICE: &str = "armetiq-ultrafast:";
+const CONTEXT_LIMIT_NOTICE: &str = "armetiq-context-limit:";
+const AGENT_NOTICE: &str = "armetiq-agent:";
+
+#[derive(Default)]
+struct Connection {
+    skills: Vec<crate::prompt_targets::SkillCommand>,
+    closed: bool,
+    ready: bool,
+    busy: bool,
+    compacting: bool,
+    validation: Option<Validation>,
+    history_request: Option<String>,
+    configuring: bool,
+    authenticating: bool,
+    auth_url: Option<String>,
+    auth_step: Option<Value>,
+    auth_progress: Option<Value>,
+    pending: Option<(String, mpsc::Sender<Result<Value, String>>)>,
+    provider_list: Option<mpsc::Sender<Result<Value, String>>>,
+    dialogs: HashMap<String, Dialog>,
+}
+
+struct Dialog {
+    request: Value,
+    deadline: Option<Instant>,
+}
+
+impl Connection {
+    fn idle_for_restart(&mut self) -> bool {
+        self.discard_expired_dialogs();
+        !self.closed
+            && self.ready
+            && !self.busy
+            && !self.compacting
+            && !self.configuring
+            && !self.authenticating
+            && self.dialogs.is_empty()
+    }
+
+    fn discard_expired_dialogs(&mut self) {
+        let now = Instant::now();
+        self.dialogs
+            .retain(|_, dialog| dialog.deadline.is_none_or(|deadline| now < deadline));
+    }
+}
+
+pub struct PiProcess {
+    child: Child,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    connection: Arc<Mutex<Connection>>,
+    retired: Arc<AtomicBool>,
+    speed: Arc<tempfile::TempDir>,
+    speed_file: PathBuf,
+    stack_manifest: Option<PathBuf>,
+}
+
+impl PiProcess {
+    pub fn start(
+        executable: &Path,
+        workspace_session: Option<(&Path, &Path, bool, &Path)>,
+        app: AppHandle,
+        process_id: String,
+        muted: bool,
+    ) -> Result<Self, String> {
+        Self::spawn(executable, workspace_session, app, process_id, muted, None)
+    }
+
+    // The stack session caller supplies the manifest and native helper dispatch.
+    pub fn start_stack(
+        executable: &Path,
+        workspace_session: (&Path, &Path, bool, &Path),
+        app: AppHandle,
+        process_id: String,
+        manifest: &Path,
+        muted: bool,
+    ) -> Result<Self, String> {
+        let manifest = std::fs::canonicalize(manifest)
+            .map_err(|err| format!("Could not locate the stack manifest: {err}"))?;
+        Self::spawn(
+            executable,
+            Some(workspace_session),
+            app,
+            process_id,
+            muted,
+            Some(manifest),
+        )
+    }
+
+    fn spawn(
+        executable: &Path,
+        workspace_session: Option<(&Path, &Path, bool, &Path)>,
+        app: AppHandle,
+        process_id: String,
+        muted: bool,
+        stack_manifest: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let speed = tempfile::Builder::new()
+            .prefix("armetiq-pi-")
+            .tempdir()
+            .map_err(|err| format!("Could not prepare model controls: {err}"))?;
+        let speed_file = match workspace_session {
+            Some((_, session_dir, _, _)) => session_dir.join("model-speed.json"),
+            None => speed.path().join("preference.json"),
+        };
+        let mut cmd = crate::pi_command::build(
+            executable,
+            workspace_session,
+            &app,
+            stack_manifest.as_deref(),
+            speed.path(),
+            &speed_file,
+        )?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("Could not launch the Pi engine: {err}"))?;
+        let mut stdin = child.stdin.take().expect("Pi stdin is piped");
+        let stdout = child.stdout.take().expect("Pi stdout is piped");
+        let (history_id, command) = history_request();
+        if let Err(err) = send(&mut stdin, &command) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        let connection = Arc::new(Mutex::new(Connection {
+            history_request: Some(history_id),
+            ..Connection::default()
+        }));
+        let retired = Arc::new(AtomicBool::new(muted));
+        let reader_state = connection.clone();
+        let reader_retired = retired.clone();
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
+        let reader_stdin = stdin.clone();
+        thread::spawn(move || {
+            let refresh_stats = || {
+                let _ = write_command(
+                    &reader_stdin,
+                    &json!({"type": "get_session_stats", "id": STATS_REQUEST}),
+                );
+            };
+            let emit = |event: Value| {
+                if !reader_retired.load(Ordering::Acquire) {
+                    let _ = app.emit_to(
+                        "main",
+                        "pi-event",
+                        json!({"processId": process_id, "event": event}),
+                    );
+                }
+            };
+            // Read only stdout as RPC. Stderr can contain provider or extension secrets.
+            let result = read_records(BufReader::new(stdout), |mut record| {
+                let mut state = lock(&reader_state).map_err(io::Error::other)?;
+                if string(&record, "type") == "extension_ui_request" {
+                    if string(&record, "method") == "notify"
+                        && let Some(payload) =
+                            string(&record, "message").strip_prefix(HISTORY_NOTICE)
+                    {
+                        if let Some((id, body)) = payload.split_once(':')
+                            && state.history_request.as_deref() == Some(id)
+                        {
+                            let frame = serde_json::from_str(body)?;
+                            match frame {
+                                Value::Array(messages) => {
+                                    emit(json!({"type": "host_history", "messages": messages}));
+                                }
+                                Value::Object(mut done) => {
+                                    let Some(Value::Array(updates)) = done.remove("updates") else {
+                                        return Err(io::Error::other("Invalid history replay."));
+                                    };
+                                    state.history_request = None;
+                                    emit_ready(&mut state, &emit);
+                                    refresh_stats();
+                                    if state.busy {
+                                        for update in updates {
+                                            emit(
+                                                json!({"type": "message_update", "assistantMessageEvent": update}),
+                                            );
+                                        }
+                                    }
+                                }
+                                _ => return Err(io::Error::other("Invalid history replay.")),
+                            }
+                        }
+                        return Ok(());
+                    }
+                    if let Some(payload) = string(&record, "message").strip_prefix(PROVIDERS_NOTICE)
+                    {
+                        if let Some(reply) = state.provider_list.take() {
+                            let _ = reply.send(
+                                serde_json::from_str(payload)
+                                    .map_err(|_| "The provider list is invalid.".into()),
+                            );
+                        }
+                        return Ok(());
+                    }
+                    // An ACP agent is needed but not ready; install or update it.
+                    if let Some(id) = string(&record, "message").strip_prefix(AGENT_NOTICE) {
+                        crate::updates::want_agent(&app, id);
+                        return Ok(());
+                    }
+                    let message = string(&record, "message");
+                    if let Some(payload) = message
+                        .strip_prefix(ULTRAFAST_NOTICE)
+                        .or_else(|| message.strip_prefix(CONTEXT_LIMIT_NOTICE))
+                    {
+                        if let Some((id, body)) = payload.split_once(':')
+                            && state
+                                .pending
+                                .as_ref()
+                                .is_some_and(|(expected, _)| expected == id)
+                            && let Some((_, reply)) = state.pending.take()
+                        {
+                            let _ = reply.send(
+                                serde_json::from_str(body)
+                                    .map_err(|_| "The Pi extension response is invalid.".into()),
+                            );
+                        }
+                        return Ok(());
+                    }
+                    if let Some(payload) = string(&record, "message").strip_prefix(AUTH_NOTICE) {
+                        if state.authenticating
+                            && let Some(event) = auth_notice(&mut state, payload)
+                        {
+                            emit(event);
+                        }
+                        return Ok(());
+                    }
+                    if string(&record, "method") == "input"
+                        && let Some(title) = string(&record, "title").strip_prefix(AUTH_SECRET)
+                    {
+                        if !state.authenticating {
+                            return Ok(());
+                        }
+                        record["title"] = json!(title);
+                        record["secret"] = json!(true);
+                    }
+                }
+                let (kind, command) = (string(&record, "type"), string(&record, "command"));
+                if kind == "response" && string(&record, "id") == STATS_REQUEST {
+                    let data = record
+                        .get("data")
+                        .filter(|_| record["success"] == true)
+                        .unwrap_or(&Value::Null);
+                    emit(json!({
+                        "type": "host_token_usage",
+                        "tokens": data["tokens"]["total"].as_u64(),
+                        "contextTokens": data["contextUsage"]["tokens"].as_u64(),
+                    }));
+                    return Ok(());
+                }
+                if state.ready && matches!(kind, "turn_end" | "compaction_end" | "agent_settled") {
+                    refresh_stats();
+                }
+                if kind == "response" && string(&record, "id") == PROVIDERS_REQUEST {
+                    if (record["success"] != true || record["data"]["disposition"] != "handled")
+                        && let Some(reply) = state.provider_list.take()
+                    {
+                        let _ = reply.send(Err("Could not list providers.".into()));
+                    }
+                    return Ok(());
+                }
+                if kind == "response"
+                    && matches!(string(&record, "id"), AUTH_REQUEST | AUTH_CANCEL_REQUEST)
+                {
+                    if state.authenticating
+                        && (record["success"] != true || record["data"]["disposition"] != "handled")
+                    {
+                        emit(finish_auth(
+                            &mut state,
+                            false,
+                            "Could not start provider sign-in.",
+                        ));
+                    }
+                    return Ok(());
+                }
+                if kind == "response" && string(&record, "id").starts_with(SETTINGS_REQUEST) {
+                    if command == "prompt"
+                        && record["success"] == true
+                        && record["data"]["disposition"] == "handled"
+                    {
+                        return Ok(());
+                    }
+                    if state
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(expected, _)| expected == string(&record, "id"))
+                        && let Some((_, reply)) = state.pending.take()
+                    {
+                        let _ = reply.send(if record["success"] == true {
+                            record
+                                .get("data")
+                                .cloned()
+                                .ok_or_else(|| "No model settings were returned.".into())
+                                .or_else(|err| {
+                                    if command == "set_thinking_level" {
+                                        Ok(Value::Null)
+                                    } else {
+                                        Err(err)
+                                    }
+                                })
+                        } else {
+                            Err(record["error"]
+                                .as_str()
+                                .unwrap_or("The model request was rejected.")
+                                .to_owned())
+                        });
+                    }
+                    return Ok(());
+                }
+                if kind == "response" && string(&record, "id").starts_with(HISTORY_REQUEST_PREFIX) {
+                    if state.history_request.as_deref() == record["id"].as_str() {
+                        state.history_request = None;
+                        state.closed = true;
+                        emit(
+                            json!({"type": "host_error", "message": "The Pi engine could not load this session."}),
+                        );
+                    }
+                    return Ok(());
+                }
+                match kind {
+                    "response" if command == "compact" => state.compacting = false,
+                    "agent_start" => state.busy = true,
+                    "agent_settled" => {
+                        state.busy = false;
+                        state.dialogs.clear();
+                    }
+                    "response"
+                        if command == "prompt"
+                            && (record["success"] == false
+                                || record["data"]["disposition"] == "handled") =>
+                    {
+                        state.busy = false;
+                    }
+                    "extension_ui_request"
+                        if matches!(
+                            string(&record, "method"),
+                            "select" | "confirm" | "input" | "editor"
+                        ) =>
+                    {
+                        let id = string(&record, "id");
+                        if !id.is_empty() {
+                            let deadline = record["timeout"].as_u64().and_then(|ms| {
+                                Instant::now().checked_add(Duration::from_millis(ms))
+                            });
+                            state.dialogs.insert(
+                                id.to_owned(),
+                                Dialog {
+                                    request: record.clone(),
+                                    deadline,
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                Validation::observe(&mut state.validation, &mut record);
+                emit(record);
+                Ok(())
+            });
+            if let Ok(mut state) = lock(&reader_state) {
+                let was_ready = state.ready;
+                state.closed = true;
+                state.busy = false;
+                state.dialogs.clear();
+                state.provider_list = None;
+                if let Some((_, reply)) = state.pending.take() {
+                    let _ = reply.send(Err(
+                        "The Pi engine disconnected while loading model settings.".into(),
+                    ));
+                }
+                let message = match result {
+                    Err(error) => format!("The Pi engine connection closed: {error}"),
+                    Ok(()) if !was_ready => {
+                        "The Pi engine stopped during startup. Check its configuration and try again."
+                            .to_owned()
+                    }
+                    Ok(()) => "The Pi engine disconnected. Reopen the session to continue.".to_owned(),
+                };
+                emit(json!({"type": "host_exit", "message": message}));
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            connection,
+            retired,
+            speed: Arc::new(speed),
+            speed_file,
+            stack_manifest,
+        })
+    }
+
+    pub fn is_open(&self) -> Result<bool, String> {
+        Ok(!lock(&self.connection)?.closed)
+    }
+
+    pub fn can_close(&self) -> Result<bool, String> {
+        let mut state = lock(&self.connection)?;
+        Ok(state.closed || state.idle_for_restart())
+    }
+
+    /// None means this process is busy; a disconnected process needs no restart.
+    pub fn restart_when_idle(
+        &mut self,
+        executable: &Path,
+        workspace_session: Option<(&Path, &Path, bool, &Path)>,
+        app: &AppHandle,
+        process_id: &str,
+    ) -> Result<Option<()>, String> {
+        {
+            let mut state = lock(&self.connection)?;
+            if state.closed {
+                return Ok(Some(()));
+            }
+            if !state.idle_for_restart() {
+                return Ok(None);
+            }
+        }
+
+        // Callers hold the host lock, so no user command can reach the idle process during restart.
+        let next = Self::spawn(
+            executable,
+            workspace_session,
+            app.clone(),
+            process_id.to_owned(),
+            true,
+            self.stack_manifest.clone(),
+        )?;
+        if self.speed_file != next.speed_file {
+            match std::fs::copy(&self.speed_file, &next.speed_file) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err("Could not preserve the session's speed preference.".into()),
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut state = lock(&next.connection)?;
+        while !state.ready {
+            if state.closed || Instant::now() >= deadline {
+                return Err("The updated Pi engine did not become ready.".into());
+            }
+            drop(state);
+            thread::sleep(Duration::from_millis(25));
+            state = lock(&next.connection)?;
+        }
+        if state.closed || state.busy || !state.dialogs.is_empty() {
+            return Err("The updated Pi engine could not open the session unattended.".into());
+        }
+        let mut previous = lock(&self.connection)?;
+        if previous.closed {
+            return Ok(Some(()));
+        }
+        if !previous.idle_for_restart() {
+            return Ok(None);
+        }
+        self.retired.store(true, Ordering::Release);
+        drop(previous);
+        next.retired.store(false, Ordering::Release);
+        // Keep the renderer's existing transcript, draft, and unread state under the same ID.
+        let _ = app.emit_to(
+            "main",
+            "pi-event",
+            json!({"processId": process_id, "event": {"type": "host_engine_restarted"}}),
+        );
+        drop(state);
+        *self = next;
+        Ok(Some(()))
+    }
+
+    /// Shows the session to the renderer again. A muted, pre-started engine starts emitting here.
+    pub fn replay_session(&self) -> Result<(), String> {
+        let mut state = lock(&self.connection)?;
+        // The reader emits under this lock, so no event is lost between unmuting and replaying.
+        self.retired.store(false, Ordering::Release);
+        if !state.ready {
+            // The startup replay is still running and reports readiness when it finishes.
+            return Ok(());
+        }
+        let (id, command) = history_request();
+        write_command(&self.stdin, &command)?;
+        state.history_request = Some(id);
+        Ok(())
+    }
+
+    pub fn prompt(
+        &mut self,
+        message: &str,
+        steer_id: Option<&str>,
+        images: &[PromptImage],
+        validation: Option<Attempt>,
+    ) -> Result<(), String> {
+        let command = message.split_whitespace().next();
+        if command == Some(HISTORY_COMMAND)
+            || steer_id.is_some_and(|id| id.starts_with(HISTORY_REQUEST_PREFIX))
+        {
+            return Err("This command is reserved for session history.".into());
+        }
+        if matches!(
+            command,
+            Some(
+                "/armetiq-connect"
+                    | "/armetiq-cancel-auth"
+                    | "/armetiq-providers"
+                    | "/armetiq-ultrafast"
+            )
+        ) {
+            return Err("Use the Connect provider button for sign-in.".into());
+        }
+        let mut state = lock(&self.connection)?;
+        if state.closed || !state.ready {
+            return Err("The Pi engine isn’t ready. Reopen the session if it disconnected.".into());
+        }
+        state.discard_expired_dialogs();
+        if state.compacting {
+            return Err(
+                "Wait until the session finishes summarizing before sending a message.".into(),
+            );
+        }
+        if state.configuring || state.authenticating || !state.dialogs.is_empty() {
+            return Err("The session is busy or waiting for an answer.".into());
+        }
+        let expanded = crate::prompt_targets::expand_inline_skills(message, &state.skills)?;
+        let message = expanded.as_deref().unwrap_or(message);
+        let mut command = if let Some(id) = steer_id {
+            if !state.busy {
+                return Err("The run already finished. Send this message as a follow-up.".into());
+            }
+            json!({"type": "steer", "id": id, "message": message})
+        } else {
+            if state.busy {
+                return Err("A run is already active.".into());
+            }
+            match validation {
+                Some(attempt) => json!({"type": "prompt", "message": attempt.prompt(message)}),
+                None => json!({"type": "prompt", "message": message}),
+            }
+        };
+        if !images.is_empty() {
+            command["images"] = Value::Array(images.iter().map(PromptImage::rpc_content).collect());
+        }
+        write_command(&self.stdin, &command)?;
+        state.validation = validation.map(|_| Validation::default());
+        state.busy = true;
+        Ok(())
+    }
+
+    pub fn cancel_provider_auth(&self) -> Result<(), String> {
+        let mut state = lock(&self.connection)?;
+        if !state.authenticating {
+            return Ok(());
+        }
+        write_command(
+            &self.stdin,
+            &json!({"type": "prompt", "id": AUTH_CANCEL_REQUEST, "message": "/armetiq-cancel-auth"}),
+        )?;
+        for id in state.dialogs.keys() {
+            write_command(
+                &self.stdin,
+                &json!({"type": "extension_ui_response", "id": id, "cancelled": true}),
+            )?;
+        }
+        state.dialogs.clear();
+        Ok(())
+    }
+
+    pub fn back_provider_auth(&self, stage: &str) -> Result<(), String> {
+        if !matches!(stage, "provider" | "method") {
+            return Err("This sign-in step is not available.".into());
+        }
+        let state = lock(&self.connection)?;
+        if !state.authenticating {
+            return Err("This provider sign-in is no longer active.".into());
+        }
+        // The extension aborts its open prompt, then reports the step it returned to.
+        write_command(
+            &self.stdin,
+            &json!({"type": "prompt", "id": AUTH_CANCEL_REQUEST, "message": format!("/armetiq-cancel-auth {stage}")}),
+        )
+    }
+
+    pub fn open_provider_auth_url(&self, url: &str) -> Result<(), String> {
+        let state = lock(&self.connection)?;
+        if !state.authenticating || state.auth_url.as_deref() != Some(url) {
+            return Err("This provider sign-in link is no longer active.".into());
+        }
+        open_https(url)
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        let mut state = lock(&self.connection)?;
+        if state.closed {
+            return Err("The Pi engine is disconnected.".into());
+        }
+        // A dialog can be blocking the very operation we want to abort.
+        for id in state.dialogs.keys() {
+            write_command(
+                &self.stdin,
+                &json!({"type": "extension_ui_response", "id": id, "cancelled": true}),
+            )?;
+        }
+        state.dialogs.clear();
+        // Pi would otherwise run accepted steers after the abort; ARMETIQ requeues them instead.
+        write_command(&self.stdin, &json!({"type": "clear_queue"}))?;
+        write_command(&self.stdin, &json!({"type": "abort"}))
+    }
+
+    pub fn answer(
+        &mut self,
+        id: &str,
+        value: Option<String>,
+        confirmed: Option<bool>,
+        cancelled: Option<bool>,
+    ) -> Result<(), String> {
+        let mut state = lock(&self.connection)?;
+        state.discard_expired_dialogs();
+        let request = &state
+            .dialogs
+            .get(id)
+            .ok_or("This request is no longer open.")?
+            .request;
+        let mut response = json!({"type": "extension_ui_response", "id": id});
+        if cancelled == Some(true) && value.is_none() && confirmed.is_none() {
+            response["cancelled"] = true.into();
+        } else if cancelled.is_none() {
+            match (string(request, "method"), value, confirmed) {
+                ("select", Some(value), None)
+                    if request["options"].as_array().is_some_and(|options| {
+                        options.iter().any(|choice| choice.as_str() == Some(&value))
+                    }) =>
+                {
+                    response["value"] = value.into()
+                }
+                ("input" | "editor", Some(value), None) if value.len() <= answer_limit(request) => {
+                    response["value"] = value.into()
+                }
+                ("confirm", None, Some(value)) => response["confirmed"] = value.into(),
+                _ => return Err("The answer does not match this request.".into()),
+            }
+        } else {
+            return Err("The answer does not match this request.".into());
+        }
+        write_command(&self.stdin, &response)?;
+        state.dialogs.remove(id);
+        Ok(())
+    }
+}
+
+// An ask request has no question limit, so its combined answers can be much longer.
+fn answer_limit(request: &Value) -> usize {
+    if string(request, "title").starts_with("armetiq-ask:") {
+        4 * 1024 * 1024
+    } else {
+        256 * 1024
+    }
+}
+
+impl Drop for PiProcess {
+    fn drop(&mut self) {
+        self.retired.store(true, Ordering::Release);
+        if let Ok(mut writer) = self.stdin.lock() {
+            writer.take();
+        }
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl PiProcess {
+    pub fn compact(&self) -> Result<(), String> {
+        let mut state = lock(&self.connection)?;
+        if !state.idle_for_restart() {
+            return Err("The session must be ready and idle to summarize.".into());
+        }
+        write_command(&self.stdin, &json!({"type": "compact"}))?;
+        state.compacting = true;
+        Ok(())
+    }
+
+    pub fn begin_settings(&self) -> Result<SettingsSession, String> {
+        let mut state = lock(&self.connection)?;
+        if !state.idle_for_restart() {
+            return Err("The session must be ready and idle to change model settings.".into());
+        }
+        state.configuring = true;
+        Ok(SettingsSession {
+            stdin: self.stdin.clone(),
+            connection: self.connection.clone(),
+            speed: self.speed.clone(),
+            speed_file: self.speed_file.clone(),
+        })
+    }
+}
+
+fn history_request() -> (String, Value) {
+    let id = format!("{HISTORY_REQUEST_PREFIX}{}", uuid::Uuid::new_v4());
+    let command = json!({"type": "prompt", "id": id, "message": format!("{HISTORY_COMMAND} {id}")});
+    (id, command)
+}
+
+fn emit_ready(state: &mut Connection, emit: &impl Fn(Value)) {
+    state.ready = true;
+    emit(json!({
+        "type": "host_ready", "busy": state.busy, "authenticating": state.authenticating,
+    }));
+    for event in [&state.auth_step, &state.auth_progress]
+        .into_iter()
+        .flatten()
+    {
+        emit(event.clone());
+    }
+    state.discard_expired_dialogs();
+    for dialog in state.dialogs.values() {
+        let mut event = dialog.request.clone();
+        if let Some(deadline) = dialog.deadline {
+            event["timeout"] = json!(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+            );
+        }
+        emit(event);
+    }
+}
+
+fn write_command(stdin: &Mutex<Option<ChildStdin>>, command: &Value) -> Result<(), String> {
+    let mut writer = stdin
+        .lock()
+        .map_err(|_| "The Pi engine command stream is unavailable.")?;
+    send(
+        writer.as_mut().ok_or("The Pi engine is disconnected.")?,
+        command,
+    )
+}
+
+fn send(stdin: &mut ChildStdin, command: &Value) -> Result<(), String> {
+    let mut line = serde_json::to_vec(command)
+        .map_err(|err| format!("Could not encode engine command: {err}"))?;
+    line.push(b'\n');
+    stdin
+        .write_all(&line)
+        .and_then(|()| stdin.flush())
+        .map_err(|err| format!("Could not send command to the Pi engine: {err}"))
+}
+
+fn lock(connection: &Mutex<Connection>) -> Result<MutexGuard<'_, Connection>, String> {
+    connection
+        .lock()
+        .map_err(|_| "The Pi engine connection state is unavailable.".into())
+}
+
+fn string<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ask_requests_get_the_larger_answer_limit() {
+        assert_eq!(
+            answer_limit(&json!({"title": "armetiq-ask:[]"})),
+            4 * 1024 * 1024
+        );
+        assert_eq!(answer_limit(&json!({"title": "Enter code"})), 256 * 1024);
+    }
+}

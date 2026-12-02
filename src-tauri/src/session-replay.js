@@ -1,0 +1,83 @@
+const notice = "armetiq-history:";
+// Leave room in the host's 8 MiB record limit for the outer RPC notification.
+const maxBatchBytes = 6 * 1024 * 1024;
+
+function encodedBytes(json) {
+  // The notification embeds JSON as a string, so count its escaped UTF-8 bytes.
+  return Buffer.byteLength(JSON.stringify(json)) - 2;
+}
+
+export default function (pi) {
+  pi.on("session_start", async ({ reason }, ctx) => {
+    if (reason !== "startup" && reason !== "resume") return;
+    // A routed response names the physical model, not the selected virtual model.
+    if (ctx.model?.api === "pi-virtual") return;
+
+    const branch = ctx.sessionManager.getBranch();
+    const lastReply = branch.findLastIndex(({ type, message }) =>
+      type === "message" && message?.role === "assistant" && message.provider && message.model,
+    );
+    if (lastReply === -1) return;
+
+    const newer = branch.slice(lastReply + 1);
+    // A selection made after the last reply has not been used yet; keep it.
+    if (newer.some(({ type }) => type === "model_change")) return;
+    const { provider, model, thinkingLevel } = branch[lastReply].message;
+    if (ctx.model?.provider !== provider || ctx.model.id !== model) {
+      const previous = ctx.modelRegistry.find(provider, model);
+      if (!previous || !await pi.setModel(previous)) return;
+    }
+    if (typeof thinkingLevel === "string" && thinkingLevel !== pi.getThinkingLevel() &&
+        !newer.some(({ type }) => type === "thinking_level_change")) {
+      pi.setThinkingLevel(thinkingLevel);
+    }
+  });
+
+  let assistant;
+  pi.on("message_update", (event) => {
+    if (event.message.role === "assistant") assistant = event.message;
+  });
+  pi.on("message_end", (event) => {
+    if (event.message.role === "assistant") assistant = undefined;
+  });
+  pi.on("agent_settled", () => { assistant = undefined; });
+
+  pi.registerCommand("armetiq-history", {
+    description: "Replay session history to ARMETIQ",
+    handler(requestId, ctx) {
+      if (!/^armetiq-history-[0-9a-f-]{36}$/.test(requestId)) return;
+      const send = (body) => ctx.ui.notify(`${notice}${requestId}:${body}`, "info");
+      send("[]");
+      let batch = [];
+      let bytes = 2;
+      const flush = () => {
+        if (batch.length) send(`[${batch.join(",")}]`);
+        batch = [];
+        bytes = 2;
+      };
+      for (const message of ctx.sessionManager.buildSessionProjection().messages) {
+        let json = JSON.stringify(message);
+        let size = encodedBytes(json);
+        if (size + 2 > maxBatchBytes) {
+          json = JSON.stringify({
+            role: message.role,
+            timestamp: message.timestamp,
+            content: [{ type: "text", text: "[Message too large to display.]" }],
+          });
+          size = encodedBytes(json);
+        }
+        if (bytes + size + 1 > maxBatchBytes) flush();
+        batch.push(json);
+        bytes += size + 1;
+      }
+      flush();
+      const updates = assistant?.content.flatMap((block, contentIndex) =>
+        block.type === "text" && block.text
+          ? [{ type: "text_delta", contentIndex, delta: block.text }]
+          : [],
+      ) ?? [];
+      const done = JSON.stringify({ updates });
+      send(encodedBytes(done) <= maxBatchBytes ? done : '{"updates":[]}');
+    },
+  });
+}
