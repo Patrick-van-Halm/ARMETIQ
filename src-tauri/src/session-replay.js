@@ -10,18 +10,24 @@ function encodedBytes(json) {
 export default function (pi) {
   pi.on("session_start", async ({ reason }, ctx) => {
     if (reason !== "startup" && reason !== "resume") return;
-    // A routed response names the physical model, not the selected virtual model.
-    if (ctx.model?.api === "pi-virtual") return;
-
     const branch = ctx.sessionManager.getBranch();
     const lastReply = branch.findLastIndex(({ type, message }) =>
       type === "message" && message?.role === "assistant" && message.provider && message.model,
     );
-    if (lastReply === -1) return;
+    const lastSelection = branch.findLastIndex(({ type }) => type === "model_change");
+    if (lastSelection > lastReply) {
+      // Pi may have picked a fallback before the credential vault was available.
+      const { provider, modelId } = branch[lastSelection];
+      if (ctx.model?.provider !== provider || ctx.model.id !== modelId) {
+        const selected = ctx.modelRegistry.find(provider, modelId);
+        if (selected) await pi.setModel(selected);
+      }
+      return;
+    }
+    // A routed response names the physical model, not the selected virtual model.
+    if (lastReply === -1 || ctx.model?.api === "pi-virtual") return;
 
     const newer = branch.slice(lastReply + 1);
-    // A selection made after the last reply has not been used yet; keep it.
-    if (newer.some(({ type }) => type === "model_change")) return;
     const { provider, model, thinkingLevel } = branch[lastReply].message;
     if (ctx.model?.provider !== provider || ctx.model.id !== model) {
       const previous = ctx.modelRegistry.find(provider, model);

@@ -1,3 +1,5 @@
+import { desktopPreferences } from "../settings/desktop-preferences";
+
 const recentKey = "armetiq:recent-folders";
 const favoriteKey = "armetiq:favorite-folders";
 const accessKey = "armetiq:folder-access-times";
@@ -5,7 +7,7 @@ const maxFolders = 50;
 
 function read(key: string): string[] {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
+    const value: unknown = JSON.parse(desktopPreferences.read(key) ?? "[]");
     if (!Array.isArray(value)) return [];
     const paths = value.filter(
       (item): item is string => typeof item === "string" && item.length > 0,
@@ -17,11 +19,7 @@ function read(key: string): string[] {
 }
 
 function save(key: string, folders: string[]) {
-  try {
-    localStorage.setItem(key, JSON.stringify(folders));
-  } catch {
-    // Folder lists are a convenience; opening a folder must still succeed.
-  }
+  desktopPreferences.write(key, JSON.stringify(folders));
   return folders;
 }
 
@@ -35,7 +33,9 @@ export function favoriteFolders() {
 
 export function folderAccessTimes(): Record<string, number> {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(accessKey) ?? "{}");
+    const value: unknown = JSON.parse(
+      desktopPreferences.read(accessKey) ?? "{}",
+    );
     if (typeof value !== "object" || !value || Array.isArray(value)) return {};
     return Object.fromEntries(
       Object.entries(value).filter(
@@ -51,14 +51,10 @@ export function folderAccessTimes(): Record<string, number> {
 function saveAccessTimes(times: Record<string, number>) {
   const kept = new Set([...recentFolders(), ...favoriteFolders()]);
   const entries = Object.entries(times).filter(([path]) => kept.has(path));
-  try {
-    localStorage.setItem(
-      accessKey,
-      JSON.stringify(Object.fromEntries(entries)),
-    );
-  } catch {
-    // Access times are a convenience; opening a folder must still succeed.
-  }
+  desktopPreferences.write(
+    accessKey,
+    JSON.stringify(Object.fromEntries(entries)),
+  );
 }
 
 export function rememberFolder(path: string) {

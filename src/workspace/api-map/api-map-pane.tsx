@@ -1,8 +1,10 @@
-import { ArrowLeft, Search, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Search } from "lucide-react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { InlineError } from "@/components/ui/inline-error";
 import { Input } from "@/components/ui/input";
+import type { GraphContextItem } from "../code-graph/graph-context";
+import { apiContext } from "./api-map-context";
 import { ContractDetail } from "./api-map-detail";
 import { GraphCanvas, type GraphSelection } from "./api-map-graph-canvas";
 import { type DetailView, GraphDetail } from "./api-map-graph-detail";
@@ -28,15 +30,14 @@ function Toolbar({
   onQuery,
   filter,
   onFilter,
+  status,
 }: {
   query: string;
   onQuery: (query: string) => void;
   filter: FilterId;
   onFilter: (filter: FilterId) => void;
+  status: ReactNode;
 }) {
-  const input = useRef<HTMLInputElement>(null);
-  // Opening the pane is a request to find an endpoint, as the API map dialog did.
-  useEffect(() => input.current?.focus(), []);
   return (
     <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
       <div className="relative min-w-40 flex-1">
@@ -45,7 +46,6 @@ function Toolbar({
           className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
         />
         <Input
-          ref={input}
           aria-label="Filter endpoints"
           placeholder="Filter by path or command"
           value={query}
@@ -67,17 +67,18 @@ function Toolbar({
           </Button>
         ))}
       </fieldset>
+      <div className="ml-auto">{status}</div>
     </div>
   );
 }
 
-/** Side pane with the API map: repositories linked by calls, plus a searchable endpoint list. */
-export function ApiMapPane({
+/** The Code Graph's API tab: repositories linked by calls, plus a searchable endpoint list. */
+export function ApiMapView({
   stack,
-  onClose,
+  onSelectionChange,
 }: {
   stack: boolean;
-  onClose: () => void;
+  onSelectionChange: (items: GraphContextItem[]) => void;
 }) {
   const map = useApiMap();
   const [query, setQuery] = useState("");
@@ -99,6 +100,10 @@ export function ApiMapPane({
   const [view, setView] = useState<DetailView>("connections");
   const [contractId, setContractId] = useState<string | null>(null);
   const contract = map.contracts.find(({ id }) => id === contractId);
+  useEffect(
+    () => onSelectionChange(apiContext(graph, selection, contract)),
+    [graph, selection, contract, onSelectionChange],
+  );
   const repos = map.repos ?? [];
   const incomplete = repos.some(({ error }) => error);
   const scope = stack ? "this stack" : "this folder";
@@ -141,29 +146,7 @@ export function ApiMapPane({
     );
 
   return (
-    <aside
-      aria-label="API map"
-      className="flex min-h-0 w-full flex-col border-border lg:w-[min(40rem,50%)] lg:shrink-0 lg:border-l"
-    >
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-3">
-        <h2 className="text-sm font-semibold">API map</h2>
-        <div className="ml-auto">
-          <LiveStatus
-            scanning={map.scanning}
-            updatedAt={map.updatedAt}
-            freshness={map.freshness}
-          />
-        </div>
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          aria-label="Close API map"
-          title="Close (Ctrl+G)"
-          onClick={onClose}
-        >
-          <X aria-hidden="true" />
-        </Button>
-      </div>
+    <div className="flex min-h-0 flex-1 flex-col">
       {(incomplete || repos.some(({ truncated }) => truncated)) && (
         <div className="space-y-2 border-b border-border px-3 py-2">
           <RepoProblems repos={repos} />
@@ -178,6 +161,13 @@ export function ApiMapPane({
             onQuery={search}
             filter={filter}
             onFilter={setFilter}
+            status={
+              <LiveStatus
+                scanning={map.scanning}
+                updatedAt={map.updatedAt}
+                freshness={map.freshness}
+              />
+            }
           />
           <div className="min-h-40 flex-[3] border-b border-border">
             <GraphCanvas
@@ -222,6 +212,6 @@ export function ApiMapPane({
           </section>
         </>
       )}
-    </aside>
+    </div>
   );
 }

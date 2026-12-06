@@ -3,15 +3,19 @@ import type { ReactNode } from "react";
 import { type ChatImage, imageSource } from "../engine/chat-image";
 import type { ChatMessage } from "../engine/pi-events";
 import type { SessionView } from "../engine/pi-workspace-state";
+import type { MentionContext } from "./mention-editor";
+import { copyMentions, MentionText } from "./mention-text";
 import { MessageMeta } from "./message-meta";
 
 function Bubble({
   text,
   images,
+  mentions,
   pending,
 }: {
   text: string;
   images: ChatImage[] | undefined;
+  mentions: MentionContext;
   pending?: boolean;
 }) {
   return (
@@ -34,9 +38,10 @@ function Bubble({
       {text && (
         <p
           dir="auto"
+          onCopy={copyMentions}
           className="text-sm leading-6 whitespace-pre-wrap wrap-anywhere"
         >
-          {text}
+          <MentionText text={text} context={mentions} />
         </p>
       )}
     </div>
@@ -51,7 +56,13 @@ function Note({ children }: { children: ReactNode }) {
   );
 }
 
-export function UserMessage({ message }: { message: ChatMessage }) {
+export function UserMessage({
+  message,
+  mentions,
+}: {
+  message: ChatMessage;
+  mentions: MentionContext;
+}) {
   return (
     <article>
       {message.steered && (
@@ -60,7 +71,7 @@ export function UserMessage({ message }: { message: ChatMessage }) {
           Steered
         </Note>
       )}
-      <Bubble text={message.text} images={message.images} />
+      <Bubble text={message.text} images={message.images} mentions={mentions} />
       <MessageMeta
         sentAt={message.sentAt}
         tokens={message.tokens}
@@ -73,8 +84,10 @@ export function UserMessage({ message }: { message: ChatMessage }) {
 /** Steers waiting for Pi stay pinned below the live reply until delivered. */
 export function PendingSteers({
   state,
+  mentions,
 }: {
   state: Pick<SessionView, "steered" | "steeringId" | "queue">;
+  mentions: MentionContext;
 }) {
   const sending = state.queue.find(({ id }) => id === state.steeringId);
   const pending = sending ? [...state.steered, sending] : state.steered;
@@ -99,7 +112,12 @@ export function PendingSteers({
               </>
             )}
           </Note>
-          <Bubble text={item.text} images={item.images} pending />
+          <Bubble
+            text={item.text}
+            images={item.images}
+            mentions={mentions}
+            pending
+          />
         </li>
       ))}
     </ul>

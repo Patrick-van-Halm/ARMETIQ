@@ -1,7 +1,11 @@
 {
   "$schema": "https://unpkg.com/knip@latest/schema.json",
-  "entry": ["src/main.tsx", "src-tauri/src/*.js"],
-  "project": ["src/**/*.{ts,tsx}", "src-tauri/src/*.js"],
+  "entry": ["src/main.tsx", "src-tauri/src/*.js", "tools/bundle-web-html.mjs"],
+  "project": [
+    "src/**/*.{ts,tsx}",
+    "src-tauri/src/*.js",
+    "tools/bundle-web-html.mjs"
+  ],
   "ignoreDependencies": [
     "typebox",
     "@earendil-works/pi-ai",

@@ -5,8 +5,11 @@ import { Checkbox } from "../components/ui/checkbox";
 import { InlineError } from "../components/ui/inline-error";
 import { Label } from "../components/ui/label";
 import { claudeLimitResetAt } from "../engine/claude-limit-reset";
-import { claudeLimitReply, claudeLimitSummary } from "../engine/pi-events";
-import { canCompose, type SessionView } from "../engine/pi-workspace-state";
+import {
+  canCompose,
+  claudeLimit,
+  type SessionView,
+} from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
 import { useAutoContinue } from "./use-auto-continue";
 
@@ -36,9 +39,7 @@ export function ConversationError({
       : null);
   const limit =
     session && !disconnected && !startError && !pi.state.run
-      ? message
-        ? claudeLimitSummary(message)
-        : claudeLimitReply(pi.state.items)
+      ? claudeLimit(pi.state)
       : null;
   const resetAt = limit
     ? claudeLimitResetAt(limit, pi.state.lastMessageAt ?? openedAt)

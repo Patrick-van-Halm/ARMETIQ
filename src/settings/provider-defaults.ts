@@ -1,3 +1,5 @@
+import { desktopPreferences } from "./desktop-preferences";
+
 const defaultsKey = "armetiq:provider-defaults";
 
 export type ProviderDefault = {
@@ -10,7 +12,7 @@ export type ProviderDefaults = Record<string, ProviderDefault>;
 export function readProviderDefaults(): ProviderDefaults {
   let stored: unknown;
   try {
-    stored = JSON.parse(localStorage.getItem(defaultsKey) ?? "{}");
+    stored = JSON.parse(desktopPreferences.read(defaultsKey) ?? "{}");
   } catch {
     return {};
   }
@@ -35,6 +37,6 @@ export function writeProviderDefault(
   value: ProviderDefault,
 ): ProviderDefaults {
   const defaults = { ...readProviderDefaults(), [provider]: value };
-  localStorage.setItem(defaultsKey, JSON.stringify(defaults));
+  desktopPreferences.write(defaultsKey, JSON.stringify(defaults));
   return defaults;
 }

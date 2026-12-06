@@ -1,18 +1,34 @@
 type Kind = "folder" | "file" | "session" | "skill";
-type Chip = { token: string; kind: Kind; label: string; title: string };
+export type Chip = {
+  token: string;
+  kind: Kind;
+  label: string;
+  title: string;
+  /** Session ID, skill name or workspace-relative path. */
+  target: string;
+};
 type Segment = string | Chip;
 
 export type MentionContext = {
   sessionTitles: Map<string, string>;
   skillNames: Set<string>;
+  /** Makes sent session chips open that session. */
+  openSession?: ((id: string) => void) | undefined;
+  /** Makes sent file chips open the file. */
+  openFile?: ((path: string) => void) | undefined;
 };
 
 // A mention becomes a chip once whitespace follows it, so typing a query stays plain text.
-const MENTION =
-  /(?:^|\s)(@"(?:[^"\\]|\\.)*"|@[^\s@"`]+|#[^\s#]+|\/[\w:-]+)(?=\s)/g;
+const TOKEN = String.raw`(?:^|\s)(@"(?:[^"\\]|\\.)*"|@[^\s@"\x60]+|#[^\s#]+|\/[\w:-]+)`;
+const MENTION = new RegExp(`${TOKEN}(?=\\s)`, "g");
+// Sent text is final, so a mention at the very end is complete too.
+const SENT_MENTION = new RegExp(`${TOKEN}(?=\\s|$)`, "g");
+
+export const CHIP_CLASS =
+  "mx-px inline-flex max-w-[min(14rem,calc(100%-2px))] h-5 items-center gap-1 rounded-md border border-border bg-muted relative -top-0.5 px-1.5 align-middle text-xs leading-none text-foreground select-none";
 
 // Lucide paths; see public/lucide-icon-license.txt.
-const iconPaths = {
+export const iconPaths = {
   folder:
     "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z",
   file: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M10 9H8M16 13H8M16 17H8",
@@ -53,9 +69,13 @@ function pathLabels(paths: string[]) {
   };
 }
 
-export function segmentsOf(text: string, context: MentionContext): Segment[] {
+export function segmentsOf(
+  text: string,
+  context: MentionContext,
+  sent = false,
+): Segment[] {
   const found: { start: number; token: string; kind: Kind; key: string }[] = [];
-  for (const match of text.matchAll(MENTION)) {
+  for (const match of text.matchAll(sent ? SENT_MENTION : MENTION)) {
     const token = match[1] ?? "";
     const start = (match.index ?? 0) + match[0].length - token.length;
     const body = token.slice(1);
@@ -96,6 +116,7 @@ export function segmentsOf(text: string, context: MentionContext): Segment[] {
       kind,
       label,
       title: `${KIND_NAMES[kind]}: ${detail}`,
+      target: key,
     });
     at = start + token.length;
   }
@@ -128,8 +149,7 @@ function chipNode({ token, kind, label, title }: Chip) {
   chip.dataset.token = token;
   chip.title = title;
   chip.setAttribute("aria-label", title);
-  chip.className =
-    "mx-px inline-flex max-w-[min(14rem,calc(100%-2px))] h-5 items-center gap-1 rounded-md border border-border bg-muted relative -top-0.5 px-1.5 align-middle text-xs leading-none text-foreground select-none";
+  chip.className = CHIP_CLASS;
   const text = document.createElement("span");
   text.className = "truncate";
   text.textContent = label;

@@ -69,12 +69,12 @@ export function WorktreeDialog({
 
   async function save() {
     setError(null);
-    const failure = await pi.saveWorktree(
+    const result = await pi.saveWorktree(
       { name, branch: branch.trim(), prefix },
       edit,
     );
-    if (failure) {
-      setError(failure);
+    if (result.error) {
+      setError(result.error);
       return;
     }
     if (edit) saveWorktreeLabel(edit.root, name, edit.folder);

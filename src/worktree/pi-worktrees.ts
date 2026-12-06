@@ -52,10 +52,12 @@ async function saveWorktree(
 ) {
   const state = readState();
   if (!state.workspace || !canChangeSession(state))
-    return "Wait for the current action to finish and try again.";
+    return { error: "Wait for the current action to finish and try again." };
   update((s) => ({ ...s, operation: "worktree" }));
   try {
+    let root: string;
     if (edit) {
+      root = edit.root;
       const renamed = await invoke<string>("rename_worktree", {
         root: edit.root,
         branch: edit.branch,
@@ -67,11 +69,13 @@ async function saveWorktree(
           ...s,
           workspace: { ...workspace, branch: renamed },
         }));
-    } else await invoke("create_worktree", { name, branch, prefix });
+    } else {
+      root = await invoke<string>("create_worktree", { name, branch, prefix });
+    }
     await refreshSessions(false);
-    return null;
+    return { root };
   } catch (error) {
-    return errorText(error, "Could not save the worktree.");
+    return { error: errorText(error, "Could not save the worktree.") };
   } finally {
     update((s) => ({ ...s, operation: null }));
   }

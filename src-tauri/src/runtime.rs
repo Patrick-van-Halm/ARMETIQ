@@ -2,7 +2,6 @@ use std::{
     collections::HashMap,
     io::{self, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -19,9 +18,11 @@ use crate::{
     external_link::open_https,
     iterative_prompt::{Attempt, Validation},
     prompt_image::PromptImage,
+    remote_server::{EngineChild, EngineStdin},
 };
 
 mod auth;
+mod engine_log;
 mod settings;
 
 pub use settings::SettingsSession;
@@ -89,9 +90,22 @@ impl Connection {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LaunchMode {
+    Active,
+    Spare,
+    Restart,
+}
+
+impl LaunchMode {
+    fn new(spare: bool) -> Self {
+        if spare { Self::Spare } else { Self::Active }
+    }
+}
+
 pub struct PiProcess {
-    child: Child,
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    child: EngineChild,
+    stdin: Arc<Mutex<Option<EngineStdin>>>,
     connection: Arc<Mutex<Connection>>,
     retired: Arc<AtomicBool>,
     speed: Arc<tempfile::TempDir>,
@@ -107,7 +121,14 @@ impl PiProcess {
         process_id: String,
         muted: bool,
     ) -> Result<Self, String> {
-        Self::spawn(executable, workspace_session, app, process_id, muted, None)
+        Self::spawn(
+            executable,
+            workspace_session,
+            app,
+            process_id,
+            LaunchMode::new(muted),
+            None,
+        )
     }
 
     // The stack session caller supplies the manifest and native helper dispatch.
@@ -126,7 +147,7 @@ impl PiProcess {
             Some(workspace_session),
             app,
             process_id,
-            muted,
+            LaunchMode::new(muted),
             Some(manifest),
         )
     }
@@ -136,18 +157,22 @@ impl PiProcess {
         workspace_session: Option<(&Path, &Path, bool, &Path)>,
         app: AppHandle,
         process_id: String,
-        muted: bool,
+        mode: LaunchMode,
         stack_manifest: Option<PathBuf>,
     ) -> Result<Self, String> {
+        let app_data = crate::app_data(&app)?;
+        let scratch = app_data.join("scratch");
+        std::fs::create_dir_all(&scratch)
+            .map_err(|err| format!("Could not prepare engine scratch directory: {err}"))?;
         let speed = tempfile::Builder::new()
             .prefix("armetiq-pi-")
-            .tempdir()
+            .tempdir_in(scratch)
             .map_err(|err| format!("Could not prepare model controls: {err}"))?;
         let speed_file = match workspace_session {
             Some((_, session_dir, _, _)) => session_dir.join("model-speed.json"),
             None => speed.path().join("preference.json"),
         };
-        let mut cmd = crate::pi_command::build(
+        let cmd = crate::pi_command::build(
             executable,
             workspace_session,
             &app,
@@ -155,22 +180,30 @@ impl PiProcess {
             speed.path(),
             &speed_file,
         )?;
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| format!("Could not launch the Pi engine: {err}"))?;
-        let mut stdin = child.stdin.take().expect("Pi stdin is piped");
-        let stdout = child.stdout.take().expect("Pi stdout is piped");
-        let (history_id, command) = history_request();
-        if let Err(err) = send(&mut stdin, &command) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
-        }
+        let (mut child, mut stdin, stdout, stderr) = crate::remote_server::spawn_engine(
+            &app_data,
+            cmd,
+            workspace_session.map(|(cwd, ..)| cwd),
+            speed.path(),
+        )?;
+        let stderr_tail = stderr.map(engine_log::capture);
+        let transcript_dir = workspace_session.map(|(_, dir, ..)| dir.to_path_buf());
+        // A spare can load its workspace without projecting history until it is opened.
+        let history_request = if matches!(mode, LaunchMode::Spare) {
+            None
+        } else {
+            let (id, command) = history_request();
+            if let Err(err) = send(&mut stdin, &command) {
+                child.stop();
+                return Err(err);
+            }
+            Some(id)
+        };
         let connection = Arc::new(Mutex::new(Connection {
-            history_request: Some(history_id),
+            history_request,
             ..Connection::default()
         }));
-        let retired = Arc::new(AtomicBool::new(muted));
+        let retired = Arc::new(AtomicBool::new(!matches!(mode, LaunchMode::Active)));
         let reader_state = connection.clone();
         let reader_retired = retired.clone();
         let stdin = Arc::new(Mutex::new(Some(stdin)));
@@ -401,6 +434,8 @@ impl PiProcess {
                 emit(record);
                 Ok(())
             });
+            // Read before locking: the tail can take a moment to arrive after stdout closes.
+            let stderr = engine_log::tail(stderr_tail.as_ref());
             if let Ok(mut state) = lock(&reader_state) {
                 let was_ready = state.ready;
                 state.closed = true;
@@ -420,6 +455,12 @@ impl PiProcess {
                     }
                     Ok(()) => "The Pi engine disconnected. Reopen the session to continue.".to_owned(),
                 };
+                // Retired engines were stopped on purpose; their exit needs no record.
+                if !reader_retired.load(Ordering::Acquire)
+                    && let Some(dir) = &transcript_dir
+                {
+                    let _ = engine_log::record_exit(dir, &message, &stderr);
+                }
                 emit(json!({"type": "host_exit", "message": message}));
             }
         });
@@ -467,7 +508,7 @@ impl PiProcess {
             workspace_session,
             app.clone(),
             process_id.to_owned(),
-            true,
+            LaunchMode::Restart,
             self.stack_manifest.clone(),
         )?;
         if self.speed_file != next.speed_file {
@@ -516,7 +557,7 @@ impl PiProcess {
         let mut state = lock(&self.connection)?;
         // The reader emits under this lock, so no event is lost between unmuting and replaying.
         self.retired.store(false, Ordering::Release);
-        if !state.ready {
+        if !state.ready && state.history_request.is_some() {
             // The startup replay is still running and reports readiness when it finishes.
             return Ok(());
         }
@@ -706,14 +747,13 @@ impl Drop for PiProcess {
         }
         let deadline = Instant::now() + Duration::from_millis(800);
         while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => thread::sleep(Duration::from_millis(20)),
+            match self.child.has_exited() {
+                Ok(true) => return,
+                Ok(false) => thread::sleep(Duration::from_millis(20)),
                 Err(_) => break,
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.stop();
     }
 }
 
@@ -774,7 +814,7 @@ fn emit_ready(state: &mut Connection, emit: &impl Fn(Value)) {
     }
 }
 
-fn write_command(stdin: &Mutex<Option<ChildStdin>>, command: &Value) -> Result<(), String> {
+fn write_command(stdin: &Mutex<Option<EngineStdin>>, command: &Value) -> Result<(), String> {
     let mut writer = stdin
         .lock()
         .map_err(|_| "The Pi engine command stream is unavailable.")?;
@@ -784,7 +824,7 @@ fn write_command(stdin: &Mutex<Option<ChildStdin>>, command: &Value) -> Result<(
     )
 }
 
-fn send(stdin: &mut ChildStdin, command: &Value) -> Result<(), String> {
+fn send(stdin: &mut dyn Write, command: &Value) -> Result<(), String> {
     let mut line = serde_json::to_vec(command)
         .map_err(|err| format!("Could not encode engine command: {err}"))?;
     line.push(b'\n');

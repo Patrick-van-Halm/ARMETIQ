@@ -371,7 +371,7 @@ pub fn create_worktrees(
     name: &str,
     branch: &str,
     prefix: &str,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let (stack, group) = snapshot(&workspace.root, &workspace.main_root)?;
     let name = name.trim();
     let generated = Uuid::new_v4().simple().to_string();
@@ -478,7 +478,7 @@ pub fn create_worktrees(
             .join("\n");
         return Err(format!("{err}\nStack destinations:\n{labels}"));
     }
-    Ok(())
+    Ok(dir)
 }
 
 pub fn discovery_workspaces(

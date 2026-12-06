@@ -5,6 +5,8 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command";
+import { remoteFolder } from "@/display-path";
+import { RemoteFolderIcon } from "./remote/remote-folder-icon";
 import type { Stack } from "./stack/stack-members";
 import { displayPath, folderName } from "./workspace-sidebar";
 
@@ -91,6 +93,10 @@ export function WorkspaceMenuList({
     const path = stack
       ? stack.members.map((member) => folderName(member.path)).join(", ")
       : displayPath(folder);
+    const remote = stack ? null : remoteFolder(folder);
+    const connection =
+      remote &&
+      `${remote.kind === "ssh" ? "SSH" : "WSL"} · ${remote.connection}`;
     const current = folder === currentPath;
     const active = folder === activeFolder;
     const accessed = accessTimes[folder];
@@ -107,17 +113,25 @@ export function WorkspaceMenuList({
       >
         {stack ? (
           <Layers aria-hidden="true" className="text-primary" />
+        ) : remote ? (
+          <RemoteFolderIcon kind={remote.kind} />
         ) : (
           <Folder aria-hidden="true" className="text-primary" />
         )}
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium">
-            {stack ? stack.name : folderName(path)}
+            {stack ? stack.name : folderName(remote?.path ?? path)}
             {favorite && <span className="sr-only"> (favorite)</span>}
           </span>
           <span className="block truncate font-mono text-[0.7rem] text-muted-foreground">
-            {path}
+            {remote?.path ?? path}
           </span>
+          {connection && (
+            <span className="block truncate text-[0.625rem] leading-tight text-muted-foreground/80">
+              <span className="sr-only">Remote folder, </span>
+              {connection}
+            </span>
+          )}
         </span>
         {current ? (
           <span className="shrink-0 text-xs text-muted-foreground">

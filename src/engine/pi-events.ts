@@ -16,6 +16,7 @@ type SessionSummary = {
   title: string;
   updatedAt: number;
   lastMessageAt: number | null;
+  lastUserMessageAt: number | null;
   empty: boolean;
   archived: boolean;
 };
@@ -62,6 +63,7 @@ export type ToolActivity = {
 };
 export type SubagentRun = {
   id: string;
+  name?: string;
   model: string;
   effort?: string;
   speed?: "default" | "fast" | "ultrafast";
@@ -351,10 +353,11 @@ export function readSubagent(result: unknown): { subagent?: SubagentRun } {
       },
     ];
   });
-  const { effort, speed, tokens } = run;
+  const { effort, name, speed, tokens } = run;
   return {
     subagent: {
       id: run.id,
+      ...(typeof name === "string" && name.trim() && { name: name.trim() }),
       model: run.model,
       ...(typeof effort === "string" && effort.trim() && { effort }),
       ...((speed === "default" ||

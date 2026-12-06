@@ -2,6 +2,7 @@ import { renameSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Type } from "typebox";
+import { generateTitle } from "./name-session.js";
 import { PiWorker } from "./pi-rpc-worker.js";
 
 const questionPrefix = "armetiq-subagent-question:";
@@ -13,6 +14,28 @@ const transcriptLimit = 200;
 const turnLimit = 30 * 60_000;
 
 const result = (text, details, isError = false) => ({ content: [{ type: "text", text }], details, ...(isError ? { isError } : {}) });
+const firstLine = (text) => [...(text.trim().split("\n")[0] ?? "")].slice(0, 72).join("");
+
+// Names the subagent from a new task like a session: its first line now, a model title when ready.
+function nameSubagent(sub, task, ctx) {
+  sub.name = firstLine(task);
+  const naming = generateTitle(task, ctx, sub.model).catch(() => "");
+  sub.naming = naming;
+  naming.then((name) => {
+    if (!name || sub.naming !== naming) return;
+    sub.name = name;
+    sub.update?.();
+  });
+}
+
+// A finished result can't change later, so it waits briefly for a pending model title.
+const nameWait = 5_000;
+async function settleName(sub) {
+  let timer;
+  await Promise.race([sub.naming, new Promise((resolve) => { timer = setTimeout(resolve, nameWait); })]);
+  clearTimeout(timer);
+}
+
 const problem = (error) => (error instanceof Error ? error.message : "The subagent failed.");
 
 async function readJson(path) {
@@ -273,24 +296,24 @@ export default async function (pi) {
     exposure: "model-only",
     description: "Start a subagent on a self-contained task, or continue one by id to answer its question or follow up. It has your workspace tools, possibly on another model, but not this conversation, so include every detail it needs. Relay its questions for you or another subagent.",
     promptSnippet: "Delegate a task to a subagent, or answer a subagent's question",
-    promptGuidelines: ["Use subagent when the user asks for workers or substantial independent work can run in parallel; do a few reads, one search, short comparisons and tightly coupled steps yourself. Give each worker its objective, sources, constraints and expected evidence; reuse its findings and verify important claims it does not support. Relay peer questions to the named worker and return the reply."],
+    promptGuidelines: ["Delegate when asked or for substantial independent work. Give each worker exactly one task with its objective, sources, constraints and expected evidence. Answer blocking questions on that task. For a later task, reuse the worker only if it is similar and its prior context helps; otherwise start fresh. Do small or tightly coupled work yourself. Relay peer questions and verify unsupported claims. Match each subagent call to its result before reporting status. Use finished results even after a long wait; elapsed time alone does not mean a timeout."],
     parameters: Type.Object({
       task: Type.String({ minLength: 1, maxLength: 16_000, description: "The task, your answer to its question, or a follow-up" }),
       id: Type.Optional(Type.String({ minLength: 1, maxLength: 20, description: "Continue this subagent instead of starting a new one" })),
     }),
     async execute(_id, { task, id }, signal, onUpdate, ctx) {
       let sub = id ? subagents.get(id) : undefined;
-      if (id && !sub) return result(`There is no subagent ${id}. Running subagents: ${[...subagents.keys()].join(", ") || "none"}.`, {}, true);
+      if (id && !sub) return result(`Subagent ${id} is not available in this Pi engine session. IDs from earlier engine sessions cannot be reused. Known IDs in this session: ${[...subagents.keys()].join(", ") || "none"}. If you still need the work, call subagent without an id and include the task and any relevant prior findings. No replacement was started.`, {}, true);
       if (sub?.pause) return result(`Subagent ${id} is busy. Wait for its current call to finish.`, {}, true);
       if (sub?.worker.error) {
         subagents.delete(sub.id);
         roster.write();
-        return result(`Subagent ${sub.id} has stopped: ${sub.worker.error}`, {}, true);
+        return result(`Subagent ${sub.id} has stopped: ${sub.worker.error} This worker cannot be resumed. If you still need the work, call subagent without an id and include the task and any relevant prior findings. No replacement was started.`, {}, true);
       }
       const answers = () => (sub.userAnswers.length ? `\n\nThe user answered the subagent's questions:\n${sub.userAnswers.join("\n")}` : "");
       const details = () => ({
         subagent: {
-          id: sub.id, model: sub.model.name, effort: sub.effort, speed: sub.speed,
+          id: sub.id, name: sub.name, model: sub.model.name, effort: sub.effort, speed: sub.speed,
           tokens: sub.tokens, transcript: [...sub.transcript],
         },
       });
@@ -321,8 +344,10 @@ export default async function (pi) {
       sub.ui = ctx.ui;
       sub.update = () => onUpdate?.(result(`Subagent ${sub.id} (${sub.model.name}) is working…`, details()));
       record(sub, "orchestrator", task);
-      sub.update();
       const pending = sub.question;
+      // Answers and relayed peer questions continue the current task, so only new work renames it.
+      if (!pending && !task.startsWith("Question from subagent ")) nameSubagent(sub, task, ctx);
+      sub.update();
       sub.question = undefined;
       const begin = pending
         ? async () => sub.worker.send({ type: "extension_ui_response", id: pending.id, value: task })
@@ -343,10 +368,11 @@ export default async function (pi) {
       try {
         sub.userAnswers = [];
         const outcome = await runTurn(sub, begin, AbortSignal.any([AbortSignal.timeout(turnLimit), ...(signal ? [signal] : [])]));
+        await settleName(sub);
         if (outcome.answer !== undefined) {
           setStatus("finished; can answer questions");
           const assignment = sub.task.replace(/\s+/g, " ").slice(0, 160);
-          return result(`Subagent ${sub.id} (${sub.model.name}) finished:\nAssignment: ${assignment}\n\n${outcome.answer}${answers()}\n\nSend a follow-up with id "${sub.id}" if needed.`, details());
+          return result(`Subagent ${sub.id} (${sub.model.name}) finished:\nAssignment: ${assignment}\n\n${outcome.answer}${answers()}\n\nSend a follow-up with id "${sub.id}" if needed in this Pi engine session. After an engine restart, omit the id and include the context the new worker needs.`, details());
         }
         const { question, to } = outcome.question;
         setStatus("waiting for an answer");

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect } from "react";
+import { desktopPreferences } from "../settings/desktop-preferences";
 import { readProviderDefaults } from "../settings/provider-defaults";
 import { errorText } from "./pi-events";
 import { finishProviderAuth } from "./pi-session-events";
@@ -39,7 +40,7 @@ export function usePiProvider(
           "model_settings",
           change ? { change } : undefined,
         );
-        const lastProvider = localStorage.getItem(lastProviderKey);
+        const lastProvider = desktopPreferences.read(lastProviderKey);
         if (!change) {
           const { active, models } = modelSettings;
           const activeAvailable = models.some(
@@ -91,7 +92,7 @@ export function usePiProvider(
               provider === active.provider && id === active.id,
           )
         ) {
-          localStorage.setItem(lastProviderKey, active.provider);
+          desktopPreferences.write(lastProviderKey, active.provider);
         }
       } catch (error) {
         modelSettingsError = `${change ? "Could not change" : "Could not load"} model settings: ${errorText(error, "No model settings were returned.")}`;

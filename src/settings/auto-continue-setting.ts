@@ -1,24 +1,18 @@
 import { useSyncExternalStore } from "react";
+import { desktopPreferences } from "./desktop-preferences";
 
 const autoContinueKey = "armetiq:auto-continue-after-limit";
 const changed = "armetiq:auto-continue-after-limit-changed";
 
-const read = () => localStorage.getItem(autoContinueKey) === "true";
+const read = () => desktopPreferences.read(autoContinueKey) === "true";
 
 function subscribe(onChange: () => void) {
-  const onStorage = (event: StorageEvent) => {
-    if (event.key === autoContinueKey) onChange();
-  };
   window.addEventListener(changed, onChange);
-  window.addEventListener("storage", onStorage);
-  return () => {
-    window.removeEventListener(changed, onChange);
-    window.removeEventListener("storage", onStorage);
-  };
+  return () => window.removeEventListener(changed, onChange);
 }
 
 function write(next: boolean) {
-  localStorage.setItem(autoContinueKey, String(next));
+  desktopPreferences.write(autoContinueKey, String(next));
   window.dispatchEvent(new Event(changed));
 }
 

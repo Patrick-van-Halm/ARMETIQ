@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { delimiter, extname, join, resolve } from "node:path";
 import { createLocalBashOperations } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { registerProcessStatus } from "./process-status.js";
+import { registerWaitFor } from "./wait-for.js";
 import { cleanDiff, cleanStatus, list, summarizeRun } from "./run-output.js";
 import { exposure } from "./tool-exposure.js";
 
@@ -242,7 +244,7 @@ function registerCheck(pi, cwd) {
   pi.registerTool({
     name: "check",
     label: "Check",
-    description: "Run a test, build or lint command; returns the exit code, failures with locations and totals. The full output is saved to a log.",
+    description: "Verify with a test, build or lint command. Returns the exit code, failure locations and totals; read or grep the saved log if clipped.",
     promptSnippet: "Run tests or builds and summarize failures",
     parameters: Type.Object({
       command: Type.String({ description: "Test, build or lint command" }),
@@ -290,6 +292,8 @@ function registerCheck(pi, cwd) {
 export function registerWorkspaceTools(pi, cwd) {
   registerGit(pi, cwd);
   registerCheck(pi, cwd);
+  registerWaitFor(pi);
+  registerProcessStatus(pi);
   pi.registerTool({
     name: "project_info",
     exposure: exposure("project_info"),

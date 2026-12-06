@@ -4,6 +4,8 @@ use tauri::Url;
 use tauri::WebviewWindow;
 
 #[cfg(windows)]
+mod research_proxy;
+#[cfg(windows)]
 mod windows;
 
 #[derive(Default, Clone, Serialize)]
@@ -44,27 +46,68 @@ pub struct Page {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchResult {
-    title: String,
+    title_html: String,
     url: String,
-    snippet: String,
+    snippet_html: String,
+}
+
+#[derive(Serialize)]
+pub struct BrowserCapture {
+    image: String,
+    width: f64,
+    height: f64,
+    url: String,
+    title: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct InspectBox {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct InspectedElement {
+    selector: String,
+    tag: String,
+    text: String,
+    html: String,
+    styles: std::collections::BTreeMap<String, String>,
+    rect: InspectBox,
 }
 
 #[cfg(not(windows))]
 const UNAVAILABLE: &str = "The built-in browser is available on Windows only.";
 
 #[tauri::command]
-pub async fn browser_status(window: WebviewWindow) -> Result<BrowserState, String> {
+pub async fn browser_status(
+    window: WebviewWindow,
+    research: Option<bool>,
+) -> Result<BrowserState, String> {
     #[cfg(windows)]
-    return windows::on_main(window, |_| Ok(windows::status())).await;
+    return windows::on_main(window, move |_| {
+        Ok(windows::status(research.unwrap_or_default()))
+    })
+    .await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
 
 #[tauri::command]
-pub async fn browser_layout(window: WebviewWindow, bounds: Option<Bounds>) -> Result<(), String> {
+pub async fn browser_layout(
+    window: WebviewWindow,
+    bounds: Option<Bounds>,
+    research: Option<bool>,
+) -> Result<(), String> {
     #[cfg(windows)]
-    return windows::on_main(window, move |_| windows::layout(bounds)).await;
+    return windows::on_main(window, move |_| {
+        windows::layout(bounds, research.unwrap_or_default())
+    })
+    .await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -74,14 +117,25 @@ pub async fn browser_navigate(
     window: WebviewWindow,
     input: String,
     search: Option<bool>,
+    research: Option<bool>,
 ) -> Result<String, String> {
     #[cfg(windows)]
-    return windows::on_main(window, move |window| {
+    {
         let target = destination(&input, search.unwrap_or_default())?;
-        windows::navigate(window, &target)?;
-        Ok(target.into())
-    })
-    .await;
+        let proxy = if research.unwrap_or_default() {
+            if target.scheme() != "https" || target.port_or_known_default() != Some(443) {
+                return Err("Rendered research requires an HTTPS address on port 443.".into());
+            }
+            Some(research_proxy::port().await?)
+        } else {
+            None
+        };
+        return windows::on_main(window, move |window| {
+            windows::navigate(window, &target, proxy)?;
+            Ok(target.into())
+        })
+        .await;
+    }
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -98,9 +152,33 @@ pub async fn browser_history(window: WebviewWindow, action: History) -> Result<(
 pub async fn browser_page(
     window: WebviewWindow,
     navigation_id: Option<u64>,
+    research: Option<bool>,
 ) -> Result<Page, String> {
     #[cfg(windows)]
-    return windows::page(window, navigation_id).await;
+    return windows::page(window, navigation_id, research.unwrap_or_default()).await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+#[tauri::command]
+pub async fn browser_capture(
+    window: WebviewWindow,
+    research: bool,
+) -> Result<BrowserCapture, String> {
+    #[cfg(windows)]
+    return windows::annotate::capture(window, research).await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+#[tauri::command]
+pub async fn browser_inspect(
+    window: WebviewWindow,
+    research: bool,
+    boxes: Vec<InspectBox>,
+) -> Result<Vec<Option<InspectedElement>>, String> {
+    #[cfg(windows)]
+    return windows::annotate::inspect(window, research, boxes).await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -174,25 +252,8 @@ fn public_url(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        return !matches!(
-            ip.octets(),
-            [0 | 10 | 127 | 224..=255, ..]
-                | [100, 64..=127, ..]
-                | [169, 254, ..]
-                | [172, 16..=31, ..]
-                | [192, 0 | 168, ..]
-                | [198, 18 | 19, ..]
-        );
-    }
-    if let Some(host) = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-    {
-        return host.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| {
-            let prefix = ip.segments()[0];
-            (0x2000..=0x3fff).contains(&prefix) && prefix != 0x2002
-        });
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse() {
+        return public_ip(ip);
     }
     let host = host.trim_end_matches('.');
     host.contains('.')
@@ -206,6 +267,25 @@ fn public_url(url: &Url) -> bool {
         ]
         .iter()
         .any(|suffix| host.ends_with(suffix))
+}
+
+#[cfg(any(windows, test))]
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => !matches!(
+            ip.octets(),
+            [0 | 10 | 127 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [169, 254, ..]
+                | [172, 16..=31, ..]
+                | [192, 0 | 168, ..]
+                | [198, 18 | 19, ..]
+        ),
+        std::net::IpAddr::V6(ip) => {
+            let prefix = ip.segments()[0];
+            (0x2000..=0x3fff).contains(&prefix) && prefix != 0x2002
+        }
+    }
 }
 
 #[cfg(test)]

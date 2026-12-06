@@ -1,6 +1,5 @@
-// Pure helpers for the read and edit wrappers in file-tools.js: argument parsing, line numbers, a
-// head-and-tail view of long files, and pattern matches inside one file. No Pi imports, so tests
-// can load them.
+// Pure helpers for the read and edit wrappers in file-tools.js: argument parsing, recovery hints,
+// line numbers, a head-and-tail view of long files, and pattern matches inside one file.
 import { blockHeader, indentOf, matchBlocks } from "./enclosing-blocks.js";
 
 export const message = (error) => (error instanceof Error ? error.message : String(error));
@@ -20,6 +19,15 @@ export const missingManifestHint = (path, error) =>
   /ENOENT|not found/i.test(message(error)) && manifests.test(path ?? "")
     ? new Error(`${message(error)}\nNo ${path.split(/[\\/]/).pop()} here. Use project_info for the languages, scripts and test command instead of guessing files.`)
     : error;
+
+export function editAnchorHint(error) {
+  const text = message(error);
+  const missing = /^Could not find (?:the exact text|edits\[\d+\]) in /i.test(text);
+  const ambiguous = /^Found \d+ occurrences of (?:the text|edits\[\d+\]) in /i.test(text);
+  if (!missing && !ambiguous) return error;
+  const context = ambiguous ? " Include a distinctive adjacent line in both oldText and newText." : "";
+  return new Error(`${text}\nRead a small range around the target. Copy the file text into oldText without the displayed line numbers, preserving indentation and newlines.${context}`, { cause: error });
+}
 
 // Edits grouped by file, in first-seen order; an edit without a path changes the main file.
 export function byFile(path, edits) {

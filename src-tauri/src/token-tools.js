@@ -305,6 +305,9 @@ export default function (pi) {
       return withLspNote(event, ctx, output ? { ...replace(output), structuredContent: event.structuredContent } : undefined);
     }
     if (isFileChange(event.toolName)) return withLspNote(event, ctx, undefined);
+    if (event.toolName === "grep" && event.isError && event.parentToolCallId && text && /^(?:rg: )?(?:regex parse error:|PCRE2: error compiling pattern)/i.test(text)) {
+      return replace(`${text}\nUse literal: true for exact text. For a regex in codemode, use a String.raw template or double each backslash in a JS string.`);
+    }
     if (text === null || event.isError || event.parentToolCallId) return undefined;
     if (event.toolName === "read") return shrinkRead(event, ctx, text);
     if (event.toolName === "codemode") {

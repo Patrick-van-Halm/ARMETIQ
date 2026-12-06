@@ -83,7 +83,7 @@ pub fn create_worktree(
     name: &str,
     branch: &str,
     prefix: &str,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let name = name.trim();
     let name = if name.is_empty() {
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -126,15 +126,15 @@ pub fn create_worktree(
     } else {
         return Err(git_error(&args, &output));
     };
-    fs::create_dir_all(directory)
-        .map_err(|err| format!("Could not prepare the worktrees folder: {err}"))?;
-    let path = directory.join(&name);
-    match fs::symlink_metadata(&path) {
-        Ok(_) => return Err(format!("A worktree folder named {name} already exists.")),
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("Could not check the worktree folder: {err}")),
-    }
-    let path = path.to_str().ok_or("The worktree path is not UTF-8.")?;
+    let remote = ssh(&workspace.root);
+    let (path, root) = if remote {
+        crate::remote_server::ssh_worktrees::new_worktree(directory, &name)?
+    } else {
+        let path = new_local_worktree(directory, &name)?;
+        let root = PathBuf::from(&path);
+        (path, root)
+    };
+    let path = path.as_str();
     match commit {
         Some(commit) => checked_git(
             &workspace.root,
@@ -145,7 +145,29 @@ pub fn create_worktree(
             &["worktree", "add", "--orphan", "-b", &branch, "--", path],
         )?,
     };
-    Ok(())
+    if remote {
+        Ok(root)
+    } else {
+        canonical_directory(&root)
+    }
+}
+
+fn ssh(root: &Path) -> bool {
+    crate::remote_server::ssh_location(root).is_some()
+}
+
+fn new_local_worktree(directory: &Path, name: &str) -> Result<String, String> {
+    fs::create_dir_all(directory)
+        .map_err(|err| format!("Could not prepare the worktrees folder: {err}"))?;
+    let path = directory.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Err(format!("A worktree folder named {name} already exists.")),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("Could not check the worktree folder: {err}")),
+    }
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| "The worktree path is not UTF-8.".into())
 }
 
 fn check_new_branch(root: &Path, name: &str) -> Result<(), String> {
@@ -221,16 +243,28 @@ pub fn remove_worktree(
     let registered = list_checkouts(&main, directory)?
         .into_iter()
         .find(|checkout| checkout.root == root && checkout.worktree_action == Some(action))
-        .ok_or("This worktree is not managed by ARMETIQ or its folder status changed. Refresh the worktree list and try again.")?;
+        .ok_or("This worktree's folder status changed. Refresh the worktree list and try again.")?;
     if registered.locked {
         return Err("This worktree is locked in Git. Unlock it before removing it.".into());
     }
-    if registered.branch.is_none() {
+    // A detached checkout is safe to remove only when its commit is kept by a branch or tag.
+    let unreachable = || -> Result<bool, String> {
+        let refs = ["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)"];
+        Ok(checked_git(root, &refs)?.stdout.is_empty())
+    };
+    if registered.branch.is_none() && (action == WorktreeAction::Cleanup || unreachable()?) {
         return Err(
-            "ARMETIQ cannot remove a worktree with no branch because it may contain commits that are not on any branch.".into(),
+            "ARMETIQ cannot remove this detached worktree because its commit is not on any branch or tag. Create a branch for it first.".into(),
         );
     }
-    let path = root.to_str().ok_or("The worktree path is not UTF-8.")?;
+    let path = if ssh(root) {
+        crate::remote_server::ssh_worktrees::linux_path(root)?
+    } else {
+        root.to_str()
+            .ok_or("The worktree path is not UTF-8.")?
+            .to_owned()
+    };
+    let path = path.as_str();
     let remove = || checked_git(&main.root, &["worktree", "remove", "--", path]);
     if action == WorktreeAction::Cleanup {
         remove()?;
@@ -269,6 +303,9 @@ pub fn remove_worktree(
 }
 
 pub fn list_checkouts(workspace: &Workspace, directory: &Path) -> Result<Vec<Checkout>, String> {
+    if ssh(&workspace.root) {
+        return crate::remote_server::ssh_worktrees::checkouts(workspace, directory);
+    }
     // Older builds created worktrees directly in the parent `worktrees` folder.
     let managed: Vec<_> = [Some(directory), directory.parent()]
         .into_iter()
@@ -301,8 +338,7 @@ pub fn list_checkouts(workspace: &Workspace, directory: &Path) -> Result<Vec<Che
                 .map(|directory| directory.join(name))
         })();
         let (root, worktree_action) = if let Some(root) = linked_worktree_path(record) {
-            let action = (managed_root.as_ref() == Some(&root)).then_some(WorktreeAction::Delete);
-            (root, action)
+            (root, Some(WorktreeAction::Delete))
         } else {
             let root = managed_root?;
             if !matches!(fs::symlink_metadata(&root), Err(error) if error.kind() == ErrorKind::NotFound) {
@@ -327,6 +363,9 @@ pub fn open(path: &Path) -> Result<Workspace, String> {
 }
 
 fn resolve(path: &Path, allow_init: bool) -> Result<Workspace, String> {
+    if crate::remote_server::ssh_location(path).is_some() {
+        return crate::remote_server::resolve_ssh(path, allow_init);
+    }
     let selected_path = canonical_directory(path)?;
     let probe = ["rev-parse", "--is-inside-work-tree"];
     let mut discovery = git(&selected_path, &probe)?;
@@ -517,11 +556,18 @@ fn main_worktree(root: &Path, common_dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<Output, String> {
+    if crate::remote_server::ssh_location(path).is_some() {
+        return crate::remote_server::ssh_git(path, args);
+    }
     let mut command = Command::new("git");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    // Windows Git treats files owned by a WSL user as unsafe. The user chose this folder.
+    if crate::remote_server::wsl_location(path).is_some() {
+        command.args(["-c", "safe.directory=*"]);
     }
     command.current_dir(path).args(args);
     // Scope discovery to the selected folder without changing the parent process environment.
@@ -603,9 +649,14 @@ pub fn find_paths(root: &Path, query: &str) -> Result<Vec<String>, String> {
         .collect();
     matches.sort_unstable();
     matches.dedup();
+    // An SSH folder can't be checked locally; Git listed its files moments ago.
+    let remote = crate::remote_server::ssh_location(root).is_some();
     Ok(matches
         .into_iter()
         .filter(|(_, path)| {
+            if remote {
+                return true;
+            }
             let folder = path.ends_with('/');
             root.join(path.trim_end_matches('/'))
                 .symlink_metadata()
@@ -776,5 +827,36 @@ mod tests {
         fs::remove_file(linked.join(".git")).unwrap();
         assert!(restore(&data).is_err());
         assert!(!linked.join(".git").exists());
+    }
+
+    #[test]
+    fn removes_external_detached_worktree_only_when_its_commit_is_kept() {
+        let fixture = tempfile::tempdir().unwrap();
+        let main = fixture.path().join("main");
+        fs::create_dir(&main).unwrap();
+        let workspace = open(&main).unwrap();
+        let commit = |root: &Path| {
+            let args = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+            let args = [&args[..], &["commit", "--allow-empty", "--no-gpg-sign", "-m", "x"]].concat();
+            checked_git(root, &args).unwrap();
+        };
+        commit(&main);
+        let managed = fixture.path().join("managed");
+        for name in ["kept", "lost"] {
+            let path = fixture.path().join(name);
+            checked_git(&main, &["worktree", "add", "--detach", path.to_str().unwrap()]).unwrap();
+        }
+        commit(&fixture.path().join("lost"));
+
+        let checkouts = list_checkouts(&workspace, &managed).unwrap();
+        assert_eq!(checkouts.len(), 3);
+        assert!(checkouts[1..].iter().all(|c| c.worktree_action == Some(WorktreeAction::Delete)));
+        let remove = |name: &str| {
+            let root = canonical_directory(&fixture.path().join(name)).unwrap();
+            remove_worktree(&workspace, &managed, &root, WorktreeAction::Delete, false)
+        };
+        assert!(remove("lost").is_err());
+        assert!(matches!(remove("kept"), Ok(WorktreeRemoval::Removed)));
+        assert!(!fixture.path().join("kept").exists());
     }
 }

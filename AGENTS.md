@@ -8,21 +8,27 @@ ARMETIQ is its own product, built on Pi. Use **ARMETIQ** as the product name in 
 
 Verify assumptions about the project, environment, and behavior before relying on them. Reuse a routine check only if you verified the same thing in the current conversation no more than five messages back and nothing relevant has changed. Run the required completion checks on the final changes regardless.
 
+When delegating work based on a past session, give the worker the full session UUID and the message IDs for both the claim and its evidence. Assign each shared benchmark to one worker. Have the parent run the required gates on the combined changes; a focused worker result does not replace a required full benchmark.
+
 ## Completion gates
 
 Before declaring a code change complete:
 
-1. **Type-check the final changes.** Run `npx tsc --noEmit` for TypeScript changes and `cargo check` from `src-tauri` for Rust changes. Run both when both are affected. The applicable checks must pass.
+1. **Type-check the final changes.** For TypeScript changes, a passing `npm run check:web` includes `tsc --noEmit`; do not run it twice. If Biome stops the script before TypeScript runs, the type-check is still outstanding. For Rust changes, run `cargo check` from `src-tauri`. Both gates apply when both languages change.
 2. **Run the AI-slop gate.** Run `npm run check:slop`. It runs [`tools/max-file-lines.mjs`](tools/max-file-lines.mjs), then the latest aislop through `npx` with [`.aislop/config.yml`](.aislop/config.yml) and [`knip.json`](knip.json). It must exit 0. Fix new errors and warnings in affected code; file-size warnings are advisory. Suppress a false positive only with a scoped `aislop-ignore-next-line <rule> -- <reason>` comment or a config entry that explains why.
 3. **Validate affected UI in the running app.** For any change that affects the UI, run the app, exercise the changed user flows, and inspect how they look and behave. Check the normal path and any affected loading, empty, or error states. Resize the window to check for clipping or overlap. Use the Tauri app for flows that depend on native features. A passing build or static code review does not count as UI validation.
 
 4. **Benchmark tool changes.** When you add a model-facing tool in `src-tauri/src` or change its name, description, parameters or output, follow [`tools/benchmarks/AGENTS.md`](tools/benchmarks/AGENTS.md).
 
+Run independent gates such as `npm run check:web` and `npm run check:slop` in parallel on the same final revision. Collect both results even if one fails. Serialize checks that compete for a native window or Cargo build lock.
+
 Report the checks run and the UI flows exercised. If a required check fails or cannot be run, report the blocker and leave the change unverified. Do not call it complete.
 
 ### Local UI tooling
 
-An empty browser tool search means no matching callable tool was found in this session; it does not check local installs. Check existing local tooling once (for example, installed Playwright or an available CDP endpoint) and use a suitable option. For native flows, exercise the running Tauri app through WebView2 or desktop controls; a standalone browser preview does not count. If no suitable route works, report the specific blocker and leave UI validation unverified.
+An empty browser tool search means no matching callable tool was found in this session; it does not check local installs. Check existing local tooling once (for example, installed Playwright or an available CDP endpoint) and use a suitable option. For Windows native flows, start with `node tools/native-ui.mjs` ([readiness, timeout diagnosis, and cleanup](docs/native-ui-checks.md)). Wait for the control the flow needs, not a fixed delay. Use the same window for inspection, interaction, and resize; inspect the resulting screenshots together. Exercise the running Tauri app through WebView2 or desktop controls; a standalone browser preview does not count. If no suitable route works, report the specific blocker and leave UI validation unverified.
+
+If Playwright is missing and needed for native UI debugging, install only `playwright-core` with `npm install playwright-core` in a temporary check folder **outside the repo**. Run the check script from that folder and use `chromium.connectOverCDP(endpoint)` with the endpoint printed by `node tools/native-ui.mjs` (`--attach-only` to reuse an existing window without launching one). Do not add a repo dependency or download a browser. For simple CDP checks, Node 24’s built-in `WebSocket` can connect directly to the helper’s `targetWebSocket` without an install.
 
 ## Web linting
 

@@ -1,3 +1,5 @@
+pub(super) mod annotate;
+
 use super::{Bounds, BrowserState, History, Page, SearchResult, public_url};
 use serde::Deserialize;
 use std::{
@@ -30,6 +32,11 @@ use wry::{
 
 thread_local! {
     static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
+    static RESEARCH: RefCell<Option<Browser>> = const { RefCell::new(None) };
+}
+
+fn slot(research: bool) -> &'static std::thread::LocalKey<RefCell<Option<Browser>>> {
+    if research { &RESEARCH } else { &BROWSER }
 }
 
 struct Browser {
@@ -41,6 +48,7 @@ struct Session {
     app: tauri::AppHandle,
     state: RefCell<BrowserState>,
     revision: Arc<AtomicU64>,
+    research: bool,
 }
 
 impl Session {
@@ -50,7 +58,12 @@ impl Session {
             update(&mut state);
             state.clone()
         };
-        let _ = self.app.emit_to("main", "browser-state", snapshot);
+        let event = if self.research {
+            "research-browser-state"
+        } else {
+            "browser-state"
+        };
+        let _ = self.app.emit_to("main", event, snapshot);
     }
 }
 
@@ -82,8 +95,8 @@ pub async fn on_main<T: Send + 'static>(
     rx.await.map_err(browser_error)?
 }
 
-pub fn status() -> BrowserState {
-    BROWSER.with_borrow(|browser| {
+pub fn status(research: bool) -> BrowserState {
+    slot(research).with_borrow(|browser| {
         browser
             .as_ref()
             .map_or_else(BrowserState::default, |browser| {
@@ -92,8 +105,11 @@ pub fn status() -> BrowserState {
     })
 }
 
-fn with_view<T>(job: impl FnOnce(&WebView, &Session) -> Result<T, String>) -> Result<T, String> {
-    BROWSER.with_borrow(|browser| {
+fn with_view<T>(
+    research: bool,
+    job: impl FnOnce(&WebView, &Session) -> Result<T, String>,
+) -> Result<T, String> {
+    slot(research).with_borrow(|browser| {
         let browser = browser
             .as_ref()
             .ok_or("Open a page in the browser first.")?;
@@ -101,7 +117,7 @@ fn with_view<T>(job: impl FnOnce(&WebView, &Session) -> Result<T, String>) -> Re
     })
 }
 
-pub fn layout(bounds: Option<Bounds>) -> Result<(), String> {
+pub fn layout(bounds: Option<Bounds>, research: bool) -> Result<(), String> {
     if let Some(bounds) = &bounds
         && (![bounds.x, bounds.y, bounds.width, bounds.height]
             .into_iter()
@@ -111,7 +127,12 @@ pub fn layout(bounds: Option<Bounds>) -> Result<(), String> {
     {
         return Err("The browser pane size is invalid.".into());
     }
-    BROWSER.with_borrow(|slot| {
+    slot(!research).with_borrow(|slot| {
+        slot.as_ref().map_or(Ok(()), |browser| {
+            browser.view.set_visible(false).map_err(browser_error)
+        })
+    })?;
+    slot(research).with_borrow(|slot| {
         let Some(browser) = slot else {
             return Ok(());
         };
@@ -130,16 +151,20 @@ pub fn layout(bounds: Option<Bounds>) -> Result<(), String> {
     })
 }
 
-pub fn navigate(window: &WebviewWindow, url: &Url) -> Result<(), String> {
-    if BROWSER.with_borrow(Option::is_none) {
-        let browser = Browser::new(window)?;
-        BROWSER.with_borrow_mut(|slot| *slot = Some(browser));
+pub fn navigate(window: &WebviewWindow, url: &Url, proxy: Option<u16>) -> Result<(), String> {
+    let research = proxy.is_some();
+    let slot = slot(research);
+    if slot.with_borrow(Option::is_none) {
+        let browser = Browser::new(window, proxy)?;
+        slot.with_borrow_mut(|slot| *slot = Some(browser));
     }
-    with_view(|view, _| view.load_url(url.as_str()).map_err(browser_error))
+    with_view(research, |view, _| {
+        view.load_url(url.as_str()).map_err(browser_error)
+    })
 }
 
 pub fn history(action: History) -> Result<(), String> {
-    with_view(|view, _| {
+    with_view(false, |view, _| {
         let core = view.webview();
         // WebView2 is only accessed on the owning UI thread.
         unsafe {
@@ -159,11 +184,16 @@ struct Extracted {
     truncated: bool,
 }
 
-pub async fn page(window: WebviewWindow, navigation_id: Option<u64>) -> Result<Page, String> {
+pub async fn page(
+    window: WebviewWindow,
+    navigation_id: Option<u64>,
+    research: bool,
+) -> Result<Page, String> {
     extract(
         window,
+        research,
         navigation_id,
-        include_str!("../browser_page.js"),
+        include_str!("../browser_page.js").into(),
         |state, raw| {
             serde_json::from_str::<Extracted>(raw)
                 .map(|body| Page {
@@ -184,8 +214,9 @@ pub async fn search_results(
 ) -> Result<Vec<SearchResult>, String> {
     extract(
         window,
+        true,
         Some(navigation_id),
-        include_str!("../browser_search_results.js"),
+        include_str!("../browser_search_results.js").into(),
         |state, raw| {
             if !Url::parse(&state.url).is_ok_and(|url| {
                 url.scheme() == "https"
@@ -208,9 +239,9 @@ pub async fn search_results(
                 .into_iter()
                 .take(10)
                 .filter(|item| {
-                    !item.title.is_empty()
-                        && item.title.len() <= 1024
-                        && item.snippet.len() <= 2048
+                    !item.title_html.is_empty()
+                        && item.title_html.len() <= 4096
+                        && item.snippet_html.len() <= 16384
                         && item.url.len() <= 2048
                         && Url::parse(&item.url).is_ok_and(|url| public_url(&url))
                 })
@@ -222,13 +253,14 @@ pub async fn search_results(
 
 async fn extract<T: Send + 'static>(
     window: WebviewWindow,
+    research: bool,
     navigation_id: Option<u64>,
-    script: &'static str,
+    script: std::borrow::Cow<'static, str>,
     parse: impl Fn(&BrowserState, &str) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = oneshot::channel();
     on_main(window, move |_| {
-        with_view(|view, session| {
+        with_view(research, |view, session| {
             let state = session.state.borrow().clone();
             if state.loading || state.error.is_some() || state.url.is_empty() {
                 return Err("Wait for a page to finish loading before reading it.".into());
@@ -239,7 +271,7 @@ async fn extract<T: Send + 'static>(
             let revision = session.revision.clone();
             let expected = revision.load(Ordering::Relaxed);
             let tx = Cell::new(Some(tx));
-            view.evaluate_script_with_callback(script, move |raw| {
+            view.evaluate_script_with_callback(&script, move |raw| {
                 let result = if revision.load(Ordering::Relaxed) != expected {
                     Err("The page changed while it was being read. Try again.".into())
                 } else if raw.len() > 2_000_000 {
@@ -262,13 +294,22 @@ async fn extract<T: Send + 'static>(
 }
 
 impl Browser {
-    fn new(window: &WebviewWindow) -> Result<Self, String> {
+    fn new(window: &WebviewWindow, proxy: Option<u16>) -> Result<Self, String> {
+        let research = proxy.is_some();
+        let arguments = proxy.map_or_else(String::new, |port| format!(
+            "--proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp --auth-schemes=basic"
+        ));
         let data = window
             .app_handle()
             .path()
-            .app_local_data_dir()
+            .app_data_dir()
             .map_err(browser_error)?
-            .join("browser");
+            .join("webview")
+            .join(if research {
+                "research-browser"
+            } else {
+                "browser"
+            });
         let mut context = wry::WebContext::new(Some(data));
         // A raw child has no Tauri IPC, command permissions, host objects or application storage.
         let view = WebViewBuilder::new_with_web_context(&mut context)
@@ -278,15 +319,26 @@ impl Browser {
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_general_autofill_enabled(false)
-            .with_additional_browser_args("")
+            .with_additional_browser_args(&arguments)
             .with_permission_handler(|_| wry::PermissionResponse::Deny)
             .with_download_started_handler(|_, _| false)
             .build_as_child(window)
             .map_err(browser_error)?;
+        if research {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+            // Disable the child host and all descendants before the view can be shown.
+            unsafe {
+                EnableWindow(view.hwnd().0, 0);
+                if IsWindowEnabled(view.hwnd().0) != 0 {
+                    return Err("Could not make the research browser read-only.".into());
+                }
+            }
+        }
         let session = Rc::new(Session {
             app: window.app_handle().clone(),
             state: RefCell::new(BrowserState::default()),
             revision: Arc::new(AtomicU64::new(0)),
+            research,
         });
         // WebView2 interfaces below belong to the current UI thread and are not sent elsewhere.
         unsafe {
@@ -306,25 +358,34 @@ impl Browser {
                 .cast::<ICoreWebView2Controller4>()
                 .and_then(|controller| controller.SetAllowExternalDrop(false))
                 .map_err(browser_error)?;
-            register_restrictions(&core).map_err(browser_error)?;
+            if research {
+                settings
+                    .SetAreDefaultScriptDialogsEnabled(false)
+                    .map_err(browser_error)?;
+                research_restrictions(&core).map_err(browser_error)?;
+            }
+            register_restrictions(&core, research).map_err(browser_error)?;
             register_status_events(&core, &session).map_err(browser_error)?;
         }
         Ok(Self { view, session })
     }
 }
 
-unsafe fn register_restrictions(core: &ICoreWebView2) -> windows_core::Result<()> {
+unsafe fn register_restrictions(core: &ICoreWebView2, research: bool) -> windows_core::Result<()> {
     let mut token = 0;
     unsafe {
         core.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(|core, args| {
+            &NewWindowRequestedEventHandler::create(Box::new(move |core, args| {
                 if let (Some(core), Some(args)) = (core, args) {
                     args.SetHandled(true)?;
                     let (mut uri, mut user) = (PWSTR::null(), false.into());
                     args.Uri(&mut uri)?;
                     let uri = take_pwstr(uri);
                     args.IsUserInitiated(&mut user)?;
-                    if user.as_bool() && Url::parse(&uri).is_ok_and(|url| public_url(&url)) {
+                    if !research
+                        && user.as_bool()
+                        && Url::parse(&uri).is_ok_and(|url| public_url(&url))
+                    {
                         core.Navigate(&HSTRING::from(uri))?;
                     }
                 }
@@ -351,6 +412,37 @@ unsafe fn register_restrictions(core: &ICoreWebView2) -> windows_core::Result<()
             })),
             &mut token,
         )?;
+    }
+    Ok(())
+}
+
+unsafe fn research_restrictions(core: &ICoreWebView2) -> windows_core::Result<()> {
+    use webview2_com::{
+        BasicAuthenticationRequestedEventHandler, ClientCertificateRequestedEventHandler,
+        Microsoft::Web::WebView2::Win32::{ICoreWebView2_5, ICoreWebView2_10},
+    };
+    let mut token = 0;
+    unsafe {
+        core.cast::<ICoreWebView2_10>()?
+            .add_BasicAuthenticationRequested(
+                &BasicAuthenticationRequestedEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args {
+                        args.SetCancel(true)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        core.cast::<ICoreWebView2_5>()?
+            .add_ClientCertificateRequested(
+                &ClientCertificateRequestedEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args {
+                        args.SetCancel(true)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
     }
     Ok(())
 }
@@ -382,7 +474,9 @@ unsafe fn register_status_events(
                 }
                 start.revision.fetch_add(1, Ordering::Relaxed);
                 let target = Url::parse(&uri).ok();
-                let allowed = target.as_ref().is_some_and(public_url);
+                let allowed = target.as_ref().is_some_and(|url| {
+                    public_url(url) && (!start.research || url.scheme() == "https")
+                });
                 if !allowed {
                     args.SetCancel(true)?;
                 }

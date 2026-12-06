@@ -358,6 +358,7 @@ export function applyEvent(
             ? takeSteer(state.steered, entry.text)
             : state.steered,
           lastMessageAt,
+          lastUserMessageAt: Math.max(state.lastUserMessageAt, lastMessageAt),
         };
       }
       if (message?.role !== "assistant") return state;

@@ -2,8 +2,7 @@
   const results = [];
   const seen = new Set();
   const providerHost = (host) => /^([^.]+\.)*duckduckgo\.com\.?$/.test(host);
-  const text = (element, limit) => (element?.textContent ?? '')
-    .slice(0, limit * 2).replace(/\s+/g, ' ').trim().slice(0, limit).toWellFormed();
+  const html = (element, limit) => (element?.innerHTML ?? '').slice(0, limit).toWellFormed();
 
   function absoluteUrl(href) {
     if (!/^https?:\/\/[^/\\?#]/i.test(href) || /[\x00-\x20\\\x7f]/.test(href)) return null;
@@ -36,11 +35,11 @@
   // Requiring the organic layout keeps sponsored and other result modules out.
   for (const card of document.querySelectorAll('[data-layout="organic"] article[data-testid="result"]')) {
     const link = card.querySelector('a[data-testid="result-title-a"][href]');
-    const title = text(link, 256);
+    const titleHtml = html(link, 1024);
     const url = resultUrl(link?.getAttribute('href'));
-    if (!title || !url || seen.has(url)) continue;
+    if (!titleHtml || !url || seen.has(url)) continue;
     seen.add(url);
-    results.push({ title, url, snippet: text(card.querySelector('[data-result="snippet"]'), 512) });
+    results.push({ titleHtml, url, snippetHtml: html(card.querySelector('[data-result="snippet"]'), 4096) });
     if (results.length === 10) break;
   }
   return { results };

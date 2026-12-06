@@ -13,6 +13,7 @@ export function useBrowserViewport(
   viewport: RefObject<HTMLDivElement | null>,
   visible: boolean,
   onError: (error: string) => void,
+  research = false,
 ) {
   useLayoutEffect(() => {
     const element = viewport.current;
@@ -37,7 +38,7 @@ export function useBrowserViewport(
       const key = JSON.stringify(bounds);
       if (key === previous) return;
       previous = key;
-      void setBrowserBounds(bounds).catch(() => {
+      void setBrowserBounds(bounds, research).catch(() => {
         if (active) onError("Could not position the browser.");
       });
     };
@@ -67,9 +68,9 @@ export function useBrowserViewport(
       mutations.disconnect();
       window.removeEventListener("resize", update);
       window.removeEventListener("scroll", update, true);
-      void setBrowserBounds(null).catch((error: unknown) => {
+      void setBrowserBounds(null, research).catch((error: unknown) => {
         console.error("Could not hide the browser:", error);
       });
     };
-  }, [onError, viewport, visible]);
+  }, [onError, research, viewport, visible]);
 }

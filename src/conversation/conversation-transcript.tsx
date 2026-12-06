@@ -1,12 +1,8 @@
 import { ListCollapse } from "lucide-react";
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-} from "react";
+import { type ReactNode, useEffect, useMemo, useRef } from "react";
+import { Button } from "@/components/ui/button";
 import logo from "../assets/logo.png";
+import { useToast } from "../components/ui/toast";
 import type {
   AssistantAuthor,
   ChatMessage,
@@ -17,10 +13,16 @@ import type {
 import { formatEffort, type ModelSettings } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
 import { Markdown } from "./lazy-markdown";
+import type { MentionContext } from "./mention-editor";
 import { MessageMeta } from "./message-meta";
 import { activityEnd } from "./reply-stats";
 import { SubagentGroup } from "./subagent-group";
 import { ToolGroup } from "./tool-calls";
+import {
+  type MentionCheckout,
+  useMentionSessions,
+} from "./use-mention-sessions";
+import { useTranscriptHistory } from "./use-transcript-history";
 import { PendingSteers, UserMessage } from "./user-message";
 
 type Segment =
@@ -130,6 +132,11 @@ function toBlocks(items: TimelineItem[]): Block[] {
   return blocks;
 }
 
+function lastUserSentAt(blocks: Block[]) {
+  const last = blocks.at(-1);
+  return last?.kind === "user" ? last.message.sentAt : undefined;
+}
+
 function authorLabel(
   author: AssistantAuthor | null | undefined,
   models: ModelSettings["models"] | undefined,
@@ -184,29 +191,36 @@ function AssistantReply({
   liveText,
   models,
   stats,
+  running = false,
+  runningSince,
 }: {
   author: AssistantAuthor | null | undefined;
   segments: Segment[];
   liveText?: string | undefined;
   models: ModelSettings["models"] | undefined;
   stats?: Extract<Block, { kind: "assistant" }> | undefined;
+  /** This reply belongs to the run in progress. */
+  running?: boolean;
+  /** Start of a reply in progress that has no recorded activity yet. */
+  runningSince?: number | undefined;
 }) {
-  const start = stats?.since ?? stats?.firstAt;
+  const start = stats?.since ?? stats?.firstAt ?? runningSince;
   return (
     <article className="min-w-0 space-y-2 py-0.5">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3">
         <p className="text-[0.7rem] font-semibold wrap-anywhere text-primary">
           {authorLabel(author, models)}
         </p>
-        {stats && (
+        {(stats || running) && (
           <MessageMeta
-            sentAt={stats.firstAt}
-            tokens={stats.tokens}
+            sentAt={stats?.firstAt}
+            tokens={stats?.tokens}
             durationMs={
-              start !== undefined && stats.lastAt !== undefined
+              start !== undefined && stats?.lastAt !== undefined
                 ? stats.lastAt - start
                 : undefined
             }
+            runningSince={running ? start : undefined}
           />
         )}
       </div>
@@ -300,6 +314,9 @@ export function ConversationTranscript({
   newButton,
   connectButton,
   tour,
+  mentionCheckouts,
+  onOpenSession,
+  onOpenFile,
 }: {
   state: ReturnType<typeof usePiWorkspace>["state"];
   liveText: string;
@@ -309,15 +326,28 @@ export function ConversationTranscript({
   newButton: ReactNode;
   connectButton: ReactNode;
   tour: ReactNode;
+  /** Checkouts whose saved sessions sent mentions can name; null when unavailable. */
+  mentionCheckouts: MentionCheckout[] | null;
+  /** Opens a session, switching workspace when needed; resolves to an error message. */
+  onOpenSession: (
+    id: string,
+    checkout: string,
+    mainRoot: string,
+  ) => Promise<string | undefined>;
+  onOpenFile: ((path: string) => void) | undefined;
 }) {
   const { operation, workspace, modelSettings, run } = state;
-  const activity = !run
-    ? ""
-    : state.stopping
-      ? "Stopping run…"
-      : state.dialogs.length
-        ? "Waiting for your answer"
-        : "Thinking…";
+  const session = state.session?.setup ? null : state.session;
+  const connecting = session?.connected && !session.ready;
+  const activity = connecting
+    ? "Connecting to Pi engine…"
+    : !run
+      ? ""
+      : state.stopping
+        ? "Stopping run…"
+        : state.dialogs.length
+          ? "Waiting for your answer"
+          : "Thinking…";
   const active = modelSettings?.active;
   const liveAuthor =
     state.liveAuthor ??
@@ -328,46 +358,56 @@ export function ConversationTranscript({
           effort: modelSettings.effort,
         }
       : null);
-  const session = state.session?.setup ? null : state.session;
-  const scroll = useRef<HTMLElement>(null);
-  const scrollPositions = useRef(new Map<string, number>());
-  const viewSession = useRef<string | null>(null);
-  const sessionId = session?.id ?? null;
-  const observeMessages = useCallback((node: HTMLDivElement | null) => {
-    if (!node) return;
-    // Formatting can resize messages without re-rendering the transcript.
-    const observer = new ResizeObserver(() => {
-      const viewport = scroll.current;
-      const current = viewSession.current;
-      if (viewport && (!current || !scrollPositions.current.has(current)))
-        viewport.scrollTop = viewport.scrollHeight;
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
-  const blocks = toBlocks(state.items);
-  useLayoutEffect(() => {
-    const node = scroll.current;
-    const position = sessionId
-      ? scrollPositions.current.get(sessionId)
-      : undefined;
-    if (node && (position === undefined || viewSession.current !== sessionId)) {
-      node.scrollTop = position ?? node.scrollHeight;
-    }
-    viewSession.current = sessionId;
-  });
+  const blocks = useMemo(() => toBlocks(state.items), [state.items]);
+  const skills = modelSettings?.skills;
+  const currentId = session?.id;
+  const toast = useToast();
+  const mentionSessions = useMentionSessions(
+    mentionCheckouts,
+    currentId,
+  )?.sessions;
+  const mentions = useMemo<MentionContext>(() => {
+    const known = new Map(
+      (mentionSessions ?? []).map((saved) => [saved.id, saved]),
+    );
+    return {
+      sessionTitles: new Map(
+        [...known.values()].map(({ id, title }) => [id, title.trim() || id]),
+      ),
+      skillNames: new Set((skills ?? []).map(({ name }) => name)),
+      openSession: (id: string) => {
+        const saved = known.get(id);
+        if (!saved || id === currentId) return;
+        void onOpenSession(id, saved.root, saved.mainRoot).then((failure) => {
+          if (failure)
+            toast.show({
+              id: `open-session:${id}`,
+              tone: "error",
+              message: failure,
+            });
+        });
+      },
+      openFile: onOpenFile,
+    };
+  }, [mentionSessions, skills, currentId, onOpenSession, onOpenFile, toast]);
+  const {
+    scroll,
+    log,
+    observeMessages,
+    firstBlock,
+    showOlder,
+    rememberPosition,
+  } = useTranscriptHistory(
+    connecting ? null : (session?.id ?? null),
+    blocks.length,
+  );
   return (
     <section
       ref={scroll}
       aria-label="Conversation transcript"
       className="min-h-0 flex-1 overflow-y-auto focus-visible:-outline-offset-2"
-      onScroll={(event) => {
-        const node = event.currentTarget;
-        if (!sessionId) return;
-        if (node.scrollHeight - node.scrollTop - node.clientHeight <= 80)
-          scrollPositions.current.delete(sessionId);
-        else scrollPositions.current.set(sessionId, node.scrollTop);
-      }}
+      tabIndex={-1}
+      onScroll={(event) => rememberPosition(event.currentTarget)}
     >
       {operation === "restore" ? (
         <EmptyConversation title="Restoring workspace…">
@@ -393,6 +433,16 @@ export function ConversationTranscript({
           {operation === "start"
             ? "First use may download the Pi engine. This can take a moment."
             : "A session is a conversation about this project. Past sessions stay in the sidebar."}
+        </EmptyConversation>
+      ) : connecting && emptyConversation ? (
+        <EmptyConversation
+          title={
+            session.resumed ? "Loading conversation…" : "Starting Pi engine…"
+          }
+        >
+          {session.resumed
+            ? "Restoring the chat and connecting to the Pi engine."
+            : "Getting your session ready to send a message."}
         </EmptyConversation>
       ) : emptyConversation ? (
         needsProvider ? (
@@ -421,52 +471,80 @@ export function ConversationTranscript({
           ref={observeMessages}
           className="mx-auto max-w-3xl px-4 py-5 sm:px-6"
         >
+          {!connecting && firstBlock > 0 && (
+            <div className="mb-4 flex justify-center">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => showOlder(true)}
+              >
+                Show older messages
+              </Button>
+            </div>
+          )}
           <div
+            ref={log}
             role="log"
             aria-label="Messages and tool activity"
             className="space-y-3"
           >
-            {blocks.map((block, index) =>
-              block.kind === "compaction" ? (
-                <CompactionDivider
-                  key={`compaction:${block.marker.id}`}
-                  marker={block.marker}
-                />
-              ) : block.kind === "user" ? (
-                <UserMessage
-                  key={`user:${block.message.id}`}
-                  message={block.message}
-                />
-              ) : (
-                <AssistantReply
-                  key={`reply:${block.id}`}
-                  author={
-                    block.author ??
-                    (run &&
-                    index === blocks.length - 1 &&
-                    state.items
-                      .slice(run.firstItem)
-                      .some(({ id }) => id === block.id)
-                      ? liveAuthor
-                      : null)
-                  }
-                  segments={block.segments}
-                  stats={block}
-                  liveText={index === blocks.length - 1 ? liveText : undefined}
-                  models={modelSettings?.models}
-                />
-              ),
-            )}
+            {blocks
+              .slice(firstBlock)
+              .map((block, index) =>
+                block.kind === "compaction" ? (
+                  <CompactionDivider
+                    key={`compaction:${block.marker.id}`}
+                    marker={block.marker}
+                  />
+                ) : block.kind === "user" ? (
+                  <UserMessage
+                    key={`user:${block.message.id}`}
+                    message={block.message}
+                    mentions={mentions}
+                  />
+                ) : (
+                  <AssistantReply
+                    key={`reply:${block.id}`}
+                    author={
+                      block.author ??
+                      (run &&
+                      firstBlock + index === blocks.length - 1 &&
+                      state.items
+                        .slice(run.firstItem)
+                        .some(({ id }) => id === block.id)
+                        ? liveAuthor
+                        : null)
+                    }
+                    segments={block.segments}
+                    stats={block}
+                    running={Boolean(
+                      run &&
+                        firstBlock + index === blocks.length - 1 &&
+                        state.items
+                          .slice(run.firstItem)
+                          .some(({ id }) => id === block.id),
+                    )}
+                    liveText={
+                      firstBlock + index === blocks.length - 1
+                        ? liveText
+                        : undefined
+                    }
+                    models={modelSettings?.models}
+                  />
+                ),
+              )}
             {(liveText || (run && liveAuthor)) &&
               blocks.at(-1)?.kind !== "assistant" && (
                 <AssistantReply
                   author={liveAuthor}
                   segments={[]}
                   liveText={liveText}
+                  running={Boolean(run)}
+                  runningSince={lastUserSentAt(blocks)}
                   models={modelSettings?.models}
                 />
               )}
-            <PendingSteers state={state} />
+            <PendingSteers state={state} mentions={mentions} />
           </div>
           <p
             role="status"

@@ -4,12 +4,14 @@ import {
   type LoopPlan,
   type LoopStep,
 } from "./iterative-prompt";
-import type {
-  AssistantAuthor,
-  CheckoutSessions,
-  PiDialog,
-  TimelineItem,
-  Workspace,
+import {
+  type AssistantAuthor,
+  type CheckoutSessions,
+  claudeLimitReply,
+  claudeLimitSummary,
+  type PiDialog,
+  type TimelineItem,
+  type Workspace,
 } from "./pi-events";
 
 export type ModelSettings = {
@@ -101,7 +103,8 @@ export type SessionView = {
   contextTokens: number | null;
   autoCompaction: "running" | "finished" | "failed" | "cancelled" | null;
   lastMessageAt: number | null;
-  lastActivityAt: number;
+  /** When the user last sent a message; the session list orders by this only. */
+  lastUserMessageAt: number;
   unread: boolean;
   blocks: Record<number, string>;
   liveAuthor: AssistantAuthor | null;
@@ -173,7 +176,7 @@ export const emptySession: SessionView = {
   contextTokens: null,
   autoCompaction: null,
   lastMessageAt: null,
-  lastActivityAt: 0,
+  lastUserMessageAt: 0,
   unread: false,
   blocks: {},
   liveAuthor: null,
@@ -294,6 +297,14 @@ export function canConnectProvider(state: Model): boolean {
   return Boolean(
     state.session?.connected && state.session.ready && canUseSession(state),
   );
+}
+
+/** Claude usage-limit text, shown only while a Claude model is active. */
+export function claudeLimit(state: SessionView): string | null {
+  if (state.modelSettings?.active?.provider !== "claude-code") return null;
+  return state.error
+    ? claudeLimitSummary(state.error)
+    : claudeLimitReply(state.items);
 }
 
 export function canCompose(state: Model): boolean {

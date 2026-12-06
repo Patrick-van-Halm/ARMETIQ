@@ -7,7 +7,7 @@ use tauri::State;
 use crate::{
     Host, run_blocking,
     runtime::SettingsSession,
-    session_store::{session_exists, session_is_archived, valid_id},
+    session_store::{find_session_dir, session_is_archived, transcript_path, valid_id},
     workspace,
 };
 
@@ -30,23 +30,20 @@ pub fn expand_session_mentions(message: &str, current: &Path) -> Result<Option<S
     }
     let mut has_mentions = false;
     for id in ids {
-        let dir = storage.join(id);
-        if dir == current {
+        if storage.join(id) == current {
             continue;
         }
-        if !session_exists(&dir) || session_is_archived(&dir)? {
+        let Some(dir) = find_session_dir(storage, id).filter(|dir| dir != current) else {
             return Err(format!(
-                "#{id} isn't an open session in this checkout. Remove the mention or restore the session."
+                "#{id} isn't an open session. Remove the mention or restore the session."
+            ));
+        };
+        if session_is_archived(&dir)? {
+            return Err(format!(
+                "#{id} is archived. Remove the mention or restore the session."
             ));
         }
-        let has_log = fs::read_dir(&dir)
-            .map_err(|err| format!("Could not read session #{id}: {err}"))?
-            .filter_map(Result::ok)
-            .any(|entry| {
-                entry.path().extension().is_some_and(|ext| ext == "jsonl")
-                    && entry.file_type().is_ok_and(|kind| kind.is_file())
-            });
-        if !has_log {
+        if transcript_path(&dir).is_none() {
             return Err(format!("Session #{id} has no saved conversation yet."));
         }
         has_mentions = true;
@@ -84,6 +81,22 @@ fn session_mentions_list_open_transcripts_only() {
     assert!(!text.contains("log.jsonl"));
     assert!(!text.contains("Private session title"));
     assert!(expand_session_mentions(&format!("#{}", id(3)), &current).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn session_mentions_find_other_checkouts() {
+    let fixture = tempfile::tempdir().unwrap();
+    let id = |n| uuid::Uuid::from_u128(n).hyphenated().to_string();
+    let current = fixture.path().join("a").join(id(1));
+    let other = fixture.path().join("b").join(id(2));
+    for dir in [&current, &other] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("log.jsonl"), "{}").unwrap();
+    }
+    let text = expand_session_mentions(&format!("see #{}", id(2)), &current).unwrap();
+    assert!(text.is_some_and(|text| text.contains("use read_session")));
+    assert!(expand_session_mentions(&format!("#{}", id(4)), &current).is_err());
 }
 
 #[tauri::command]

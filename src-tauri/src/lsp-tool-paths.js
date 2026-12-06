@@ -7,7 +7,7 @@ const windows = process.platform === "win32";
 // ARMETIQ-owned install location for language servers. It is never added to the user's PATH.
 export function toolsHome(env = process.env) {
   if (env.ARMETIQ_LSP_TOOLS_DIR) return env.ARMETIQ_LSP_TOOLS_DIR;
-  const base = windows ? env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local")
+  const base = windows ? env.APPDATA ?? join(homedir(), "AppData", "Roaming")
     : env.XDG_DATA_HOME ?? join(homedir(), ".local", "share");
   return join(base, "app.armetiq.desktop", "language-servers");
 }

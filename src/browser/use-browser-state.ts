@@ -5,7 +5,7 @@ import {
   listenToBrowserState,
 } from "./browser-client";
 
-export function useBrowserState(enabled = true) {
+export function useBrowserState(enabled = true, research = false) {
   const [state, setState] = useState<BrowserState>();
   const [unavailable, setUnavailable] = useState("");
   useEffect(() => {
@@ -18,11 +18,11 @@ export function useBrowserState(enabled = true) {
         setState(next);
         setUnavailable("");
       }
-    });
+    }, research);
     void subscription
       .then(async () => {
         if (!active) return;
-        const initial = await getBrowserStatus();
+        const initial = await getBrowserStatus(research);
         if (active && !heard) setState(initial);
       })
       .catch((error: unknown) => {
@@ -36,6 +36,6 @@ export function useBrowserState(enabled = true) {
       active = false;
       void subscription.then((unlisten) => unlisten()).catch(() => undefined);
     };
-  }, [enabled]);
+  }, [enabled, research]);
   return { state, unavailable };
 }

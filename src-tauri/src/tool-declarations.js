@@ -5,9 +5,9 @@
 const ruleParts = [
   ["code", "code for supported language symbols"], [null, "grep for text and regex"], [null, "find for globs"], [null, "ls for directory entries"],
   [null, "read for file contents (pattern for matching blocks of one known file)"], ["project_info", "project_info for languages, scripts and the test command"],
-  ["git", "git for repository status, diffs and history"], ["check", "check to run tests or builds"],
+  ["git", "git for repository status, diffs and history"], ["check", "check for test, lint or build verification"],
 ];
-export const readRule = (active = []) => `Choose by evidence: ${ruleParts.filter(([tool]) => !tool || active.includes(tool)).map(([, part]) => part).join(", ")}, bash only for other programs. Never list, search or view files through the shell. Reuse search results; refine the scope or pattern if more evidence is needed.`;
+export const readRule = (active = []) => `Choose by evidence: ${ruleParts.filter(([tool]) => !tool || active.includes(tool)).map(([, part]) => part).join(", ")}, bash for running programs when you need their output. Never list, search or view files through the shell. Reuse search results; refine the scope or pattern if more evidence is needed.`;
 export const scopeRule = "Change only what the task needs: fix the cause in the fewest files, and leave unrelated code, tests and formatting alone.";
 // Each model turn resends the whole context, so fewer turns cost fewer tokens and less time.
 export const turnRule = "Work in few turns: gather everything you need in one batch, make all edits in one call or script, run the check once, then reply.";
@@ -25,15 +25,16 @@ export function reviseSections(sections, skillReader) {
     rest.rules = rest.rules.replace("- Be concise in your responses\n", "").replace("- Show file paths clearly when working with files\n", "");
   }
   if (skillReader && typeof rest.skills === "string") {
-    rest.skills = rest.skills.replace(skillLoad, "When a task matches a skill's description, load it with read_skill: outline first, then the sections you need.");
+    rest.skills = rest.skills.replace(skillLoad, "If a matching skill is not already in context, load it with read_skill.");
   }
   return rest;
 }
 
 const readLead = "Read a text file or image. Text is capped at 2000 lines or 50KB; pass offset (1-based line) and limit for a range or to continue";
 const codemode = [
-  "Run JavaScript (an async function body in QuickJS with top-level await and return; no Node, files, network or timers) to batch independent calls with Promise.allSettled, chain dependent calls or filter large results. Call a single tool directly instead.",
+  "Run JavaScript in QuickJS (top-level await/return; no Node, files, network or timers). Parallelize independent calls with Promise.allSettled; sequence dependent or conflicting calls. Filter large results here. Call a single tool directly; use read for file contents, not shell.",
   "- `await tools.<name>(args)` returns the tool's result (a string unless its declaration says otherwise) and rejects on failure. Check rejections, bash exit_code and MCP isError and keep the exact error; never report success just because a call resolved.",
+  "- Label each batch result by path or request. Keep successes even when others fail; stringify rejection reasons with String(reason) before returning. Retry only missing results, using the direct tool for one item.",
   "- Output with return, text(value) or console.log; return only what you need, or a short diagnostic when nothing matches.",
   "- An optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}` sets limits; store(key, value) and load(key) keep JSON across calls.",
   "- Tools not declared directly are callable here too. ALL_TOOLS, `await searchTools(query)` and `await describeTool(name)` are globals, not tools.* methods.",
@@ -42,7 +43,7 @@ const codemode = [
 const directOnly = ["subagent", "ask", "armetiq_loop_verdict"];
 const descriptions = new Map([
   ["read", `${readLead}.`],
-  ["bash", "Run a shell command in the working directory to build, test or run programs, not to view, search or edit files. Returns output and exit code; long output is saved to a log to grep or read instead of rerunning. timeout is in seconds."],
+  ["bash", "Run a program for its output and exit code. For exact stdout (including test output), use this tool. Not for file lookup or edits. If clipped, read the saved log."],
   ["edit", "Replace exact text in existing files. Each edits[].oldText must match its original file exactly once and not overlap another; keep it short. Put every change in one call; edits[].path targets another file."],
   ["write", "Create or overwrite a whole file; parent folders are created. Use edit for changes to an existing file."],
   ["tool_search", "Load tools listed under More tools, or MCP tools, by name or topic. Matches become callable directly from the next call."],
@@ -108,7 +109,7 @@ function describe(tool, active) {
   }
   const replacement = tool.name === "read" && active.includes("code")
     ? `${readLead}; use code for supported language symbols.`
-    : tool.name === "bash" && active.includes("check") ? `${descriptions.get("bash")} Use check to verify tests or builds.` : descriptions.get(tool.name);
+    : tool.name === "bash" && active.includes("check") ? `${descriptions.get("bash")} For a test, lint or build verdict, use check.` : descriptions.get(tool.name);
   if (replacement) return replacement + codemodeSuffix(tool.description);
   const suffix = /\n\nCodemode: [^\n]*$/.exec(tool.description ?? "")?.[0];
   return suffix ? tool.description.slice(0, -suffix.length) + codemodeSuffix(tool.description) : tool.description;

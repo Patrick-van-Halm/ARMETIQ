@@ -1,5 +1,14 @@
-import { ArchiveRestore, LoaderCircle } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { ArchiveRestore, Copy, LoaderCircle } from "lucide-react";
 import { type KeyboardEventHandler, useId } from "react";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "../components/ui/context-menu";
+import { useToast } from "../components/ui/toast";
+import { errorText } from "../engine/pi-events";
 
 function messageTime(date: Date, today: Date): string {
   const time = { hour: "numeric", minute: "2-digit" } as const;
@@ -30,6 +39,7 @@ export function SessionRow({
   shortcuts,
   onKeyDown,
   onClick,
+  transcript,
 }: {
   active: boolean;
   label: string;
@@ -43,10 +53,36 @@ export function SessionRow({
   shortcuts?: string | undefined;
   onKeyDown?: KeyboardEventHandler<HTMLButtonElement>;
   onClick: () => void;
+  /** Saved session whose transcript path the context menu copies. */
+  transcript?: { checkout: string; id: string } | undefined;
 }) {
   const gradientId = useId();
+  const toast = useToast();
   const date = timestamp ? new Date(timestamp) : null;
-  return (
+
+  async function copyTranscriptPath(checkout: string, id: string) {
+    const toastId = `transcript-path:${id}`;
+    try {
+      const path = await invoke<string>("session_transcript_path", {
+        checkout,
+        sessionId: id,
+      });
+      await navigator.clipboard.writeText(path);
+      toast.show({
+        id: toastId,
+        tone: "info",
+        message: "Copied transcript path.",
+      });
+    } catch (error) {
+      toast.show({
+        id: toastId,
+        tone: "error",
+        message: errorText(error, "Could not copy the transcript path."),
+      });
+    }
+  }
+
+  const row = (
     <button
       type="button"
       aria-current={active ? "true" : undefined}
@@ -110,5 +146,21 @@ export function SessionRow({
         </>
       ) : null}
     </button>
+  );
+  if (!transcript) return row;
+  // Right-click, Shift+F10, and the Menu key open the session actions.
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{row}</ContextMenuTrigger>
+      <ContextMenuContent className="w-52">
+        <ContextMenuItem
+          onSelect={() =>
+            void copyTranscriptPath(transcript.checkout, transcript.id)
+          }
+        >
+          <Copy aria-hidden="true" /> Copy transcript path
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 }

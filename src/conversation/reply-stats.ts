@@ -1,4 +1,16 @@
+import { useEffect, useState } from "react";
 import type { TimelineItem } from "../engine/pi-events";
+
+/** Current time, refreshed each second while `running`; otherwise undefined. */
+export function useRunClock(running: boolean): number | undefined {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+  return running ? now : undefined;
+}
 
 /** Latest known time an item was active, in ms. */
 export function activityEnd(item: TimelineItem): number | undefined {
@@ -13,8 +25,9 @@ export function activityEnd(item: TimelineItem): number | undefined {
 /**
  * Total agent time: from each prompt to the last recorded activity of its reply.
  * Pi timestamps a reply message when it starts, so final text streaming is not counted.
+ * While a run is in progress, pass `now` so the latest reply counts up to it.
  */
-export function agentTime(items: TimelineItem[]): number {
+export function agentTime(items: TimelineItem[], now?: number): number {
   let total = 0;
   let start: number | undefined;
   let end: number | undefined;
@@ -34,6 +47,7 @@ export function agentTime(items: TimelineItem[]): number {
     start ??= at;
     end = Math.max(end ?? at, at);
   }
+  if (now !== undefined && start !== undefined) end = Math.max(end ?? now, now);
   close();
   return total;
 }

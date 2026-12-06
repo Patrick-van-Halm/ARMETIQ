@@ -9,6 +9,7 @@ import {
   canConnectProvider,
 } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
+import { desktopPreferences } from "./desktop-preferences";
 import { ProviderSignIn } from "./provider-sign-in";
 
 type Pi = ReturnType<typeof usePiWorkspace>;
@@ -16,7 +17,7 @@ const tourKey = "armetiq:tour-complete";
 
 export function useOnboarding(pi: Pi) {
   const [complete, setComplete] = useState(
-    () => localStorage.getItem(tourKey) === "true",
+    () => desktopPreferences.read(tourKey) === "true",
   );
   const { state, startProviderSetup } = pi;
   const { session, workspace, providerAvailable, startError } = state;
@@ -28,7 +29,7 @@ export function useOnboarding(pi: Pi) {
   }, [shouldStart, startProviderSetup]);
 
   const finishTour = useCallback(() => {
-    localStorage.setItem(tourKey, "true");
+    desktopPreferences.write(tourKey, "true");
     setComplete(true);
   }, []);
   const showTour = !complete && providerAvailable;

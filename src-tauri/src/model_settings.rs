@@ -392,13 +392,14 @@ fn set_speed(
     serde_json::to_writer(file.as_file(), &preference).map_err(|err| err.to_string())?;
     file.persist(path)
         .map_err(|err| format!("Could not change speed: {err}"))?;
-    Ok(())
+    crate::remote_server::sync_session_file(path)
 }
 
 fn clear_speed(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("Could not reset the speed preference: {err}")),
+        Ok(()) => (),
+        Err(err) if err.kind() == ErrorKind::NotFound => (),
+        Err(err) => return Err(format!("Could not reset the speed preference: {err}")),
     }
+    crate::remote_server::sync_session_file(path)
 }

@@ -4,6 +4,14 @@ import { errorText } from "../engine/pi-events";
 
 export type McpServer = { url: string } | { command: string; args: string[] };
 
+/** Where a command server runs for WSL sessions. Pi ignores this ARMETIQ field. */
+export type McpRunsOn = "local" | "remote";
+const runsOnField = "armetiqRunsOn";
+
+export function serverRunsOn(server: Record<string, unknown>): McpRunsOn {
+  return server[runsOnField] === "remote" ? "remote" : "local";
+}
+
 export const emptyMcpConfig = '{\n  "mcpServers": {}\n}\n';
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -128,6 +136,20 @@ export function useMcpConfig() {
     else void persist(text);
   }
 
+  /** Saves immediately unless the JSON has unsaved edits. */
+  function setRunsOn(name: string, runsOn: McpRunsOn) {
+    if (!parsed) return;
+    const server = parsed.servers[name];
+    if (!isObject(server)) return;
+    const { [runsOnField]: _previous, ...rest } = server;
+    const text = serialize(parsed.config, {
+      ...parsed.servers,
+      [name]: runsOn === "remote" ? { ...rest, [runsOnField]: runsOn } : rest,
+    });
+    if (dirty) edit(text);
+    else void persist(text);
+  }
+
   function remove(name: string) {
     if (!parsed || dirty) return;
     const { [name]: _removed, ...rest } = parsed.servers;
@@ -156,6 +178,7 @@ export function useMcpConfig() {
     persist,
     add,
     setEnabled,
+    setRunsOn,
     remove,
     reload,
   };

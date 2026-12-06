@@ -1,0 +1,504 @@
+//! Starts a session's Pi engine. A WSL folder (`\\wsl.localhost\<distro>\...`) runs its engine
+//! in Linux through the ARMETIQ server; every other folder runs it locally.
+//!
+//! Windows paths in the engine's arguments and settings become remote paths. In WSL, WSL folders
+//! map to their Linux path and drives map through the automount (`/mnt/c/...`). Over SSH, the
+//! files are copied and the session folder is mirrored back (see `relay.rs`).
+
+use super::{
+    connection::{Connection, Event, Process},
+    mcp,
+    relay::{self, Relay, Uploads},
+};
+use crate::stack_target::Target;
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
+};
+
+pub type EngineStdin = Box<dyn Write + Send>;
+pub type EngineStdout = Box<dyn Read + Send>;
+
+pub enum EngineChild {
+    Local(Child),
+    Remote(RemoteChild),
+}
+
+pub struct RemoteChild {
+    connection: Arc<Connection>,
+    channel: String,
+    exited: Arc<AtomicBool>,
+    /// Tunnels to this session's MCP servers on Windows.
+    tunnels: Vec<String>,
+    /// The Windows session folder whose changes are sent to the remote copy.
+    synced: Option<PathBuf>,
+}
+
+impl Drop for RemoteChild {
+    fn drop(&mut self) {
+        self.connection.forget_tunnels(&self.tunnels);
+        if let Some(dir) = &self.synced {
+            relay::unwatch_session(dir);
+        }
+    }
+}
+
+impl EngineChild {
+    pub fn has_exited(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Local(child) => child.try_wait().map(|status| status.is_some()),
+            Self::Remote(child) => Ok(child.exited.load(Ordering::Acquire)),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        match self {
+            Self::Local(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Self::Remote(child) => {
+                if !child.exited.load(Ordering::Acquire) {
+                    let _ = child.connection.kill(&child.channel);
+                }
+            }
+        }
+    }
+}
+
+struct RemoteStdin {
+    connection: Arc<Connection>,
+    channel: String,
+    buffer: Vec<u8>,
+}
+
+impl Write for RemoteStdin {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buffer.extend_from_slice(bytes);
+        while let Some(end) = self.buffer.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=end).collect();
+            let line = std::str::from_utf8(&line[..end])
+                .map_err(|_| io::Error::other("Engine commands must be UTF-8."))?;
+            self.connection
+                .send(&self.channel, line)
+                .map_err(io::Error::other)?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for RemoteStdin {
+    fn drop(&mut self) {
+        let _ = self.connection.close_stdin(&self.channel);
+    }
+}
+
+struct RemoteStdout {
+    events: Receiver<Event>,
+    pending: Vec<u8>,
+    exited: Arc<AtomicBool>,
+}
+
+impl Read for RemoteStdout {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pending.is_empty() {
+            match self.events.recv() {
+                Ok(Event::Line(line)) => {
+                    self.pending = line.into_bytes();
+                    self.pending.push(b'\n');
+                }
+                Ok(Event::Exit(_)) | Err(_) => {
+                    self.exited.store(true, Ordering::Release);
+                    return Ok(0);
+                }
+            }
+        }
+        let count = out.len().min(self.pending.len());
+        out[..count].copy_from_slice(&self.pending[..count]);
+        self.pending.drain(..count);
+        Ok(count)
+    }
+}
+
+/// The distribution and Linux path of a `\\wsl.localhost\` or `\\wsl$\` folder.
+pub fn wsl_location(path: &Path) -> Option<(String, String)> {
+    let text = path.to_str()?;
+    let rest = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"\\"))?;
+    let (host, rest) = rest.split_once('\\')?;
+    if !host.eq_ignore_ascii_case("wsl.localhost") && !host.eq_ignore_ascii_case("wsl$") {
+        return None;
+    }
+    let (distro, rest) = rest.split_once('\\').unwrap_or((rest, ""));
+    if distro.is_empty() {
+        return None;
+    }
+    let rest = rest.trim_end_matches('\\').replace('\\', "/");
+    Some((distro.to_owned(), format!("/{rest}")))
+}
+
+/// One ARMETIQ server connection per target, shared by its sessions.
+pub(super) struct Remote {
+    pub(super) connection: Arc<Connection>,
+    /// WSL only: the automount root, such as `/mnt/`.
+    mount: Option<String>,
+    /// SSH only: files already copied over this connection.
+    uploads: Uploads,
+}
+
+static REMOTES: Mutex<Option<HashMap<String, Arc<Remote>>>> = Mutex::new(None);
+
+pub(super) fn connect(app_data: &Path, target: &Target) -> Result<Arc<Remote>, String> {
+    let key = serde_json::to_string(target).map_err(|err| err.to_string())?;
+    let mut remotes = REMOTES
+        .lock()
+        .map_err(|_| "The ARMETIQ server connections are unavailable. Restart ARMETIQ.")?;
+    let remotes = remotes.get_or_insert_default();
+    if let Some(remote) = remotes.get(&key)
+        && !remote.connection.is_lost()
+    {
+        return Ok(remote.clone());
+    }
+    let prepared = super::prepare(app_data, target)?;
+    let connection = Arc::new(Connection::open(&prepared, target, &app_data.join("ssh"))?);
+    let mount = match target {
+        Target::Wsl { .. } => Some(
+            connection
+                .output_line("wslpath", &["-u", r"C:\"])?
+                .strip_suffix("c/")
+                .filter(|root| root.starts_with('/'))
+                .ok_or("Could not find where WSL mounts Windows drives.")?
+                .to_owned(),
+        ),
+        _ => None,
+    };
+    let remote = Arc::new(Remote {
+        connection,
+        mount,
+        uploads: Uploads::default(),
+    });
+    remotes.insert(key, remote.clone());
+    Ok(remote)
+}
+
+/// How a session's Windows paths reach the remote engine.
+enum Paths<'a> {
+    Wsl { distro: &'a str, mount: &'a str },
+    Ssh(Relay<'a>),
+}
+
+impl Paths<'_> {
+    fn map(&self, value: &str) -> Result<String, String> {
+        match self {
+            Self::Wsl { distro, mount } => Ok(to_linux(value, distro, mount)),
+            Self::Ssh(relay) => relay.map(value),
+        }
+    }
+
+    fn map_all(&self, values: impl IntoIterator<Item = String>) -> Result<Vec<String>, String> {
+        values.into_iter().map(|value| self.map(&value)).collect()
+    }
+}
+
+fn to_linux(value: &str, distro: &str, mount: &str) -> String {
+    if let Some((owner, path)) = wsl_location(Path::new(value))
+        && owner.eq_ignore_ascii_case(distro)
+    {
+        return path;
+    }
+    let plain = value.strip_prefix(r"\\?\").unwrap_or(value);
+    match plain.as_bytes() {
+        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => format!(
+            "{mount}{}/{}",
+            drive.to_ascii_lowercase() as char,
+            plain[3..].replace('\\', "/")
+        ),
+        _ => value.to_owned(),
+    }
+}
+
+fn text(value: &OsStr) -> Result<String, String> {
+    value
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "An engine setting is not valid Unicode.".into())
+}
+
+fn spawn_remote(
+    app_data: &Path,
+    command: &Command,
+    target: &Target,
+    cwd: String,
+    scratch: &Path,
+) -> Result<(EngineChild, EngineStdin, EngineStdout), String> {
+    let remote = connect(app_data, target)?;
+    let connection = remote.connection.clone();
+    let args = command
+        .get_args()
+        .map(text)
+        .collect::<Result<Vec<_>, _>>()?;
+    let session_dir = args
+        .iter()
+        .position(|arg| arg == "--session-dir")
+        .and_then(|index| args.get(index + 1))
+        .map(PathBuf::from);
+    let paths = match (target, &remote.mount) {
+        (Target::Wsl { distro }, Some(mount)) => Paths::Wsl { distro, mount },
+        (Target::Ssh { .. }, _) => Paths::Ssh(Relay::new(
+            &connection,
+            &remote.uploads,
+            scratch,
+            session_dir.as_deref(),
+        )),
+        _ => return Err("Choose a WSL or SSH target for the ARMETIQ server.".into()),
+    };
+    let engine = connection.info().engine.clone();
+    let install = engine
+        .rsplit_once('/')
+        .map_or("/", |(dir, _)| dir)
+        .to_owned();
+    let setting = |name: &str| {
+        command
+            .get_envs()
+            .find_map(|(key, value)| (key == name).then_some(value).flatten())
+    };
+    // Keys stay on Windows: the engine asks the Windows vault through an ARMETIQ server tunnel.
+    if let (Some(vault), Some(credentials)) = (
+        setting("ARMETIQ_VAULT_EXE"),
+        setting("ARMETIQ_CREDENTIAL_DIR"),
+    ) {
+        connection.allow_tunnel(
+            "vault".into(),
+            Process {
+                command: text(vault)?,
+                args: vec!["--armetiq-credential-vault".into()],
+                cwd: None,
+                env: [("ARMETIQ_CREDENTIAL_DIR".into(), text(credentials)?)].into(),
+            },
+        )?;
+    }
+    let mut tunnels = Vec::new();
+    let mut env = std::collections::BTreeMap::new();
+    for (name, value) in command.get_envs() {
+        let (name, Some(value)) = (text(name)?, value) else {
+            continue;
+        };
+        let value = match name.as_str() {
+            "ARMETIQ_CREDENTIAL_DIR" => continue,
+            "ARMETIQ_VAULT_EXE" => connection.info().vault.clone(),
+            mcp::SERVERS_ENV => {
+                let home = std::env::home_dir().ok_or("Could not find your home folder.")?;
+                let (servers, keys) = mcp::prepare(Path::new(value), &connection, &home)?;
+                tunnels = keys;
+                env.insert(mcp::ENGINE_ENV.into(), servers);
+                continue;
+            }
+            "ARMETIQ_PI_INSTALL" => install.clone(),
+            "ARMETIQ_SUBAGENT_ARGS" => {
+                // Subagents start the engine with the session's own arguments.
+                let file = Path::new(value);
+                let failed = "Could not prepare subagents for the remote session.";
+                let saved: Vec<String> = std::fs::read(file)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .ok_or(failed)?;
+                let bytes = serde_json::to_vec(&paths.map_all(saved)?).map_err(|_| failed)?;
+                std::fs::write(file, bytes).map_err(|err| format!("{failed} {err}"))?;
+                paths.map(&text(value)?)?
+            }
+            _ => paths.map(&text(value)?)?,
+        };
+        env.insert(name, value);
+    }
+    // Over SSH, `read_session` reads other sessions on Windows: Pi runs `session-source.js` there.
+    if let (Paths::Ssh(_), Some(dir)) = (&paths, &session_dir)
+        && scratch.join("session-source.js").is_file()
+    {
+        let id = uuid::Uuid::new_v4().to_string();
+        let key = format!("session/{id}");
+        connection.allow_tunnel(
+            key.clone(),
+            Process {
+                command: text(command.get_program())?,
+                args: vec![
+                    text(scratch.join("session-source.js").as_os_str())?,
+                    text(dir.as_os_str())?,
+                ],
+                cwd: None,
+                env: [("BUN_BE_BUN".into(), "1".into())].into(),
+            },
+        )?;
+        tunnels.push(key);
+        let info = connection.info();
+        env.insert("ARMETIQ_SESSION_TUNNEL".into(), id);
+        env.insert("ARMETIQ_SERVER_BRIDGE".into(), info.bridge.clone());
+        env.insert("ARMETIQ_SERVER_SOCKET".into(), info.socket.clone());
+        env.insert("ARMETIQ_SERVER_TOKEN".into(), info.token.clone());
+    }
+    let args = paths.map_all(args)?;
+    let channel = format!("rpc/{}", uuid::Uuid::new_v4());
+    let (options, mirror_to) = match &paths {
+        Paths::Ssh(relay) => {
+            relay.finish()?;
+            let session = relay.session();
+            (
+                serde_json::json!({
+                    "mirror": session.map(|(_, relative)| relative),
+                    "cleanup": [{"root": "files", "path": relay.scratch()}],
+                }),
+                session.map(|(dir, _)| dir.clone()),
+            )
+        }
+        Paths::Wsl { .. } => (serde_json::json!({}), None),
+    };
+    let synced = match (&paths, &mirror_to) {
+        (Paths::Ssh(relay), Some(dir)) => relay.session().map(|(_, relative)| {
+            relay::watch_session(dir.clone(), &connection, relative.clone());
+            dir.clone()
+        }),
+        _ => None,
+    };
+    let events = connection
+        .spawn_with(
+            &channel,
+            &Process {
+                command: engine,
+                args,
+                cwd: Some(cwd),
+                env,
+            },
+            options,
+            mirror_to,
+        )
+        .inspect_err(|_| {
+            connection.forget_tunnels(&tunnels);
+            if let Some(dir) = &synced {
+                relay::unwatch_session(dir);
+            }
+        })?;
+    let exited = Arc::new(AtomicBool::new(false));
+    Ok((
+        EngineChild::Remote(RemoteChild {
+            connection: connection.clone(),
+            channel: channel.clone(),
+            exited: exited.clone(),
+            tunnels,
+            synced,
+        }),
+        Box::new(RemoteStdin {
+            connection,
+            channel,
+            buffer: Vec::new(),
+        }),
+        Box::new(RemoteStdout {
+            events,
+            pending: Vec::new(),
+            exited,
+        }),
+    ))
+}
+
+/// Starts the engine command, in Linux when `cwd` is a WSL folder. `scratch` is the folder
+/// holding the session's generated extension and settings files. Only a local engine returns
+/// its stderr; the caller must drain it.
+pub fn spawn_engine(
+    app_data: &Path,
+    mut command: Command,
+    cwd: Option<&Path>,
+    scratch: &Path,
+) -> Result<(EngineChild, EngineStdin, EngineStdout, Option<EngineStdout>), String> {
+    let remote = |spawned: (EngineChild, EngineStdin, EngineStdout)| {
+        let (child, stdin, stdout) = spawned;
+        (child, stdin, stdout, None)
+    };
+    if let Some((distro, path)) = cwd.and_then(wsl_location) {
+        return spawn_remote(app_data, &command, &Target::Wsl { distro }, path, scratch)
+            .map(remote);
+    }
+    if let Some((target, path)) = cwd
+        .map(super::ssh_workspace::target_for)
+        .transpose()?
+        .flatten()
+    {
+        return spawn_remote(app_data, &command, &target, path, scratch).map(remote);
+    }
+    let mut child = command
+        .env("PI_CODING_AGENT_DIR", app_data.join("pi-agent"))
+        .env("ARMETIQ_LSP_TOOLS_DIR", app_data.join("language-servers"))
+        .spawn()
+        .map_err(|err| format!("Could not launch the Pi engine: {err}"))?;
+    let stdin = child.stdin.take().expect("Pi stdin is piped");
+    let stdout = child.stdout.take().expect("Pi stdout is piped");
+    let stderr = child
+        .stderr
+        .take()
+        .map(|stderr| Box::new(stderr) as EngineStdout);
+    Ok((
+        EngineChild::Local(child),
+        Box::new(stdin),
+        Box::new(stdout),
+        stderr,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_windows_and_wsl_paths_to_linux() {
+        assert_eq!(
+            wsl_location(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home\me\app")),
+            Some(("Ubuntu".into(), "/home/me/app".into()))
+        );
+        assert_eq!(
+            wsl_location(Path::new(r"\\wsl$\Ubuntu\")),
+            Some(("Ubuntu".into(), "/".into()))
+        );
+        assert_eq!(wsl_location(Path::new(r"\\server\share\x")), None);
+        assert_eq!(wsl_location(Path::new(r"C:\Users")), None);
+
+        let mount = "/mnt/";
+        assert_eq!(
+            to_linux(r"\\?\C:\Users\Me\AppData\x.js", "Ubuntu", mount),
+            "/mnt/c/Users/Me/AppData/x.js"
+        );
+        assert_eq!(
+            to_linux(r"\\wsl.localhost\Ubuntu\home\me", "Ubuntu", mount),
+            "/home/me"
+        );
+        // Another distribution's files aren't reachable by path.
+        assert_eq!(
+            to_linux(r"\\wsl.localhost\Debian\home", "Ubuntu", mount),
+            r"\\wsl.localhost\Debian\home"
+        );
+        assert_eq!(to_linux("--mode", "Ubuntu", mount), "--mode");
+        let paths = Paths::Wsl {
+            distro: "Ubuntu",
+            mount,
+        };
+        assert_eq!(
+            paths
+                .map_all(["-e", r"C:\t\a.js", "--mode"].map(String::from))
+                .unwrap(),
+            ["-e", "/mnt/c/t/a.js", "--mode"]
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+#[path = "ssh_tests.rs"]
+mod ssh_tests;

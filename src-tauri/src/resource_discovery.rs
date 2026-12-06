@@ -13,6 +13,10 @@ use tauri::{AppHandle, Manager, State};
 pub struct Discovery {
     entries: Vec<Entry>,
     notes: Vec<String>,
+    #[serde(skip)]
+    approvals: Option<PathBuf>,
+    #[serde(skip)]
+    allow_workspace_mcp: bool,
 }
 
 #[derive(Serialize)]
@@ -21,10 +25,11 @@ struct Entry {
     source: &'static str,
     path: PathBuf,
     workspace: Option<String>,
+    approval: Option<crate::external_mcp::Approval>,
 }
 
 #[derive(Clone, Copy)]
-enum Format {
+pub(crate) enum Format {
     Claude,
     Codex,
     Zed,
@@ -32,7 +37,7 @@ enum Format {
 }
 
 impl Format {
-    fn source(self) -> &'static str {
+    pub(crate) fn source(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
@@ -96,12 +101,22 @@ impl Discovery {
             ));
             return;
         };
-        self.entries.extend(servers.keys().map(|name| Entry {
-            name: name.clone(),
-            source: format.source(),
-            path: path.into(),
-            workspace: workspace.map(str::to_owned),
-        }));
+        let approvals = self
+            .approvals
+            .as_deref()
+            .filter(|_| workspace.is_none() || self.allow_workspace_mcp);
+        self.entries
+            .extend(servers.iter().map(|(name, config)| Entry {
+                name: name.clone(),
+                source: format.source(),
+                path: path.into(),
+                workspace: workspace.map(str::to_owned),
+                approval: approvals.and_then(|directory| {
+                    crate::external_mcp::Approval::for_entry(
+                        directory, path, workspace, format, name, config,
+                    )
+                }),
+            }));
     }
 
     fn scan_config(
@@ -229,6 +244,7 @@ fn scan_workspaces(
                         source,
                         path: file.strip_prefix(&root).unwrap_or(&file).into(),
                         workspace: Some(label.clone()),
+                        approval: None,
                     }));
             }
         } else {
@@ -270,6 +286,94 @@ fn scan_workspaces(
     }
 }
 
+fn scan_mcp(
+    discovery: &mut Discovery,
+    app: &AppHandle,
+    workspaces: Vec<(String, Option<PathBuf>)>,
+) {
+    let Ok(home) = app.path().home_dir() else {
+        discovery
+            .notes
+            .push("Could not locate the home folder.".into());
+        scan_workspaces(discovery, workspaces, false, None);
+        return;
+    };
+    let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"));
+    let claude_file = if claude_home == home.join(".claude") {
+        home.join(".claude.json")
+    } else {
+        claude_home.join(".claude.json")
+    };
+    let claude = discovery.scan_config(&claude_file, Format::Claude, None);
+    for file in [".mcp.json", "mcp.json", "settings.json"] {
+        discovery.scan_config(&claude_home.join(file), Format::Claude, None);
+    }
+    let codex = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    discovery.scan_config(&codex.join("config.toml"), Format::Codex, None);
+    let mut zed = BTreeSet::from([
+        home.join(".zed/settings.json"),
+        home.join(".config/zed/settings.json"),
+    ]);
+    if let Ok(config) = app.path().config_dir() {
+        zed.insert(config.join("Zed/settings.json"));
+    }
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        zed.insert(PathBuf::from(config).join("zed/settings.json"));
+    }
+    for path in zed {
+        discovery.scan_config(&path, Format::Zed, None);
+    }
+    scan_workspaces(
+        discovery,
+        workspaces,
+        false,
+        claude.as_ref().map(|value| (claude_file.as_path(), value)),
+    );
+}
+
+impl Discovery {
+    fn mcp(app: &AppHandle, allow_workspace_mcp: bool) -> Self {
+        Self {
+            approvals: crate::external_mcp::approval_dir(app).ok(),
+            allow_workspace_mcp,
+            ..Self::default()
+        }
+    }
+
+    fn scan_checkout(app: &AppHandle, cwd: Option<&Path>) -> Self {
+        let mut discovery = Self::mcp(app, cwd.is_some());
+        let workspaces = cwd
+            .map(|path| vec![(path.display().to_string(), Some(path.to_owned()))])
+            .unwrap_or_default();
+        scan_mcp(&mut discovery, app, workspaces);
+        discovery
+    }
+}
+
+pub(crate) fn external_mcp(app: &AppHandle, cwd: &Path) -> crate::external_mcp::Imports {
+    let mut imports = crate::external_mcp::Imports::default();
+    for entry in Discovery::scan_checkout(app, Some(cwd)).entries {
+        if let Some(approval) = entry.approval.filter(|a| a.allowed) {
+            imports.add(entry.name, approval.config, entry.workspace.is_some());
+        }
+    }
+    imports
+}
+
+pub(crate) fn has_mcp_entry(app: &AppHandle, cwd: Option<&Path>, id: &str) -> bool {
+    Discovery::scan_checkout(app, cwd)
+        .entries
+        .into_iter()
+        .any(|entry| {
+            entry.workspace.is_some() == cwd.is_some()
+                && entry.approval.is_some_and(|approval| approval.id == id)
+        })
+}
+
 #[tauri::command]
 pub async fn discover_resources(
     app: AppHandle,
@@ -278,7 +382,14 @@ pub async fn discover_resources(
 ) -> Result<Discovery, String> {
     let workspace = host.lock()?.workspace.clone();
     crate::run_blocking(move || {
-        let mut discovery = Discovery::default();
+        let mut discovery = if skills {
+            Discovery::default()
+        } else {
+            Discovery::mcp(
+                &app,
+                workspace.as_ref().is_some_and(|w| w.stack_name.is_none()),
+            )
+        };
         let workspaces = match workspace {
             Some(workspace) if workspace.stack_name.is_some() => {
                 crate::stack::discovery_workspaces(&workspace)?
@@ -286,50 +397,11 @@ pub async fn discover_resources(
             Some(workspace) => vec![(workspace.root.display().to_string(), Some(workspace.root))],
             None => Vec::new(),
         };
-        let home = app
-            .path()
-            .home_dir()
-            .map_err(|_| "Could not locate the home folder.")?;
-        let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".claude"));
-        let claude_file = if claude_home == home.join(".claude") {
-            home.join(".claude.json")
+        if skills {
+            scan_workspaces(&mut discovery, workspaces, true, None);
         } else {
-            claude_home.join(".claude.json")
-        };
-        let claude = if skills {
-            None
-        } else {
-            let claude = discovery.scan_config(&claude_file, Format::Claude, None);
-            for file in [".mcp.json", "mcp.json", "settings.json"] {
-                discovery.scan_config(&claude_home.join(file), Format::Claude, None);
-            }
-            let codex = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".codex"));
-            discovery.scan_config(&codex.join("config.toml"), Format::Codex, None);
-            let mut zed = BTreeSet::from([
-                home.join(".zed/settings.json"),
-                home.join(".config/zed/settings.json"),
-            ]);
-            if let Ok(config) = app.path().config_dir() {
-                zed.insert(config.join("Zed/settings.json"));
-            }
-            if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-                zed.insert(PathBuf::from(config).join("zed/settings.json"));
-            }
-            for path in zed {
-                discovery.scan_config(&path, Format::Zed, None);
-            }
-            claude
-        };
-        scan_workspaces(
-            &mut discovery,
-            workspaces,
-            skills,
-            claude.as_ref().map(|value| (claude_file.as_path(), value)),
-        );
+            scan_mcp(&mut discovery, &app, workspaces);
+        }
         discovery.entries.sort_by(|a, b| {
             (&a.workspace, &a.name, &a.path).cmp(&(&b.workspace, &b.name, &b.path))
         });

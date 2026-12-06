@@ -7,19 +7,19 @@ import {
 export async function collectBrowserPage(
   input: string,
   count: number | undefined,
-  onShow: () => void,
-  signal: AbortSignal,
+  isActive: () => boolean,
 ) {
-  const before = await getBrowserStatus();
-  signal.throwIfAborted();
-  const expected = await navigateBrowser(input, count !== undefined);
-  signal.throwIfAborted();
-  onShow();
+  const assertActive = () => {
+    if (!isActive()) throw new Error("Research was cancelled.");
+  };
+  const before = await getBrowserStatus(true);
+  assertActive();
+  const expected = await navigateBrowser(input, count !== undefined, true);
   const deadline = Date.now() + 15_000;
   let navigationId: number | undefined;
   do {
-    signal.throwIfAborted();
-    const state = await getBrowserStatus();
+    assertActive();
+    const state = await getBrowserStatus(true);
     if (navigationId !== undefined && state.navigationId !== navigationId) {
       throw new Error("The browser moved to a different page.");
     }
@@ -32,22 +32,28 @@ export async function collectBrowserPage(
       if (state.error) throw new Error(state.error);
       if (!state.loading) {
         if (count !== undefined) {
-          const results = await getBrowserSearchResults(navigationId);
-          if (results.length) return { results: results.slice(0, count) };
+          const fragments = await getBrowserSearchResults(navigationId);
+          if (fragments.length) {
+            const { browserSearchText } = await import("./browser-text");
+            const results = browserSearchText(fragments);
+            if (results.length) return { results: results.slice(0, count) };
+          }
         } else {
-          const { readBrowserMarkdown } = await import("./browser-markdown");
-          signal.throwIfAborted();
-          const { url, title, markdown, truncated } =
-            await readBrowserMarkdown(navigationId);
+          const { readBrowserText } = await import("./browser-text");
+          assertActive();
+          const { url, title, text, truncated } = await readBrowserText(
+            navigationId,
+            true,
+          );
           const limit = 40_000;
-          if (!markdown.trim())
+          if (!text.trim())
             throw new Error("The browser found no readable page content.");
           return {
             page: {
               url,
               title,
-              markdown: markdown.slice(0, limit),
-              truncated: truncated || markdown.length > limit,
+              text: text.slice(0, limit),
+              truncated: truncated || text.length > limit,
             },
           };
         }

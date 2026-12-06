@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { InlineError } from "../components/ui/inline-error";
+import { desktopPreferences } from "../settings/desktop-preferences";
 
 const defaultPrefix = "armetiq/";
 const prefixKey = "armetiq:worktree-branch-prefix";
@@ -16,17 +17,15 @@ function prefixError(prefix: string) {
 }
 
 export function branchPrefix() {
-  try {
-    const prefix = localStorage.getItem(prefixKey) ?? defaultPrefix;
-    return prefixError(prefix) ? defaultPrefix : prefix;
-  } catch {
-    return defaultPrefix;
-  }
+  const prefix = desktopPreferences.read(prefixKey) ?? defaultPrefix;
+  return prefixError(prefix) ? defaultPrefix : prefix;
 }
 
 function worktreeLabels(): Record<string, string> {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(labelsKey) ?? "{}");
+    const value: unknown = JSON.parse(
+      desktopPreferences.read(labelsKey) ?? "{}",
+    );
     if (typeof value !== "object" || !value || Array.isArray(value)) return {};
     return Object.fromEntries(
       Object.entries(value).filter(
@@ -45,16 +44,12 @@ export function worktreeLabel(root: string, folder: string) {
 export function saveWorktreeLabel(root: string, label: string, folder: string) {
   const { [root]: _previous, ...labels } = worktreeLabels();
   const name = label.trim();
-  try {
-    localStorage.setItem(
-      labelsKey,
-      JSON.stringify(
-        name && name !== folder ? { ...labels, [root]: name } : labels,
-      ),
-    );
-  } catch {
-    // A display name is a convenience; the worktree itself is already saved.
-  }
+  desktopPreferences.write(
+    labelsKey,
+    JSON.stringify(
+      name && name !== folder ? { ...labels, [root]: name } : labels,
+    ),
+  );
 }
 
 export function WorktreeSettings() {
@@ -65,11 +60,7 @@ export function WorktreeSettings() {
   function change(next: string) {
     setValue(next);
     if (prefixError(next)) return;
-    try {
-      localStorage.setItem(prefixKey, next);
-    } catch {
-      // The field keeps the value for this session if storage is unavailable.
-    }
+    desktopPreferences.write(prefixKey, next);
   }
 
   return (

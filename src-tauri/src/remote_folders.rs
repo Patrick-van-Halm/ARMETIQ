@@ -7,8 +7,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod askpass;
 mod credentials;
+mod key_copy;
 mod password;
+
+pub(crate) use askpass::answer as answer_askpass;
+
+/// How `ssh.exe` signs in: with a key file (or the agent), or with the saved password.
+enum SignIn<'a> {
+    Key(Option<&'a Path>),
+    SavedPassword,
+}
 mod trust;
 
 pub(crate) const TARGET_TIMEOUT: Duration = Duration::from_secs(60);
@@ -127,6 +137,21 @@ fn output(command: Command, failure: &str) -> Result<Vec<u8>, String> {
     Ok(result.stdout)
 }
 
+#[tauri::command]
+pub async fn wsl_distributions() -> Result<Vec<String>, String> {
+    crate::run_blocking(|| Ok(distros())).await
+}
+
+#[tauri::command]
+pub async fn browse_remote_folders(
+    app: tauri::AppHandle,
+    target: Remote,
+    path: String,
+) -> Result<Folders, String> {
+    let trust_dir = crate::app_data(&app)?.join("ssh");
+    crate::run_blocking(move || list(target, path, &trust_dir)).await
+}
+
 pub fn distros() -> Vec<String> {
     if !cfg!(windows) {
         return Vec::new();
@@ -229,7 +254,7 @@ pub fn list(remote: Remote, path: String, trust_dir: &Path) -> Result<Folders, S
                 &host,
                 port,
                 &user,
-                key.as_deref(),
+                SignIn::Key(key.as_deref()),
                 &remote_command,
                 &trust,
                 trust_new_host,
@@ -278,11 +303,12 @@ fn ssh_command(
     host: &str,
     port: u16,
     user: &str,
-    key: Option<&Path>,
+    sign_in: SignIn<'_>,
     remote_command: &str,
     trust: &trust::Trust,
     trust_new_host: bool,
 ) -> Result<Command, String> {
+    let password = matches!(sign_in, SignIn::SavedPassword);
     let mut command = program(if cfg!(windows) {
         "OpenSSH/ssh.exe"
     } else {
@@ -295,7 +321,12 @@ fn ssh_command(
         "-a",
         "-x",
         "-o",
-        "BatchMode=yes",
+        // Batch mode turns off password prompts, including the askpass answer.
+        if password {
+            "BatchMode=no"
+        } else {
+            "BatchMode=yes"
+        },
         "-o",
         if trust_new_host {
             "StrictHostKeyChecking=accept-new"
@@ -311,22 +342,65 @@ fn ssh_command(
         "-o",
         "ConnectTimeout=5",
         "-o",
-        "PreferredAuthentications=publickey",
+        if password {
+            "PreferredAuthentications=password,keyboard-interactive"
+        } else {
+            "PreferredAuthentications=publickey"
+        },
+        "-o",
+        "NumberOfPasswordPrompts=1",
         "-p",
         &port.to_string(),
         "-l",
         user,
     ]);
-    if let Some(key) = key {
-        if !key.is_absolute() || !key.is_file() {
-            return Err("Choose a local SSH private key file.".into());
+    match sign_in {
+        SignIn::Key(Some(key)) => {
+            if !key.is_absolute() || !key.is_file() {
+                return Err("Choose a local SSH private key file.".into());
+            }
+            let key = key_copy::usable_key(key, trust.dir())?;
+            command.args(["-o", "IdentitiesOnly=yes", "-i"]).arg(key);
         }
-        command.args(["-o", "IdentitiesOnly=yes", "-i"]).arg(key);
+        SignIn::Key(None) => {}
+        SignIn::SavedPassword => {
+            let account = ssh_account(host, port, user);
+            // Fail early with a clear message instead of a rejected sign-in.
+            validate_password(&credentials::load(&account)?)?;
+            askpass::configure(&mut command, &account)?;
+        }
     }
     command.arg("--").arg(host).arg(remote_command);
     Ok(command)
 }
 
+/// Builds a long-lived SSH process for the ARMETIQ server. The returned host-key lock must be
+/// held until the server answers.
+pub(crate) fn ssh_stream(
+    host: &str,
+    port: u16,
+    user: &str,
+    key: Option<&Path>,
+    stored_password: bool,
+    remote_command: &str,
+    trust_dir: &Path,
+) -> Result<(Command, std::fs::File), String> {
+    validate_ssh(host, port, user)?;
+    let sign_in = match (stored_password, key) {
+        (false, key) => SignIn::Key(key),
+        (true, None) => SignIn::SavedPassword,
+        (true, Some(_)) => return Err("Choose one SSH sign-in method.".into()),
+    };
+    let trust = trust::Trust::open(trust_dir, false)?;
+    let lock = trust.lock()?;
+    let command = ssh_command(host, port, user, sign_in, remote_command, &trust, false)?;
+    Ok((command, lock))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "One SSH target's connection fields plus the command and its limit."
+)]
 pub(crate) fn run_ssh(
     host: &str,
     port: u16,
@@ -335,6 +409,7 @@ pub(crate) fn run_ssh(
     stored_password: bool,
     remote_command: &str,
     trust_dir: &Path,
+    timeout: Duration,
 ) -> Result<Output, String> {
     validate_ssh(host, port, user)?;
     let trust = trust::Trust::open(trust_dir, false)?;
@@ -344,19 +419,19 @@ pub(crate) fn run_ssh(
         }
         let password = credentials::load(&ssh_account(host, port, user))?;
         validate_password(&password)?;
-        return password::run(
-            host,
-            port,
-            user,
-            &password,
-            remote_command,
-            trust,
-            TARGET_TIMEOUT,
-        );
+        return password::run(host, port, user, &password, remote_command, trust, timeout);
     }
     let _lock = trust.lock()?;
-    let command = ssh_command(host, port, user, key, remote_command, &trust, false)?;
-    command_output(command, TARGET_TIMEOUT)
+    let command = ssh_command(
+        host,
+        port,
+        user,
+        SignIn::Key(key),
+        remote_command,
+        &trust,
+        false,
+    )?;
+    command_output(command, timeout)
 }
 
 fn parse_folders(bytes: Vec<u8>) -> Result<Folders, String> {

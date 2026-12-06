@@ -8,6 +8,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     process::{Command, Output},
+    time::Duration,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -59,7 +60,12 @@ esac
 
 impl Runner<'_> {
     pub fn run(&self, cwd: Option<&str>, args: &[&str]) -> Result<Output, String> {
-        self.run_inner(cwd, args, false)
+        self.run_inner(cwd, args, false, TARGET_TIMEOUT)
+    }
+
+    // Installs can outlast the usual remote command limit.
+    pub fn run_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<Output, String> {
+        self.run_inner(None, args, false, timeout)
     }
 
     // Resolve the checkout path and Git identity after the same physical chdir.
@@ -68,10 +74,16 @@ impl Runner<'_> {
             .into_iter()
             .chain(args.iter().copied())
             .collect();
-        self.run_inner(Some(cwd), &argv, true)
+        self.run_inner(Some(cwd), &argv, true, TARGET_TIMEOUT)
     }
 
-    fn run_inner(&self, cwd: Option<&str>, args: &[&str], git: bool) -> Result<Output, String> {
+    fn run_inner(
+        &self,
+        cwd: Option<&str>,
+        args: &[&str],
+        git: bool,
+        timeout: Duration,
+    ) -> Result<Output, String> {
         let directory = cwd.unwrap_or_default();
         if args
             .first()
@@ -109,7 +121,7 @@ impl Runner<'_> {
                 }
                 command.env("LC_ALL", "C");
             }
-            return command_output(command, TARGET_TIMEOUT);
+            return command_output(command, timeout);
         }
         if cwd.is_some() && !directory.starts_with('/') {
             return Err("Enter an absolute remote working directory.".into());
@@ -139,7 +151,7 @@ impl Runner<'_> {
                 command
                     .args(["--distribution", distro, "--exec"])
                     .args(argv);
-                command_output(command, TARGET_TIMEOUT)?
+                command_output(command, timeout)?
             }
             Target::Ssh {
                 host,
@@ -157,6 +169,7 @@ impl Runner<'_> {
                     *stored_password,
                     &remote_command,
                     self.trust_dir,
+                    timeout,
                 )?
             }
         };
@@ -190,7 +203,7 @@ impl GitTarget for Runner<'_> {
             return Err("Too many Git arguments.".into());
         }
         let argv: Vec<_> = std::iter::once("git").chain(args.iter().copied()).collect();
-        self.run_inner(Some(cwd), &argv, true)
+        self.run_inner(Some(cwd), &argv, true, TARGET_TIMEOUT)
     }
 
     fn path_exists(&self, path: &str) -> Result<bool, String> {

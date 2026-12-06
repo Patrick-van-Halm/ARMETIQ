@@ -38,7 +38,7 @@ export function registerSkillReader(pi, getSkill) {
     exposure: exposure("read_skill"),
     label: "Read agent skill",
     description: "Read an enabled skill by name or stack ID. outline (default) lists frontmatter and heading lines; section reads one by its heading line; full reads everything. Continue with nextStartChar.",
-    promptGuidelines: ["For a skill that fits the task, read_skill its outline first, then the relevant sections with their prerequisites and safety notes; read it full if unsure which apply. Batch independent skill reads in codemode."],
+    promptGuidelines: ["On first use of a matching skill, read_skill its outline, then the relevant sections including prerequisites and safety notes; read it full if unsure. Reuse unchanged guidance still in context. Read again only for missing or changed guidance. Batch independent skill reads in codemode."],
     parameters: Type.Object({
       id: Type.Union([Type.String({ minLength: 1, maxLength: 128 }), Type.Integer({ minimum: 1 })]),
       action: Type.Optional(Type.Union([Type.Literal("outline"), Type.Literal("section"), Type.Literal("full")])),

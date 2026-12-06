@@ -14,6 +14,7 @@ import {
 } from "react";
 import { displayPath } from "../display-path";
 import type { ModelSettings } from "../engine/pi-workspace-state";
+import { onMentionDrag, onMentionDrop } from "../workspace/files/mention-drag";
 import {
   type MentionContext,
   placeCaret,
@@ -22,6 +23,11 @@ import {
   selectionOffsets,
   serialize,
 } from "./mention-editor";
+import {
+  type MentionCheckout,
+  useMentionSessions,
+  workspacePill,
+} from "./use-mention-sessions";
 
 function targetAt(text: string, caret: number) {
   const before = text.slice(0, caret);
@@ -45,7 +51,16 @@ function targetAt(text: string, caret: number) {
   };
 }
 
-export type Choice = { label: string; value: string; detail?: string };
+export type Choice = {
+  label: string;
+  value: string;
+  detail?: string;
+  /** A trailing pill, such as a session's workspace. */
+  pill?: { label: string; title: string };
+};
+
+const PILL_CLASS =
+  "ml-auto inline-flex h-5 max-w-[45%] shrink-0 items-center gap-1 rounded-md border border-border bg-muted px-1.5 text-xs leading-none text-foreground";
 
 /** Mention for a dropped path: relative inside the workspace, absolute outside it. */
 function droppedMention(path: string, root: string | undefined) {
@@ -146,7 +161,7 @@ export function PromptInput({
   stack,
   skills,
   skillsUnavailable,
-  sessions,
+  sessionCheckouts,
   draft,
   setDraft,
   onKeyDown,
@@ -174,8 +189,8 @@ export function PromptInput({
   stack: boolean;
   skills: ModelSettings["skills"] | undefined;
   skillsUnavailable: boolean;
-  /** Other open sessions in this checkout; null when mentions are unavailable. */
-  sessions: Choice[] | null;
+  /** Checkouts whose saved sessions can be mentioned; null when mentions are unavailable. */
+  sessionCheckouts: MentionCheckout[] | null;
   draft: string;
   setDraft: (draft: string) => void;
 }) {
@@ -185,17 +200,23 @@ export function PromptInput({
   const [caret, setCaret] = useState<number>();
   const [dismissedAt, setDismissedAt] = useState<number>();
   const [selected, setSelected] = useState(0);
-  const context: MentionContext = {
-    sessionTitles: new Map(
-      (sessions ?? []).map(({ label, value }) => [value.slice(1), label]),
-    ),
-    skillNames: new Set((skills ?? []).map(({ name }) => name)),
-  };
-  useEditorSync(prompt, draft, context, pendingCaret, composing);
   const target =
     !disabled && !readOnly && caret !== undefined && caret !== dismissedAt
       ? targetAt(draft, caret)
       : null;
+  // Reload whenever the session picker opens, so new and renamed sessions appear.
+  const loaded = useMentionSessions(
+    sessionCheckouts,
+    target?.kind === "sessions",
+  );
+  const sessions = loaded?.sessions.filter(({ id }) => id !== sessionId);
+  const context: MentionContext = {
+    sessionTitles: new Map(
+      (sessions ?? []).map(({ id, title }) => [id, title.trim() || id]),
+    ),
+    skillNames: new Set((skills ?? []).map(({ name }) => name)),
+  };
+  useEditorSync(prompt, draft, context, pendingCaret, composing);
   const pathResult = usePathMatches(
     sessionId,
     processId,
@@ -208,8 +229,15 @@ export function PromptInput({
       ? (pathResult?.choices ?? [])
       : target.kind === "sessions"
         ? (sessions ?? [])
-            .filter(({ label }) => label.toLowerCase().includes(query))
-            .slice(0, 12)
+            .map((session) => ({
+              label: session.title.trim() || "Untitled session",
+              value: `#${session.id}`,
+              pill: workspacePill(session),
+            }))
+            .filter(({ label, pill }) =>
+              `${label}\n${pill.label}`.toLowerCase().includes(query),
+            )
+            .slice(0, 50)
         : (skills ?? [])
             .filter(({ name }) => name.toLowerCase().includes(query))
             .slice(0, 12)
@@ -228,11 +256,14 @@ export function PromptInput({
           ? "No matching files or folders."
           : "Searching files and folders…"))
     : target?.kind === "sessions"
-      ? sessions === null
+      ? sessionCheckouts === null
         ? "Session mentions are available in single-repository workspaces."
-        : sessions.length
-          ? "No matching sessions."
-          : "No other open sessions in this checkout."
+        : !sessions
+          ? "Loading sessions…"
+          : (loaded?.error ??
+            (sessions.length
+              ? "No sessions match that title or workspace."
+              : "No other saved sessions yet."))
       : skillsUnavailable || skills === null
         ? "Could not load skills for this session."
         : skills
@@ -265,29 +296,42 @@ export function PromptInput({
   }, [prompt]);
 
   const [dragging, setDragging] = useState(false);
-  const dropRef = useRef<(paths: string[]) => void>(undefined);
+  /** Inserts mentions; native drops pass absolute paths to convert first. */
+  const dropRef =
+    useRef<(mentions: string[], nativePaths?: boolean) => void>(undefined);
   useLayoutEffect(() => {
-    dropRef.current = (paths) => {
-      if (disabled || readOnly || !paths.length) return;
+    dropRef.current = (mentions, nativePaths) => {
+      if (disabled || readOnly || !mentions.length) return;
       const before = draft.slice(0, caret ?? draft.length);
       const lead = !before || /\s$/.test(before) ? "" : " ";
-      const text = paths.map((path) => droppedMention(path, root)).join(" ");
+      const text = (
+        nativePaths
+          ? mentions.map((path) => droppedMention(path, root))
+          : mentions
+      ).join(" ");
       prompt.current?.focus({ preventScroll: true });
       replaceSelection(`${lead}${text} `);
     };
   });
   useEffect(() => {
-    const over = (x: number, y: number) => {
+    // Native drops report physical pixels; in-app drags report CSS pixels.
+    const over = (x: number, y: number, scale = window.devicePixelRatio) => {
       const box = prompt.current?.closest("form")?.getBoundingClientRect();
-      const scale = window.devicePixelRatio;
       return Boolean(
-        box &&
+        box?.width &&
           x / scale >= box.left &&
           x / scale <= box.right &&
           y / scale >= box.top &&
           y / scale <= box.bottom,
       );
     };
+    const stopDrag = onMentionDrag((at) =>
+      setDragging(Boolean(at && over(at.x, at.y, 1))),
+    );
+    const stopDrop = onMentionDrop((mentions, at) => {
+      if (at ? over(at.x, at.y, 1) : prompt.current?.offsetParent)
+        dropRef.current?.(mentions);
+    });
     const listening = getCurrentWebview()
       .onDragDropEvent(({ payload }) => {
         if (payload.type === "leave") setDragging(false);
@@ -295,11 +339,13 @@ export function PromptInput({
           const inside = over(payload.position.x, payload.position.y);
           setDragging(payload.type !== "drop" && inside);
           if (payload.type === "drop" && inside)
-            dropRef.current?.(payload.paths);
+            dropRef.current?.(payload.paths, true);
         }
       })
       .catch(() => undefined);
     return () => {
+      stopDrag();
+      stopDrop();
       void listening.then((unlisten) => unlisten?.());
     };
   }, [prompt]);
@@ -363,7 +409,7 @@ export function PromptInput({
                     aria-selected={index === activeIndex}
                     type="button"
                     tabIndex={-1}
-                    className="flex w-full min-w-0 items-start gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent aria-selected:bg-accent aria-selected:text-accent-foreground"
+                    className="flex w-full min-w-0 items-start gap-2 overflow-hidden rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent aria-selected:bg-accent aria-selected:text-accent-foreground"
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => insert(choice)}
                   >
@@ -388,6 +434,16 @@ export function PromptInput({
                         </span>
                       )}
                     </span>
+                    {choice.pill && (
+                      <span className={PILL_CLASS} title={choice.pill.title}>
+                        <Folder
+                          aria-hidden="true"
+                          size={12}
+                          className="shrink-0 text-muted-foreground"
+                        />
+                        <span className="truncate">{choice.pill.label}</span>
+                      </span>
+                    )}
                   </button>
                 );
               })}

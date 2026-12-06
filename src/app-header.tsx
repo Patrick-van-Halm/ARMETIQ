@@ -1,7 +1,9 @@
-import { GitBranch, Globe2, Waypoints } from "lucide-react";
-import { Button } from "./components/ui/button";
+import { ChevronRight, GitBranch } from "lucide-react";
+import { displayPath } from "./display-path";
 import type { Model } from "./engine/pi-workspace-state";
-import { displayPath } from "./workspace/workspace-sidebar";
+import type { RunConsoleTask } from "./workspace/console/console-task";
+import { WorkspaceActions } from "./workspace/workspace-actions";
+import { folderName } from "./workspace/workspace-sidebar";
 
 function engineStatus({ listener, operation, session }: Model) {
   if (listener === "failed")
@@ -23,40 +25,41 @@ function engineStatus({ listener, operation, session }: Model) {
 export function AppHeader({
   title,
   state,
-  browserOpen,
-  onToggleBrowser,
-  apiMapOpen,
-  onToggleApiMap,
+  onRunTask,
 }: {
   title: string;
   state: Model;
-  browserOpen: boolean;
-  onToggleBrowser: () => void;
-  apiMapOpen: boolean;
-  onToggleApiMap: () => void;
+  onRunTask: RunConsoleTask;
 }) {
   const { workspace } = state;
+  const project = workspace?.stackName ?? folderName(workspace?.mainRoot ?? "");
+  const branch =
+    workspace?.branch ?? (workspace?.stackName ? "Stack" : "no branch");
   const checkoutPath = displayPath(workspace?.root ?? "");
   const selectedPath = displayPath(workspace?.selectedPath ?? "");
+  const checkoutDetails =
+    selectedPath === checkoutPath
+      ? checkoutPath
+      : `${checkoutPath}\nSelected folder: ${selectedPath}`;
   const { label, tone } = engineStatus(state);
   return (
     <header className="@container flex h-12 shrink-0 items-center gap-3 border-b border-border px-4">
-      <h1
-        className="min-w-0 shrink truncate text-sm font-semibold"
-        title={title}
-      >
-        {title}
-      </h1>
       {workspace && (
-        <div className="hidden min-w-0 flex-1 items-center gap-1.5 overflow-hidden font-mono text-[0.7rem] text-muted-foreground @lg:flex">
-          <span className="flex shrink-0 items-center gap-1 rounded border border-border px-1.5 py-0.5">
+        <div className="hidden shrink-0 items-center gap-1.5 text-xs text-muted-foreground @sm:flex">
+          <span
+            className="max-w-20 truncate font-medium @lg:max-w-36"
+            title={workspace.stackRepos?.join("\n") ?? project}
+          >
+            {project}
+          </span>
+          <ChevronRight aria-hidden="true" className="size-3" />
+          <span className="flex items-center gap-1 rounded border border-border px-1.5 py-0.5 font-mono text-[0.7rem]">
             <GitBranch aria-hidden="true" className="size-3" />
             <span
-              className="max-w-40 truncate"
-              title={workspace.branch ?? "No branch reported"}
+              className="max-w-20 truncate @lg:max-w-40"
+              title={`${branch}\n${checkoutDetails}`}
             >
-              {workspace.branch ??
-                (workspace.stackName ? "Stack" : "no branch")}
+              {branch}
             </span>
           </span>
           {workspace.linked && (
@@ -64,19 +67,12 @@ export function AppHeader({
               worktree
             </span>
           )}
-          <span
-            className="min-w-0 truncate"
-            title={
-              workspace.stackRepos?.join("\n") ??
-              (selectedPath === checkoutPath
-                ? checkoutPath
-                : `${checkoutPath}\nSelected folder: ${selectedPath}`)
-            }
-          >
-            {workspace.stackName ?? `local:${checkoutPath}`}
-          </span>
+          <ChevronRight aria-hidden="true" className="size-3" />
         </div>
       )}
+      <h1 className="min-w-0 truncate text-sm font-semibold" title={title}>
+        {title}
+      </h1>
       <p
         role="status"
         className="ml-auto flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"
@@ -84,28 +80,12 @@ export function AppHeader({
         <span aria-hidden="true" className={`size-1.5 rounded-full ${tone}`} />
         <span className="sr-only @lg:not-sr-only">{label}</span>
       </p>
-      {workspace && (
-        <Button
-          size="sm"
-          variant={apiMapOpen ? "secondary" : "ghost"}
-          aria-pressed={apiMapOpen}
-          aria-keyshortcuts="Control+G"
-          title="Toggle API map: routes, calls and commands, and how repositories connect (Ctrl+G)"
-          onClick={onToggleApiMap}
-        >
-          <Waypoints aria-hidden="true" /> API map
-        </Button>
-      )}
-      <Button
-        size="sm"
-        variant={browserOpen ? "secondary" : "ghost"}
-        aria-pressed={browserOpen}
-        aria-keyshortcuts="Control+B"
-        title="Toggle Browser (Ctrl+B)"
-        onClick={onToggleBrowser}
-      >
-        <Globe2 aria-hidden="true" /> Browser
-      </Button>
+      <WorkspaceActions
+        key={workspace?.mainRoot}
+        project={workspace?.mainRoot}
+        cwd={workspace?.root}
+        onRunTask={onRunTask}
+      />
     </header>
   );
 }

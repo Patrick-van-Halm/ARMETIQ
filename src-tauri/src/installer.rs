@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zip::ZipArchive;
 
+mod cleanup;
+pub use cleanup::remove_old_engines;
+
 const RELEASE_API: &str = "https://api.github.com/repos/earendil-works/pi/releases/latest";
+const RELEASE_TAG_API: &str = "https://api.github.com/repos/earendil-works/pi/releases/tags";
 const RELEASE_DOWNLOAD: &str = "https://github.com/earendil-works/pi/releases/download";
 const ARCHIVE: &str = "pi-windows-x64.zip";
 const SUMS: &str = "SHA256SUMS";
@@ -178,7 +182,41 @@ fn download_client() -> Result<Client, String> {
 }
 
 fn latest_release(client: &Client) -> Result<Release, String> {
-    let response = get(client, RELEASE_API, "Pi engine release metadata", 20)?;
+    let release = fetch_release(client, RELEASE_API)?;
+    release.asset(ARCHIVE, MAX_ARCHIVE)?;
+    Ok(release)
+}
+
+/// A Linux engine archive pinned to `version`: its URL, size and SHA-256 from the release.
+pub struct LinuxArchive {
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+pub fn linux_archive(version: &Version, machine: &str) -> Result<LinuxArchive, String> {
+    let name = match machine {
+        "x86_64" | "amd64" => "pi-linux-x64.tar.gz",
+        "aarch64" | "arm64" => "pi-linux-arm64.tar.gz",
+        _ => return Err("The remote machine's processor isn't supported. ARMETIQ server needs x64 or ARM64 Linux.".into()),
+    };
+    let client = download_client()?;
+    let release = fetch_release(&client, &format!("{RELEASE_TAG_API}/v{version}"))?;
+    if &release.version()? != version {
+        return Err("The Pi engine release doesn't match the installed version.".into());
+    }
+    let asset = release.asset(name, MAX_ARCHIVE)?;
+    let mut sums = Vec::new();
+    download(&client, release.asset(SUMS, 64 * 1024)?, 20, &mut sums)?;
+    Ok(LinuxArchive {
+        url: asset.browser_download_url.clone(),
+        size: asset.size,
+        sha256: archive_digest(&sums, name)?.to_ascii_lowercase(),
+    })
+}
+
+fn fetch_release(client: &Client, url: &str) -> Result<Release, String> {
+    let response = get(client, url, "Pi engine release metadata", 20)?;
     let mut metadata = Vec::new();
     response
         .take(MAX_METADATA + 1)
@@ -201,7 +239,6 @@ fn latest_release(client: &Client) -> Result<Release, String> {
     {
         return Err("Unexpected Pi engine release tag or status.".into());
     }
-    release.asset(ARCHIVE, MAX_ARCHIVE)?;
     release.asset(SUMS, 64 * 1024)?;
     Ok(release)
 }
@@ -217,7 +254,7 @@ fn download_install(
     let sums_asset = release.asset(SUMS, 64 * 1024)?;
     let mut sums = Vec::new();
     download(client, sums_asset, 20, &mut sums)?;
-    let expected = archive_digest(&sums)?;
+    let expected = archive_digest(&sums, ARCHIVE)?;
 
     fs::create_dir_all(app_data).map_err(|error| format!("Cannot create app data: {error}"))?;
     let app_data =
@@ -310,15 +347,15 @@ fn download(
     Ok(())
 }
 
-fn archive_digest(sums: &[u8]) -> Result<&str, String> {
+fn archive_digest<'a>(sums: &'a [u8], archive: &str) -> Result<&'a str, String> {
     let sums = std::str::from_utf8(sums).map_err(|_| "Pi engine SHA256SUMS is not UTF-8.")?;
     let mut hashes = sums.lines().filter_map(|line| {
         let (hash, name) = line.split_once(' ')?;
-        (name.strip_prefix([' ', '*'])? == ARCHIVE).then_some(hash)
+        (name.strip_prefix([' ', '*'])? == archive).then_some(hash)
     });
     let hash = hashes
         .next()
-        .ok_or("Pi engine SHA256SUMS is missing the Windows x64 archive.")?;
+        .ok_or_else(|| format!("Pi engine SHA256SUMS is missing {archive}."))?;
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || hashes.next().is_some() {
         return Err("Invalid or duplicate Pi engine archive SHA-256.".into());
     }

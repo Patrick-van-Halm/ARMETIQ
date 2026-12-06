@@ -3,6 +3,7 @@ import {
   BookOpen,
   ChevronRight,
   FolderOpen,
+  ListTodo,
   Plus,
   Server,
   Settings,
@@ -15,7 +16,7 @@ import { Button } from "../components/ui/button";
 import { DeferredDialog, lazyDialog } from "../components/ui/deferred-dialog";
 import { InlineError } from "../components/ui/inline-error";
 import { useToast } from "../components/ui/toast";
-import { displayPath } from "../display-path";
+import { displayPath, folderName, remoteFolder } from "../display-path";
 import type { CheckoutSessions } from "../engine/pi-events";
 import { canChangeSession } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
@@ -24,6 +25,8 @@ import type { WorktreeEdit, WorktreeRemoval } from "../worktree/pi-worktrees";
 import { WorktreeRow } from "../worktree/worktree-row";
 import { worktreeLabel } from "../worktree/worktree-settings";
 import { CheckoutSessionList } from "./checkout-session-list";
+import { OtherWorkspaceSessions } from "./other-workspace-sessions";
+import { RemoteFolderIcon } from "./remote/remote-folder-icon";
 import { useWorkspaceNavigation } from "./use-workspace-navigation";
 
 const WorkspaceToolsDialog = lazyDialog("Workspace tools", () =>
@@ -37,22 +40,14 @@ const WorktreeDialog = lazyDialog("Worktree", () =>
   ),
 );
 
-export { displayPath };
-
-export function folderName(path: string): string {
-  return (
-    path
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .pop() || path
-  );
-}
+export { displayPath, folderName };
 
 export function WorkspaceSidebar({
   pi,
   checkouts,
   settingsOpen,
   onOpenSettings,
+  onOpenTodos,
   onOpenWorkspace,
   workspaceMenuOpen,
   navigationBlocked,
@@ -61,6 +56,7 @@ export function WorkspaceSidebar({
   checkouts: CheckoutSessions[];
   settingsOpen: boolean;
   onOpenSettings: (tab?: SettingsTab) => void;
+  onOpenTodos: () => void;
   onOpenWorkspace: (anchor: HTMLElement) => void;
   workspaceMenuOpen: boolean;
   navigationBlocked: boolean;
@@ -73,6 +69,8 @@ export function WorkspaceSidebar({
   >(null);
   const session = state.session?.setup ? null : state.session;
   const mainPath = displayPath(workspace?.mainRoot ?? "");
+  const remote =
+    workspace && !workspace.stackName ? remoteFolder(workspace.mainRoot) : null;
   const canSwitch = canChangeSession(state);
   const [today, setToday] = useState(() => new Date());
   const [showArchived, setShowArchived] = useState(false);
@@ -155,22 +153,34 @@ export function WorkspaceSidebar({
           onClick={(event) => onOpenWorkspace(event.currentTarget)}
           className={`group flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-md border border-border bg-card px-2.5 py-2 text-left transition-colors hover:border-input hover:bg-accent disabled:cursor-default ${openingSession ? "" : "disabled:opacity-60"}`}
         >
-          <FolderOpen
-            aria-hidden="true"
-            className="size-4 shrink-0 text-primary"
-          />
+          {remote ? (
+            <RemoteFolderIcon kind={remote.kind} />
+          ) : (
+            <FolderOpen
+              aria-hidden="true"
+              className="size-4 shrink-0 text-primary"
+            />
+          )}
           <span className="min-w-0 flex-1">
             <span className="block truncate text-sm font-medium">
               {workspace?.stackName ??
-                (workspace ? folderName(mainPath) : "Open folder…")}
+                (workspace
+                  ? folderName(remote?.path ?? mainPath)
+                  : "Open folder…")}
             </span>
             <span className="block truncate font-mono text-[0.7rem] text-muted-foreground">
               {workspace?.stackName
                 ? `${workspace.stackRepos?.length ?? 0} repositories`
                 : workspace
-                  ? mainPath
+                  ? (remote?.path ?? mainPath)
                   : "No folder open"}
             </span>
+            {remote && (
+              <span className="block truncate text-[0.625rem] leading-tight text-muted-foreground/80">
+                <span className="sr-only">Remote folder, </span>
+                {remote.kind === "ssh" ? "SSH" : "WSL"} · {remote.connection}
+              </span>
+            )}
           </span>
           <Kbd className="hidden sm:group-hover:inline">Ctrl+O</Kbd>
           <ChevronRight
@@ -221,6 +231,8 @@ export function WorkspaceSidebar({
           </p>
         )}
       </section>
+
+      <OtherWorkspaceSessions pi={pi} today={today} />
 
       <nav
         aria-labelledby="sessions-heading"
@@ -291,7 +303,7 @@ export function WorkspaceSidebar({
                 : "No archived sessions. Archive one with Delete or the archive button."}
             </p>
           )}
-          <ul className="space-y-3">
+          <ul>
             {checkouts.map((checkout) => {
               if (
                 showArchived &&
@@ -308,30 +320,40 @@ export function WorkspaceSidebar({
                 item.archived ? [] : [item.id],
               );
 
+              const current = checkout.root === workspace?.root;
+
+              // `contents` lets the active row stick across the whole list, not just its own item.
               return (
-                <li key={checkout.root}>
-                  <WorktreeRow
-                    checkout={checkout}
-                    path={path}
-                    folder={folder}
-                    label={label}
-                    current={checkout.root === workspace?.root}
-                    main={main}
-                    editable={!workspace?.stackName}
-                    canSwitch={canSwitch}
-                    onNewSession={() => void pi.newSession(checkout.root)}
-                    canArchiveAll={
-                      canSwitch &&
-                      !state.listing &&
-                      !state.listError &&
-                      unarchivedIds.length > 0
-                    }
-                    onArchiveAll={() =>
-                      void archiveAll(checkout.root, label, unarchivedIds)
-                    }
-                    onEdit={setWorktreeModal}
-                    onRemove={setWorktreeModal}
-                  />
+                <li
+                  key={checkout.root}
+                  className={current ? "contents" : undefined}
+                >
+                  <div
+                    className={`mt-3 [li:first-child>&]:mt-0 ${current ? "sticky top-0 z-10 bg-sidebar" : ""}`}
+                  >
+                    <WorktreeRow
+                      checkout={checkout}
+                      path={path}
+                      folder={folder}
+                      label={label}
+                      current={current}
+                      main={main}
+                      editable={!workspace?.stackName}
+                      canSwitch={canSwitch}
+                      onNewSession={() => void pi.newSession(checkout.root)}
+                      canArchiveAll={
+                        canSwitch &&
+                        !state.listing &&
+                        !state.listError &&
+                        unarchivedIds.length > 0
+                      }
+                      onArchiveAll={() =>
+                        void archiveAll(checkout.root, label, unarchivedIds)
+                      }
+                      onEdit={setWorktreeModal}
+                      onRemove={setWorktreeModal}
+                    />
+                  </div>
                   <CheckoutSessionList
                     key={String(showArchived)}
                     pi={pi}
@@ -353,6 +375,19 @@ export function WorkspaceSidebar({
       </nav>
 
       <div className="shrink-0 border-t border-border p-2">
+        <Button
+          id="todos-button"
+          variant="ghost"
+          size="sm"
+          aria-haspopup="dialog"
+          aria-keyshortcuts="Control+T"
+          onClick={onOpenTodos}
+          className="w-full justify-start gap-2 px-2 text-muted-foreground"
+        >
+          <ListTodo aria-hidden="true" />
+          <span className="flex-1 text-left">Todos</span>
+          <Kbd>Ctrl+T</Kbd>
+        </Button>
         <button
           type="button"
           aria-haspopup="dialog"

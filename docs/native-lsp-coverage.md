@@ -51,7 +51,7 @@ The two catalog IDs above use license-free alternatives. MathWorks’ official s
 
 ## Automatic setup
 
-When a session starts, ARMETIQ samples the workspace and lists the language servers it needs but can't find. One prompt covers the whole project. If you accept, ARMETIQ installs npm and .NET tool servers into its own folder (`%LOCALAPPDATA%\app.armetiq.desktop\language-servers`; set `ARMETIQ_LSP_TOOLS_DIR` to change it) and leaves your PATH unchanged. Go, rustup, winget, and Homebrew recipes use those tools. Unity projects also get their project files generated. ARMETIQ remembers a declined prompt for each project. Servers without an install recipe keep their setup hint.
+When a session starts, ARMETIQ samples the workspace and lists the language servers it needs but can't find. One prompt covers the whole project. If you accept, ARMETIQ installs npm and .NET tool servers into its own folder (`%APPDATA%\app.armetiq.desktop\language-servers`) and leaves your PATH unchanged. Go, rustup, winget, and Homebrew recipes use those tools. Unity projects also get their project files generated. ARMETIQ remembers a declined prompt for each project. Servers without an install recipe keep their setup hint.
 
 ## Call hierarchy, rename and code actions
 

@@ -19,44 +19,38 @@ const speedLabels = {
 export function SubagentRow({ item }: { item: ToolActivity }) {
   const { args, output, status, subagent } = item;
   const id = subagent?.id ?? (typeof args?.id === "string" ? args.id : null);
-  const label = id ? `Subagent ${id}` : "Subagent";
+  const name = subagent?.name;
+  const label = id
+    ? `Subagent ${id}${name ? `: ${name}` : ""}`
+    : name || "Subagent";
   const task = typeof args?.task === "string" ? args.task.trim() : "";
+  const details = [
+    subagent?.model,
+    subagent?.effort && `${formatEffort(subagent.effort)} effort`,
+    subagent?.speed && `${speedLabels[subagent.speed]} speed`,
+    subagent?.tokens !== undefined &&
+      `${compactTokens.format(subagent.tokens)} tokens`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const hasTranscript = Boolean(subagent?.transcript.length);
   return (
     <Collapsible className="group/subagent">
       <CollapsibleTrigger className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-2 text-left hover:bg-muted/60 focus-visible:-outline-offset-2">
         <span className="min-w-0 flex-1 space-y-0.5">
-          <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <span className="flex min-w-0 items-baseline gap-2">
             <span
               className="max-w-full shrink-0 truncate font-medium"
               title={label}
             >
               {label}
             </span>
-            {subagent?.model && (
+            {details && (
               <span
-                className="max-w-full truncate text-muted-foreground"
-                title={subagent.model}
+                className="min-w-0 truncate text-muted-foreground tabular-nums"
+                title={details}
               >
-                {subagent.model}
-              </span>
-            )}
-            {subagent?.effort && (
-              <span className="text-muted-foreground">
-                {formatEffort(subagent.effort)} effort
-              </span>
-            )}
-            {subagent?.speed && (
-              <span className="text-muted-foreground">
-                {speedLabels[subagent.speed]} speed
-              </span>
-            )}
-            {subagent?.tokens !== undefined && (
-              <span
-                className="text-muted-foreground tabular-nums"
-                title={`${subagent.tokens.toLocaleString()} total tokens across this subagent’s responses`}
-              >
-                {compactTokens.format(subagent.tokens)} tokens
+                {details}
               </span>
             )}
           </span>

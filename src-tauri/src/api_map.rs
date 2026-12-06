@@ -38,7 +38,7 @@ pub struct RepoScan {
     error: Option<String>,
 }
 
-fn grep(runner: &Runner<'_>, path: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn grep(runner: &Runner<'_>, path: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = runner.git(path, args)?;
     match output.status.code() {
         Some(0) => Ok(output.stdout),

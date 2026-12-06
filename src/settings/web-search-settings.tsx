@@ -162,10 +162,10 @@ export function WebSearchSettings() {
         Web search
       </h2>
       <p className="mt-0.5 mb-4 text-sm text-muted-foreground">
-        On Windows, ARMETIQ searches DuckDuckGo in the built-in browser with
-        your approval. No API key is needed. If the browser can’t return
-        results, ARMETIQ tries the configured search providers below, in order.
-        Keys are stored in your system credential store and apply to new
+        On Windows, ARMETIQ searches DuckDuckGo in an isolated, read-only
+        research browser without prompting. No API key is needed. If it can’t
+        return results, ARMETIQ tries the configured search providers below, in
+        order. Keys are stored in your system credential store and apply to new
         sessions.
       </p>
       {error ? (

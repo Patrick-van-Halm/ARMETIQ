@@ -1,9 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { handleResearchRequest } from "@/browser/browser-research";
+import { folderName } from "../display-path";
 import { worktreeActions } from "../worktree/pi-worktrees";
 import type { ChatImage } from "./chat-image";
 import { settleLoop } from "./iterative-prompt";
+import {
+  mentionCheckouts,
+  otherWorkspaceSessions,
+} from "./other-workspace-sessions";
 import { summarizeSession } from "./pi-compaction";
 import {
   claudeLimitReply,
@@ -19,20 +25,28 @@ import {
   type PiEvent,
   sessionTarget,
 } from "./pi-session-events";
+import { readHistory } from "./pi-session-history";
 import {
   canChangeSession,
+  canCompose,
   emptySession,
   initial,
   isBlankSession,
   type Model,
 } from "./pi-workspace-state";
+import {
+  markTraceEngineStarting,
+  markTraceStop,
+  recordTraceEvent,
+} from "./run-trace";
 import { usePiProvider } from "./use-pi-provider";
-import { stampSessionActivity, useSessionViews } from "./use-session-views";
+import { useSessionViews } from "./use-session-views";
 
 export function usePiWorkspace(conversationVisible: boolean) {
   const [state, setState] = useState(initial);
   const current = useRef(initial);
   const startupEvents = useRef<PiEvent[]>([]);
+  const firstPrompt = useRef<{ processId: string; text: string } | null>(null);
 
   const [listenerAttempt, setListenerAttempt] = useState(0);
   const latestListenerAttempt = useRef(0);
@@ -40,13 +54,16 @@ export function usePiWorkspace(conversationVisible: boolean) {
 
   // Update the command gate before another event or click can observe stale render state.
   const update = useCallback((reduce: (state: Model) => Model) => {
-    const next = stampSessionActivity(current.current, reduce(current.current));
+    const next = reduce(current.current);
     current.current = next;
     setState(next);
   }, []);
 
   const {
     background,
+    lastSessions,
+    checkoutLists,
+    sessionWorkspaces,
     viewing,
     updateSession,
     dispatchPrompt,
@@ -70,10 +87,10 @@ export function usePiWorkspace(conversationVisible: boolean) {
     async (
       sessionId?: string,
       checkout?: string,
-      { setup = false, temporary = false } = {},
+      { setup = false, temporary = false, prompt = "" } = {},
     ) => {
       const s = current.current;
-      if (!canChangeSession(s) || (!setup && !s.workspace)) return;
+      if (!canChangeSession(s) || (!setup && !s.workspace)) return undefined;
       const args = { sessionId, checkout, temporary };
       startupEvents.current = [];
       update((s) => ({ ...s, operation: "start", startError: null }));
@@ -84,6 +101,14 @@ export function usePiWorkspace(conversationVisible: boolean) {
             : [...background.current.values()].find(
                 (view) => view.session?.id === sessionId,
               )?.session?.processId;
+        const preview =
+          sessionId && !knownProcessId && s.workspace
+            ? invoke<unknown[]>("read_session_preview", {
+                checkout: checkout ?? s.workspace.root,
+                sessionId,
+              }).catch(() => [])
+            : null;
+        if (!knownProcessId) markTraceEngineStarting();
         const result = setup
           ? await invoke<string>("start_provider_setup").then((id) => ({
               id,
@@ -132,7 +157,9 @@ export function usePiWorkspace(conversationVisible: boolean) {
             temporary: temporary && !sessionId && !setup,
           },
           draft,
-          lastActivityAt: previous?.lastActivityAt ?? 0,
+          items: previous?.items ?? [],
+          lastMessageAt: previous?.lastMessageAt ?? null,
+          lastUserMessageAt: previous?.lastUserMessageAt ?? 0,
           draftImages: previous?.draftImages ?? [],
           queue: previous?.queue ?? [],
           loopPlan: previous?.loopPlan ?? emptySession.loopPlan,
@@ -146,18 +173,22 @@ export function usePiWorkspace(conversationVisible: boolean) {
               : null,
         };
         const started = startupEvents.current.reduce(
-          (model, { processId, event }) =>
-            processId === result.processId
-              ? applyEvent(model, event, viewing.current)
-              : model,
+          (model, { processId, event }) => {
+            if (processId !== result.processId) return model;
+            recordTraceEvent(result.id, event);
+            return applyEvent(model, event, viewing.current);
+          },
           view,
         );
+        if (prompt)
+          firstPrompt.current = { processId: result.processId, text: prompt };
         background.current.delete(result.processId);
         if (previous?.session)
           background.current.delete(previous.session.processId);
         update((s) => ({
           ...s,
           ...started,
+          draft: prompt || started.draft,
           unread: !viewing.current && started.unread,
           error: started.error ?? (setup && !s.session ? s.error : null),
           workspace: result.workspace,
@@ -167,7 +198,20 @@ export function usePiWorkspace(conversationVisible: boolean) {
               dialog.expiresAt === undefined || dialog.expiresAt > Date.now(),
           ),
         }));
+        if (preview && !started.session?.ready) {
+          void preview.then((messages) => {
+            if (!messages.length) return;
+            updateSession(result.processId, (view) =>
+              view.session?.connected &&
+              !view.session.ready &&
+              !view.items.length
+                ? { ...view, items: readHistory(messages) }
+                : view,
+            );
+          });
+        }
         if (!setup && (!sessionId || discarded)) void refreshSessions(false);
+        return result.processId;
       } catch (error) {
         update((s) => ({
           ...s,
@@ -178,12 +222,39 @@ export function usePiWorkspace(conversationVisible: boolean) {
             message: `Could not ${setup ? "start the Pi engine" : "prepare the session"}: ${errorText(error, "Check that the Pi engine can start and try again.")}`,
           },
         }));
+        return undefined;
       } finally {
         startupEvents.current = [];
       }
     },
-    [background, refreshSessions, stashSession, update, viewing],
+    [background, refreshSessions, stashSession, update, updateSession, viewing],
   );
+
+  useEffect(() => {
+    const pending = firstPrompt.current;
+    if (!pending) return;
+    const view = current.current;
+    if (view !== state) return;
+    // Leave the text as a draft if the user switches away before it sends.
+    if (
+      view.session?.processId !== pending.processId ||
+      view.draft !== pending.text ||
+      view.run
+    ) {
+      firstPrompt.current = null;
+    } else if (canCompose(view)) {
+      firstPrompt.current = null;
+      void dispatchPrompt(view, "draft");
+    }
+  }, [state, dispatchPrompt]);
+
+  async function startSessionWithPrompt(checkout: string, prompt: string) {
+    const processId = await startSession(undefined, checkout, { prompt });
+    return processId
+      ? null
+      : (current.current.startError?.message ??
+          "Could not start a session. Try again.");
+  }
 
   const openWorkspace = useCallback(
     async ({
@@ -204,28 +275,54 @@ export function usePiWorkspace(conversationVisible: boolean) {
         operation: restore ? "restore" : checkout ? "checkout" : "picker",
       }));
       try {
+        const { session, workspace } = current.current;
+        if (workspace && session && !session.setup)
+          lastSessions.current.set(workspace.root, [
+            session.id,
+            session.processId,
+          ]);
         const selection = await invoke<{
           workspace: Workspace;
           sessionId: string | null;
-        } | null>("open_workspace", { restore, checkout, folder, stackId });
+          processId: string | null;
+        } | null>("open_workspace", {
+          restore,
+          checkout,
+          folder,
+          stackId,
+          knownSessions: Object.fromEntries(lastSessions.current),
+        });
         if (!selection) {
           update((s) => ({ ...s, operation: null }));
           return null;
         }
         stashSession();
+        const warm = selection.processId
+          ? background.current.get(selection.processId)
+          : undefined;
+        if (selection.processId) background.current.delete(selection.processId);
+        const cachedCheckouts = checkoutLists.current.get(
+          selection.workspace.mainRoot,
+        );
         update((s) => ({
           ...s,
-          ...emptySession,
+          ...(warm ?? emptySession),
+          unread: !viewing.current && Boolean(warm?.unread),
+          dialogs:
+            warm?.dialogs.filter(
+              (dialog) =>
+                dialog.expiresAt === undefined || dialog.expiresAt > Date.now(),
+            ) ?? [],
           operation: null,
           workspace: selection.workspace,
-
-          checkouts: checkout ? s.checkouts : [],
+          checkouts: cachedCheckouts ?? [],
           listing: false,
           listError: null,
           startError: null,
         }));
-        if (selection.sessionId) void startSession(selection.sessionId);
-        void refreshSessions(!checkout);
+        if (selection.sessionId && !warm)
+          void startSession(selection.sessionId);
+        void refreshSessions(!cachedCheckouts);
         return null;
       } catch (error) {
         const action = restore
@@ -242,7 +339,16 @@ export function usePiWorkspace(conversationVisible: boolean) {
         return message;
       }
     },
-    [refreshSessions, startSession, stashSession, update],
+    [
+      background,
+      checkoutLists,
+      lastSessions,
+      refreshSessions,
+      startSession,
+      stashSession,
+      update,
+      viewing,
+    ],
   );
 
   useEffect(() => {
@@ -276,6 +382,25 @@ export function usePiWorkspace(conversationVisible: boolean) {
         return;
       }
 
+      if (view.session) recordTraceEvent(view.session.id, event);
+      if (
+        view.run &&
+        view.session?.connected &&
+        handleResearchRequest(event, sessionTarget(view.session), () => {
+          const active =
+            current.current.session?.processId === processId
+              ? current.current
+              : background.current.get(processId);
+          return Boolean(
+            isCurrent() &&
+              active?.run &&
+              !active.stopping &&
+              active.session?.connected,
+          );
+        })
+      ) {
+        return;
+      }
       const next = applyEvent(
         view,
         event,
@@ -369,9 +494,15 @@ export function usePiWorkspace(conversationVisible: boolean) {
       ? { ...run, loop: { ...run.loop, cancelled: true } }
       : run;
     update((s) => ({ ...s, run: stoppedRun, stopping: true, error: null }));
+    markTraceStop(target.sessionId);
     try {
       await invoke("stop_run", target);
     } catch (error) {
+      recordTraceEvent(target.sessionId, {
+        type: "response",
+        command: "abort",
+        success: false,
+      });
       updateSession(target.processId, (view) =>
         view.run === stoppedRun && view.stopping ? failStop(view, error) : view,
       );
@@ -396,6 +527,39 @@ export function usePiWorkspace(conversationVisible: boolean) {
     } else await startSession(undefined, checkout);
   }
 
+  /** Switches to another workspace and resumes one of its open sessions. */
+  async function openWorkspaceSession(
+    workspace: Workspace,
+    sessionId: string,
+    processId: string,
+  ) {
+    lastSessions.current.set(workspace.root, [sessionId, processId]);
+    if (!workspace.stackName) return openWorkspace({ folder: workspace.root });
+    const stackId = folderName(workspace.mainRoot);
+    if (workspace.root === workspace.mainRoot)
+      return openWorkspace({ stackId });
+    // A stack opens at its main root; don't resume that root's session on the way.
+    lastSessions.current.delete(workspace.mainRoot);
+    const failure = await openWorkspace({ stackId });
+    if (!failure) await startSession(sessionId, workspace.root);
+    return failure;
+  }
+
+  /** Opens a saved session, switching to its workspace first when needed. */
+  async function openSavedSession(
+    sessionId: string,
+    root: string,
+    mainRoot: string,
+  ) {
+    if (current.current.workspace?.mainRoot !== mainRoot) {
+      lastSessions.current.delete(mainRoot);
+      const failure = await openWorkspace({ folder: mainRoot });
+      if (failure) return failure;
+    }
+    await startSession(sessionId, root);
+    return undefined;
+  }
+
   async function answerDialog(dialog: PiDialog, answer: DialogAnswer) {
     const { session, dialogs } = current.current;
     if (!session || dialogs[0] !== dialog) return;
@@ -418,7 +582,19 @@ export function usePiWorkspace(conversationVisible: boolean) {
     ...worktreeActions(readState, update, refreshSessions),
     refreshSessions,
     startSession,
+    startSessionWithPrompt,
     newSession,
+    otherWorkspaceSessions: () =>
+      otherWorkspaceSessions(
+        current.current,
+        background.current,
+        sessionWorkspaces.current,
+        checkoutLists.current,
+      ),
+    mentionCheckouts: () =>
+      mentionCheckouts(current.current, checkoutLists.current),
+    openWorkspaceSession,
+    openSavedSession,
     summarize: () => summarizeSession(current.current, update),
     getSessionView,
     changeSessionHistory,

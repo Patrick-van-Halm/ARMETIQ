@@ -2,7 +2,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::ChildStdin,
     sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
@@ -15,7 +14,7 @@ use super::{
 };
 
 pub struct SettingsSession {
-    pub(super) stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pub(super) stdin: Arc<Mutex<Option<crate::remote_server::EngineStdin>>>,
     pub(super) connection: Arc<Mutex<Connection>>,
     pub(super) speed: Arc<tempfile::TempDir>,
     pub(super) speed_file: PathBuf,

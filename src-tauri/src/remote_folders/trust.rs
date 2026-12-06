@@ -16,6 +16,11 @@ pub(super) struct Trust {
 }
 
 impl Trust {
+    /// ARMETIQ's SSH folder, which holds its known hosts and private key copies.
+    pub(super) fn dir(&self) -> &Path {
+        self.app_file.parent().unwrap_or(Path::new(""))
+    }
+
     pub(super) fn openssh_option(&self) -> Result<String, String> {
         let path = self.app_file.to_str().ok_or(TRUST_ERROR)?;
         if path.contains(['"', '\r', '\n']) || path.contains("${") {

@@ -19,8 +19,14 @@ function webLink(value: string, base: string) {
   }
 }
 
-export async function readBrowserMarkdown(navigationId?: number) {
-  const { url, title, html, truncated } = await getBrowserPage(navigationId);
+export async function readBrowserMarkdown(
+  navigationId?: number,
+  research = false,
+) {
+  const { url, title, html, truncated } = await getBrowserPage(
+    navigationId,
+    research,
+  );
   // Template content is inert, including resource loads, and never enters the document.
   const template = document.createElement("template");
   template.innerHTML = html;

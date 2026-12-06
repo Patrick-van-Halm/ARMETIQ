@@ -27,6 +27,24 @@ export function cleanTitle(text) {
 const textOf = (message) =>
   message?.content?.findLast((block) => block.type === "text" && block.text.trim())?.text ?? "";
 
+// Titles a message with the lightest model on `current`'s provider; empty when that fails.
+export async function generateTitle(prompt, ctx, current = ctx.model) {
+  const model = titleModel(ctx.modelRegistry.getAvailable(), current);
+  if (!model) return "";
+  const message = await ctx.modelRegistry.streamSimple(model, {
+    systemPrompt: instruction,
+    messages: [{ role: "user", content: [{ type: "text", text: titleRequest(prompt) }], timestamp: Date.now() }],
+  }, {
+    // Instant where the model can turn reasoning off (Codex Luna: ~1.2 s), otherwise its lowest effort.
+    reasoning: model.thinkingLevelMap?.off ? undefined : "minimal",
+    maxTokens: 64,
+    // Claude Code opens a separate session instead of taking over the agent's.
+    disableContinuation: true,
+    signal: AbortSignal.timeout(20_000),
+  }).result();
+  return message.stopReason === "stop" ? cleanTitle(textOf(message)) : "";
+}
+
 // Titles the session from the user's first message with a lightweight model, outside the agent's
 // turn. The desktop host has already saved the prompt's first line, which stays if this fails.
 export default function (pi) {
@@ -35,20 +53,7 @@ export default function (pi) {
   let started = false;
 
   async function title(prompt, ctx) {
-    const model = titleModel(ctx.modelRegistry.getAvailable(), ctx.model);
-    if (!model) return;
-    const message = await ctx.modelRegistry.streamSimple(model, {
-      systemPrompt: instruction,
-      messages: [{ role: "user", content: [{ type: "text", text: titleRequest(prompt) }], timestamp: Date.now() }],
-    }, {
-      // Instant where the model can turn reasoning off (Codex Luna: ~1.2 s), otherwise its lowest effort.
-      reasoning: model.thinkingLevelMap?.off ? undefined : "minimal",
-      maxTokens: 64,
-      // Claude Code opens a separate session instead of taking over the agent's.
-      disableContinuation: true,
-      signal: AbortSignal.timeout(20_000),
-    }).result();
-    const name = message.stopReason === "stop" ? cleanTitle(textOf(message)) : "";
+    const name = await generateTitle(prompt, ctx);
     if (!name || pi.getSessionName()) return;
     pi.setSessionName(name);
     const dir = process.env.ARMETIQ_SESSION_DIR;

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { RefreshCw, Search } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { useEffect, useEffectEvent, useState } from "react";
 import {
   Collapsible,
@@ -17,27 +17,25 @@ type Discovery = {
     source: string;
     path: string;
     workspace: string | null;
+    approval: { id: string; allowed: boolean } | null;
   }[];
   notes: string[];
 };
 
 const copy = {
   user: {
-    title: "Find servers from other tools",
-    help: "Looks in Claude Code, Codex, and Zed settings. Nothing is imported or started; copy what you need into the configuration above.",
-    action: "Scan other tools",
+    title: "Servers from other tools",
+    help: "Discovered in Claude Code, Codex, and Zed. Allow only servers you trust to run on your computer. New standalone sessions load allowed entries automatically; ARMETIQ settings take precedence.",
     none: "No MCP servers found in other tools.",
   },
   workspace: {
     title: "Found in this workspace",
-    help: "MCP configs checked into this workspace. ARMETIQ doesn’t load them automatically.",
-    action: "Scan again",
+    help: "Allow only servers you trust to run on your computer. Changes apply to new sessions. Close open sessions to disconnect their servers.",
     none: "No MCP configs in this workspace.",
   },
   skills: {
     title: "Skills in this workspace",
     help: "Skill files in this workspace’s checkouts. Standalone sessions load them automatically unless a global skill is turned off here.",
-    action: "Scan again",
     none: "No skill files in this workspace.",
   },
 } as const;
@@ -49,9 +47,10 @@ export function ResourceDiscovery({
 }) {
   const [result, setResult] = useState<Discovery | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [approvalError, setApprovalError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const text = copy[scope];
-  const auto = scope !== "user";
 
   async function scan() {
     setScanning(true);
@@ -73,14 +72,40 @@ export function ResourceDiscovery({
     }
   }
 
-  // Scan once when a workspace panel opens.
   const scanOnOpen = useEffectEvent(() => void scan());
   useEffect(() => {
-    // aislop-ignore-next-line react/set-state-in-effect -- scans the engine once when a workspace panel opens
-    if (auto) scanOnOpen();
-  }, [auto]);
+    // aislop-ignore-next-line react/set-state-in-effect -- scan the engine when the discovery panel opens
+    scanOnOpen();
+  }, []);
 
   const entries = result?.entries ?? [];
+  async function toggleApproval(id: string, allowed: boolean) {
+    setSaving(true);
+    setApprovalError(null);
+    try {
+      await invoke("set_external_mcp_approval", {
+        id,
+        workspace: scope === "workspace",
+        allowed,
+      });
+      setResult(
+        (current) =>
+          current && {
+            ...current,
+            entries: current.entries.map((entry) =>
+              entry.approval?.id === id
+                ? { ...entry, approval: { id, allowed } }
+                : entry,
+            ),
+          },
+      );
+    } catch (error) {
+      setApprovalError(errorText(error, "Could not update MCP approval."));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <section aria-label={text.title} className="space-y-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -88,21 +113,14 @@ export function ResourceDiscovery({
           <h3 className="text-sm font-semibold">{text.title}</h3>
           <p className="text-sm text-muted-foreground">{text.help}</p>
         </div>
-        {(!auto || result || error) && (
-          <Button
-            variant={auto ? "ghost" : "outline"}
-            size={auto ? "sm" : "default"}
-            disabled={scanning}
-            onClick={() => void scan()}
-          >
-            {auto ? (
-              <RefreshCw aria-hidden="true" />
-            ) : (
-              <Search aria-hidden="true" />
-            )}
-            {result && !auto ? "Scan again" : text.action}
-          </Button>
-        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={scanning || saving}
+          onClick={() => void scan()}
+        >
+          <RefreshCw aria-hidden="true" /> Scan again
+        </Button>
       </div>
       {scanning && (
         <p role="status" className="text-sm text-muted-foreground">
@@ -110,29 +128,49 @@ export function ResourceDiscovery({
         </p>
       )}
       {error && <InlineError message={error} />}
+      {approvalError && <InlineError message={approvalError} />}
       {result && !scanning && (
         <>
           {entries.length ? (
             <ul className="divide-y divide-border border-y border-border">
-              {entries.map(({ name, source, path, workspace }) => (
+              {entries.map(({ name, source, path, workspace, approval }) => (
                 <li
                   key={JSON.stringify([workspace, path, name])}
-                  className="min-w-0 py-2 text-sm"
+                  className="flex items-center justify-between gap-3 py-2 text-sm"
                 >
-                  <p className="flex min-w-0 items-baseline gap-2">
-                    <span className="min-w-0 truncate font-medium" title={name}>
-                      {name}
-                    </span>
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      {source}
-                    </span>
-                  </p>
-                  <p
-                    className="truncate font-mono text-xs text-muted-foreground"
-                    title={displayPath(path)}
-                  >
-                    {displayPath(path)}
-                  </p>
+                  <div className="min-w-0">
+                    <p className="flex min-w-0 items-baseline gap-2">
+                      <span
+                        className="min-w-0 truncate font-medium"
+                        title={name}
+                      >
+                        {name}
+                      </span>
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        {source}
+                      </span>
+                    </p>
+                    <p
+                      className="truncate font-mono text-xs text-muted-foreground"
+                      title={displayPath(path)}
+                    >
+                      {displayPath(path)}
+                    </p>
+                  </div>
+                  {approval && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0"
+                      aria-label={`${approval.allowed ? "Block" : "Allow"} ${name}`}
+                      disabled={saving}
+                      onClick={() =>
+                        void toggleApproval(approval.id, !approval.allowed)
+                      }
+                    >
+                      {approval.allowed ? "Block" : "Allow"}
+                    </Button>
+                  )}
                 </li>
               ))}
             </ul>

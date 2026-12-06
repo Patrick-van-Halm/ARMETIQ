@@ -19,9 +19,12 @@ const sources: { id: Source; label: string }[] = [
 export function WorkspaceDialog({
   open: isOpen,
   onClose,
+  onOpenFolder,
 }: {
   open: boolean;
   onClose: () => void;
+  /** Opens a folder as the workspace and returns an error message on failure. */
+  onOpenFolder: (folder: string) => Promise<string | null>;
 }) {
   const [chosen, setChosen] = useState<Source | null>(null);
   const [distros, setDistros] = useState<string[] | null>(null);
@@ -75,6 +78,11 @@ export function WorkspaceDialog({
       setDraft={setSshDraft}
       selection={sshSelection}
       setSelection={setSshSelection}
+      onOpenFolder={async (folder) => {
+        const failure = await onOpenFolder(folder);
+        if (!failure) onClose();
+        return failure;
+      }}
     />
   ) : (
     <p role="status" className="text-sm text-muted-foreground">
@@ -94,6 +102,8 @@ export function WorkspaceDialog({
         {tabs.length > 1 ? (
           <Tabs
             value={source ?? ""}
+            // Initial focus can land on SSH while WSL is still being detected.
+            activationMode="manual"
             onValueChange={(value) => {
               const next = tabs.find(({ id }) => id === value);
               if (next) setChosen(next.id);

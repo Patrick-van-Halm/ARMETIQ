@@ -1,17 +1,12 @@
-import { invoke } from "@tauri-apps/api/core";
 import { memo, type ReactNode } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, {
+  type Components,
+  defaultUrlTransform,
+} from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useToast } from "@/components/ui/toast";
-import { errorText } from "../engine/pi-events";
-
-function isHttps(href: string | undefined): href is string {
-  try {
-    return !!href && new URL(href).protocol === "https:";
-  } catch {
-    return false;
-  }
-}
+import { isWebHref, openWebLink } from "../browser/web-links";
+import { isFileHref, openFileLink } from "../workspace/files/file-links";
 
 function Link({
   href,
@@ -21,8 +16,23 @@ function Link({
   children?: ReactNode;
 }) {
   const toast = useToast();
-  // The webview must never navigate away, so links open in the system browser.
-  if (!isHttps(href))
+  if (isFileHref(href))
+    return (
+      <a
+        href={href}
+        title={`Open ${href} in Files`}
+        className="text-primary underline underline-offset-2 hover:text-primary/80"
+        onClick={(event) => {
+          event.preventDefault();
+          const error = openFileLink(href);
+          if (error) toast.show({ id: "open-file-link", message: error });
+        }}
+      >
+        {children}
+      </a>
+    );
+  // The webview must never navigate away, so web links open in the Browser tab after a confirmation.
+  if (!isWebHref(href))
     return (
       <span className="text-primary/80" title={href}>
         {children}
@@ -35,12 +45,7 @@ function Link({
       className="text-primary underline underline-offset-2 hover:text-primary/80"
       onClick={(event) => {
         event.preventDefault();
-        invoke("open_external_link", { url: href }).catch((error: unknown) =>
-          toast.show({
-            id: "open-link",
-            message: errorText(error, "Could not open the link."),
-          }),
-        );
+        openWebLink(href);
       }}
     >
       {children}
@@ -143,6 +148,10 @@ const components: Components = {
 
 const plugins = [remarkGfm];
 
+// Keep local file links, which the default transform strips as unsafe.
+const urlTransform = (url: string) =>
+  isFileHref(url) ? url : defaultUrlTransform(url);
+
 /** Agent-written Markdown. Raw HTML is never rendered. */
 export const Markdown = memo(function Markdown({
   text,
@@ -153,7 +162,11 @@ export const Markdown = memo(function Markdown({
 }) {
   return (
     <div dir="auto" className={`min-w-0 wrap-anywhere ${className}`}>
-      <ReactMarkdown remarkPlugins={plugins} components={components}>
+      <ReactMarkdown
+        remarkPlugins={plugins}
+        components={components}
+        urlTransform={urlTransform}
+      >
         {text}
       </ReactMarkdown>
     </div>

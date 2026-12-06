@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createEditToolDefinition, createReadToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { byFile, headTail, message, missingManifestHint, numberRange, parseRange, patternView } from "./read-views.js";
+import { byFile, editAnchorHint, headTail, message, missingManifestHint, numberRange, parseRange, patternView } from "./read-views.js";
 
 const textOf = (content) => content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 const rangeLabel = ({ path, offset, limit, pattern }) =>
@@ -71,6 +71,13 @@ const replacement = Type.Object({
 function registerEdit(pi, cwd) {
   const edit = createEditToolDefinition(cwd);
   const prepare = edit.prepareArguments ?? ((args) => args);
+  async function executeEdit(...args) {
+    try {
+      return await edit.execute(...args);
+    } catch (error) {
+      throw editAnchorHint(error);
+    }
+  }
   pi.registerTool({
     ...edit,
     parameters: Type.Object({
@@ -80,20 +87,21 @@ function registerEdit(pi, cwd) {
     prepareArguments: prepare,
     async execute(id, input, signal, onUpdate, ctx) {
       const files = Array.isArray(input.edits) ? byFile(input.path, input.edits) : [input];
-      if (files.length < 2) return edit.execute(id, files[0] ?? input, signal, onUpdate, ctx);
+      if (files.length < 2) return executeEdit(id, files[0] ?? input, signal, onUpdate, ctx);
       const done = [];
       const diffs = [];
       let details;
       for (const item of files) {
         try {
-          const result = await edit.execute(id, { path: item.path, edits: item.edits }, signal, undefined, ctx);
+          const result = await executeEdit(id, { path: item.path, edits: item.edits }, signal, undefined, ctx);
           details ??= result.details;
           if (result.details?.diff) diffs.push(result.details.diff);
           done.push(textOf(result.content));
         } catch (error) {
           // Files are written one at a time, so the error says which ones already changed.
-          const applied = done.length ? `Already applied: ${done.join(" ")}\n` : "Nothing was changed.\n";
-          throw new Error(`${applied}Failed on ${item.path}: ${message(error)}`);
+          const applied = done.length ? `Already applied: ${done.join(" ")}\n` : "No earlier file edits completed.\n";
+          const retry = done.length ? "\nDo not retry the already-applied edits." : "";
+          throw new Error(`${applied}Failed on ${item.path}: ${message(error)}${retry}`, { cause: error });
         }
       }
       return { content: [{ type: "text", text: done.join("\n") }], details: details && { ...details, diff: diffs.join("\n") } };

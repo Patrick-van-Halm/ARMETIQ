@@ -377,6 +377,22 @@ pub fn edit_skill_settings(
     skill_settings(app, host)
 }
 
+/// The enabled servers in ARMETIQ's `mcp.json`, by name.
+pub(crate) fn user_mcp_servers(app: &AppHandle) -> Result<Vec<(String, Value)>, String> {
+    let Some(text) = read(&agent_dir(&home(app)?).join("mcp.json"))? else {
+        return Ok(Vec::new());
+    };
+    let config: Value =
+        serde_json::from_str(&text).map_err(|e| format!("Invalid MCP JSON: {e}"))?;
+    Ok(config["mcpServers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, server)| server.get("enabled").and_then(Value::as_bool) != Some(false))
+        .map(|(name, server)| (name.clone(), server.clone()))
+        .collect())
+}
+
 #[tauri::command]
 pub fn mcp_settings(app: AppHandle) -> Result<Option<String>, String> {
     read(&agent_dir(&home(&app)?).join("mcp.json"))
@@ -443,6 +459,15 @@ pub fn save_mcp_settings(
             {
                 return Err(format!(
                     "The enabled setting for {name} must be true or false."
+                ));
+            }
+            if server
+                .get(crate::remote_server::MCP_RUNS_ON)
+                .is_some_and(|value| !matches!(value.as_str(), Some("local" | "remote")))
+            {
+                return Err(format!(
+                    "{} for {name} must be \"local\" or \"remote\".",
+                    crate::remote_server::MCP_RUNS_ON
                 ));
             }
         }

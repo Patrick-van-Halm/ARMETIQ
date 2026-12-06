@@ -11,7 +11,7 @@ import { isDialogOpen } from "@/lib/modal";
 import { Button } from "../components/ui/button";
 import { InlineError } from "../components/ui/inline-error";
 import { useToast } from "../components/ui/toast";
-import { MAX_IMAGES } from "../engine/chat-image";
+import { type ChatImage, MAX_IMAGES } from "../engine/chat-image";
 import { firstLoopStep } from "../engine/iterative-prompt";
 import {
   canCompose,
@@ -35,9 +35,9 @@ import { SpeedControl } from "../settings/speed-control";
 import { AskPrompt } from "./ask-prompt";
 import { ComposerScreenshots, useScreenshotPaste } from "./composer-screenshot";
 import { IterativePromptPanel, loopStartHint } from "./iterative-prompt-panel";
+import { AgentTimeTotal } from "./message-meta";
 import { PromptInput } from "./prompt-input";
 import { QueuedFollowUps } from "./queued-follow-ups";
-import { agentTime, formatDuration } from "./reply-stats";
 
 const pickerId = "composer-model-picker";
 const compactTokens = new Intl.NumberFormat(undefined, { notation: "compact" });
@@ -163,6 +163,12 @@ type ComposerProps = {
   needsProvider: boolean;
   emptyConversation: boolean;
   connectButton: ReactNode;
+  /** Adds pane context, such as a graph selection, to the message when it is sent. */
+  attach?: {
+    text: (draft: string) => string;
+    images: ChatImage[];
+    onSent: () => void;
+  };
 };
 
 export function ConversationComposer(props: ComposerProps) {
@@ -174,6 +180,7 @@ function SessionComposer({
   needsProvider,
   emptyConversation,
   connectButton,
+  attach,
 }: ComposerProps) {
   const { state } = pi;
   const {
@@ -199,7 +206,6 @@ function SessionComposer({
   ]
     .filter(Boolean)
     .join(" · ");
-  const totalAgentTime = agentTime(state.items);
   const screenshot = useScreenshotPaste(draftImages.length, (images) => {
     if (session)
       pi.setDraftImages(session.processId, (current) =>
@@ -268,7 +274,8 @@ function SessionComposer({
       !disabled &&
       !state.startError &&
       prompt.current?.getAttribute("aria-readonly") !== "true" &&
-      !isDialogOpen()
+      !isDialogOpen() &&
+      !document.activeElement?.closest('[role="dialog"]:not([inert])')
     )
       prompt.current?.focus({ preventScroll: true });
   }, [needsProvider, disabled, state.startError, session?.processId]);
@@ -295,7 +302,15 @@ function SessionComposer({
           if (loopEditing) startLoop();
           else if (canSend) {
             screenshot.clearError();
+            if (attach && session) {
+              pi.setDraft(attach.text(state.draft));
+              if (supportsImages && attach.images.length)
+                pi.setDraftImages(session.processId, (current) =>
+                  [...current, ...attach.images].slice(0, MAX_IMAGES),
+                );
+            }
             pi.sendPrompt();
+            attach?.onSent();
           }
         }}
       >
@@ -377,19 +392,8 @@ function SessionComposer({
               stack={Boolean(state.workspace?.stackName)}
               skills={modelSettings?.skills}
               skillsUnavailable={Boolean(modelSettingsError)}
-              sessions={
-                state.workspace?.stackName
-                  ? null
-                  : (state.checkouts
-                      .find(({ root }) => root === state.workspace?.root)
-                      ?.sessions.filter(
-                        ({ id, archived, empty }) =>
-                          !archived && !empty && id !== session?.id,
-                      )
-                      .map(({ id, title }) => ({
-                        label: title,
-                        value: `#${id}`,
-                      })) ?? [])
+              sessionCheckouts={
+                state.workspace?.stackName ? null : pi.mentionCheckouts()
               }
               className="max-h-48 min-h-12 resize-none border-0 bg-transparent px-3 pt-2.5 pb-1 shadow-none focus-visible:ring-0 focus-visible:outline-none"
               placeholder={
@@ -435,14 +439,10 @@ function SessionComposer({
               )}
             </div>
             <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
-              {totalAgentTime >= 1000 && (
-                <span
-                  className="px-1 text-muted-foreground text-xs tabular-nums"
-                  title="Total time the agent spent on replies in this session"
-                >
-                  {formatDuration(totalAgentTime)} agent time
-                </span>
-              )}
+              <AgentTimeTotal
+                items={state.items}
+                running={Boolean(state.run)}
+              />
               {tokenCount !== null && (
                 <span
                   className="px-1 text-muted-foreground text-xs tabular-nums"

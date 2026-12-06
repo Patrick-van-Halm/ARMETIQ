@@ -1,12 +1,12 @@
-import { lstat, open, readdir, realpath } from "node:fs/promises";
-import { basename, dirname, extname, join } from "node:path";
+import { spawn } from "node:child_process";
+import { basename } from "node:path";
 import { Type } from "typebox";
 import { literalPattern } from "./output-excerpts.js";
+import { conversationText } from "./session-source.js";
 import { exposure } from "./tool-exposure.js";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const mentionFooter = /\n\n<armetiq_session_mentions>[\s\S]*<\/armetiq_session_mentions>$/;
-const maxBytes = 64 * 1024 * 1024;
 const excerpt = (text, limit) => text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
 
 function textOf(message) {
@@ -39,29 +39,28 @@ function branchMessages(source) {
   return ordered.reverse();
 }
 
+// Over SSH only the current session is copied, so others are read from Windows through a tunnel.
+function fromWindows(id, signal) {
+  const { ARMETIQ_SERVER_BRIDGE: bridge, ARMETIQ_SESSION_TUNNEL: tunnel } = process.env;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [bridge, "session", tunnel], { env: { ...process.env, BUN_BE_BUN: "1" }, stdio: ["pipe", "pipe", "ignore"], signal });
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", (data) => { output += data; });
+    child.on("error", reject);
+    child.on("close", () => {
+      let answer;
+      try { answer = JSON.parse(output.split("\n")[0]); } catch { answer = { error: "Could not reach saved conversations on Windows." }; }
+      if (typeof answer?.text === "string") resolve(answer.text);
+      else reject(new Error(String(answer?.error ?? "Could not read that saved conversation.")));
+    });
+    child.stdin.end(`${id}\n`);
+  });
+}
+
 async function readConversation(current, id, signal) {
-  const storage = await realpath(dirname(current));
-  const dir = join(storage, id);
-  if (!(await lstat(dir)).isDirectory() || await realpath(dir) !== dir) throw new Error("Session isn't an open conversation in this checkout.");
-  const entries = await readdir(dir, { withFileTypes: true });
-  if (entries.some((entry) => entry.name === ".archived")) throw new Error("Session is archived. Restore it before reading.");
-  const files = await Promise.all(entries.filter((entry) => entry.isFile() && extname(entry.name) === ".jsonl").map(async ({ name }) => {
-    const path = join(dir, name);
-    return { path, time: (await lstat(path)).mtimeMs };
-  }));
-  const path = files.sort((a, b) => b.time - a.time || b.path.localeCompare(a.path))[0]?.path;
-  if (!path || await realpath(path) !== path) throw new Error("Session has no saved conversation.");
-  const file = await open(path, "r");
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.size > maxBytes) throw new Error("Saved conversation exceeds the 64 MiB read limit.");
-    const buffer = Buffer.alloc(stat.size);
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-    signal?.throwIfAborted();
-    return branchMessages(buffer.toString("utf8", 0, bytesRead));
-  } finally {
-    await file.close();
-  }
+  const text = process.env.ARMETIQ_SESSION_TUNNEL ? await fromWindows(id, signal) : await conversationText(current, id);
+  signal?.throwIfAborted();
+  return branchMessages(text);
 }
 
 function messageView(entry, includeTools) {

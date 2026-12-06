@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { ModelSettings } from "../engine/pi-workspace-state";
+import { desktopPreferences } from "../settings/desktop-preferences";
 
 export type ModelChoice = ModelSettings["models"][number];
 
@@ -16,7 +17,7 @@ function read(): string[] {
   if (cache) return cache;
   try {
     const value: unknown = JSON.parse(
-      localStorage.getItem(favoritesKey) ?? "[]",
+      desktopPreferences.read(favoritesKey) ?? "[]",
     );
     cache = Array.isArray(value)
       ? value.filter((item): item is string => typeof item === "string")
@@ -28,17 +29,8 @@ function read(): string[] {
 }
 
 function subscribe(onChange: () => void) {
-  const onStorage = (event: StorageEvent) => {
-    if (event.key !== favoritesKey) return;
-    cache = null;
-    onChange();
-  };
   window.addEventListener(changed, onChange);
-  window.addEventListener("storage", onStorage);
-  return () => {
-    window.removeEventListener(changed, onChange);
-    window.removeEventListener("storage", onStorage);
-  };
+  return () => window.removeEventListener(changed, onChange);
 }
 
 /** Favorite model keys, shared by every model picker and the cycle shortcuts. */
@@ -51,7 +43,7 @@ export function toggleFavoriteModel(key: string) {
   const next = favorites.includes(key)
     ? favorites.filter((item) => item !== key)
     : [...favorites, key];
-  localStorage.setItem(favoritesKey, JSON.stringify(next));
+  desktopPreferences.write(favoritesKey, JSON.stringify(next));
   cache = next;
   window.dispatchEvent(new Event(changed));
 }

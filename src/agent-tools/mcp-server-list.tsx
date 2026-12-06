@@ -1,6 +1,16 @@
 import { Globe, Terminal } from "lucide-react";
+import { OptionSelect } from "@/components/option-select";
 import { Switch } from "../components/ui/switch";
-import { serverSummary, type useMcpConfig } from "./use-mcp-config";
+import {
+  serverRunsOn,
+  serverSummary,
+  type useMcpConfig,
+} from "./use-mcp-config";
+
+const runsOnOptions = [
+  { value: "local", label: "This PC" },
+  { value: "remote", label: "Remote machine" },
+];
 
 export function McpServerList({
   mcp,
@@ -16,7 +26,8 @@ export function McpServerList({
       {mcp.servers.map(({ name, server }) => {
         const enabled = server.enabled !== false;
         const summary = serverSummary(server);
-        const Icon = typeof server.url === "string" ? Globe : Terminal;
+        const isUrl = typeof server.url === "string";
+        const Icon = isUrl ? Globe : Terminal;
         return (
           <li
             key={name}
@@ -37,6 +48,20 @@ export function McpServerList({
                 {summary}
               </p>
             </div>
+            {!isUrl && (
+              <OptionSelect
+                size="sm"
+                className="w-36 shrink-0"
+                label={`Where ${name} runs for WSL sessions`}
+                title="Where this server runs for WSL sessions. Local sessions always run it on this PC."
+                value={serverRunsOn(server)}
+                options={runsOnOptions}
+                disabled={mcp.busy}
+                onValueChange={(value) =>
+                  mcp.setRunsOn(name, value === "remote" ? "remote" : "local")
+                }
+              />
+            )}
             <span className="hidden text-xs text-muted-foreground sm:inline">
               {enabled ? "On" : "Off"}
             </span>

@@ -49,6 +49,12 @@ export function McpSettings() {
             Give the agent extra tools. Servers are shared by every workspace.
             Stack sessions don’t connect to MCP servers.
           </p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            In WSL sessions, servers on <strong>This PC</strong> run on Windows
+            and ARMETIQ connects them to the session. Choose{" "}
+            <strong>Remote machine</strong> when the command is installed there
+            too.
+          </p>
         </div>
         <Button
           ref={addButton}

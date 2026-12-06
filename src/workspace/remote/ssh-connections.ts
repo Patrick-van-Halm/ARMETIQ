@@ -1,3 +1,4 @@
+import { desktopPreferences } from "../../settings/desktop-preferences";
 import type { SshConnection } from "./ssh-connection-fields";
 
 const cacheKey = "armetiq:ssh-connections";
@@ -39,7 +40,9 @@ function parseConnection(entry: unknown): SshConnection | null {
 
 export function connections(): SshConnection[] {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(cacheKey) ?? "[]");
+    const value: unknown = JSON.parse(
+      desktopPreferences.read(cacheKey) ?? "[]",
+    );
     if (!Array.isArray(value)) return [];
     const rows = new Map<string, SshConnection>();
     for (const item of value) {
@@ -61,7 +64,7 @@ export function saveConnection(entry: SshConnection) {
     ),
   ];
   try {
-    localStorage.setItem(cacheKey, JSON.stringify(next));
+    desktopPreferences.write(cacheKey, JSON.stringify(next));
   } catch {
     // Keep this connection available for the current dialog if the cache is full.
   }

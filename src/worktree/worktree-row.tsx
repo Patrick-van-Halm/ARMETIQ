@@ -106,6 +106,19 @@ export function WorktreeRow({
       Archive all sessions
     </>
   );
+  // The open worktree stays listed so users learn why it cannot be deleted yet.
+  const deletable = !main && action === "delete";
+  const deleteItem = deletable && {
+    disabled: !removal || !canSwitch,
+    onSelect: remove,
+    className: "text-destructive focus:text-destructive",
+    children: (
+      <>
+        <Trash2 aria-hidden="true" />
+        {current ? "Switch away to delete" : "Delete worktree"}
+      </>
+    ),
+  };
 
   // Right-click, Shift+F10, and the Menu key open the same actions as More actions.
   return (
@@ -195,6 +208,7 @@ export function WorktreeRow({
               >
                 {archiveAll}
               </DropdownMenuItem>
+              {deleteItem && <DropdownMenuItem {...deleteItem} />}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
@@ -203,6 +217,7 @@ export function WorktreeRow({
         <ContextMenuItem disabled={!canArchiveAll} onSelect={onArchiveAll}>
           {archiveAll}
         </ContextMenuItem>
+        {deleteItem && <ContextMenuItem {...deleteItem} />}
       </ContextMenuContent>
     </ContextMenu>
   );

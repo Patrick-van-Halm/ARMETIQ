@@ -1,15 +1,18 @@
 import { useEffect, useEffectEvent } from "react";
 import { isDialogOpen } from "@/lib/modal";
 
-// Global Ctrl/Cmd shortcuts for settings, the browser, the API map, folders and sessions.
+// Global Ctrl/Cmd shortcuts for the app.
 export function useAppHotkeys({
   blocked,
   canSwitch,
   hasWorkspace,
   toggleBrowser,
   toggleApiMap,
+  toggleFiles,
+  toggleConsole,
   toggleSettings,
   toggleFolderMenu,
+  openTodos,
   newSession,
 }: {
   blocked: boolean;
@@ -17,8 +20,11 @@ export function useAppHotkeys({
   hasWorkspace: boolean;
   toggleBrowser: () => void;
   toggleApiMap: () => void;
+  toggleFiles: () => void;
+  toggleConsole: (() => void) | undefined;
   toggleSettings: () => void;
   toggleFolderMenu: () => void;
+  openTodos: () => void;
   newSession: () => void;
 }) {
   const onKey = useEffectEvent((event: KeyboardEvent) => {
@@ -42,6 +48,15 @@ export function useAppHotkeys({
     } else if (key === "g" && hasWorkspace) {
       event.preventDefault();
       if (!event.repeat) toggleApiMap();
+    } else if (key === "e" && hasWorkspace) {
+      event.preventDefault();
+      if (!event.repeat) toggleFiles();
+    } else if (event.code === "Backquote" && toggleConsole) {
+      event.preventDefault();
+      if (!event.repeat) toggleConsole();
+    } else if (key === "t") {
+      event.preventDefault();
+      if (!event.repeat) openTodos();
     } else if (!canSwitch) {
       return;
     } else if (key === "o") {

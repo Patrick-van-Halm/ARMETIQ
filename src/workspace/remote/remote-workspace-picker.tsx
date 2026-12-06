@@ -40,6 +40,7 @@ export function RemoteWorkspacePicker({
   setDraft,
   selection,
   setSelection,
+  onOpenFolder,
 }: {
   kind: "wsl" | "ssh";
   distros: string[];
@@ -48,6 +49,7 @@ export function RemoteWorkspacePicker({
   setDraft: Dispatch<SetStateAction<SshConnection>>;
   selection: string;
   setSelection: (selection: string) => void;
+  onOpenFolder: (folder: string) => Promise<string | null>;
 }) {
   const [distro, setDistro] = useState(distros[0] ?? "");
   const [password, setPassword] = useState("");
@@ -66,6 +68,7 @@ export function RemoteWorkspacePicker({
   const [filter, setFilter] = useState("");
   const [tested, setTested] = useState(false);
   const [pending, setPending] = useState(false);
+  const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const request = useRef(0);
   const section = useRef<HTMLElement>(null);
@@ -84,6 +87,17 @@ export function RemoteWorkspacePicker({
   useEffect(() => {
     if (kind === "wsl" && distro) loadWslHome();
   }, [kind, distro]);
+
+  const openShortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
+    event.preventDefault();
+    void openFolder();
+  });
+  useEffect(() => {
+    if (!open) return;
+    document.addEventListener("keydown", openShortcut);
+    return () => document.removeEventListener("keydown", openShortcut);
+  }, [open]);
 
   const clearPassword = useEffectEvent(() => {
     reset();
@@ -189,6 +203,45 @@ export function RemoteWorkspacePicker({
     }
   }
 
+  async function openFolder() {
+    if (!listing || pending || opening || (kind === "ssh" && !tested)) return;
+    const passwordSaved = saved.some(
+      (entry) =>
+        entry.stored && connectionId(entry) === connectionId(connection),
+    );
+    if (kind === "ssh" && !useKey && !storedPassword && !passwordSaved) {
+      setError(
+        "To open this folder, check Remember password and connect again. ARMETIQ signs in again for each session.",
+      );
+      return;
+    }
+    const linuxPath = listing.folders.path.replace(/\/$/, "");
+    setOpening(true);
+    setError(null);
+    try {
+      const folder =
+        kind === "wsl"
+          ? `\\\\wsl.localhost\\${distro}${linuxPath.replaceAll("/", "\\")}`
+          : await invoke<string>("open_ssh_folder", {
+              target: {
+                kind,
+                host: connection.host.trim(),
+                port: Number(connection.port),
+                user: connection.user.trim(),
+                key: useKey ? connection.key || null : null,
+                stored_password: !useKey,
+              },
+              path: listing.folders.path,
+            });
+      const failure = await onOpenFolder(folder);
+      if (failure) setError(failure);
+    } catch (error) {
+      setError(errorText(error, "Could not open this folder."));
+    } finally {
+      setOpening(false);
+    }
+  }
+
   function change(field: "host" | "port" | "user" | "key", value: string) {
     reset();
     setPassword("");
@@ -212,8 +265,9 @@ export function RemoteWorkspacePicker({
   return (
     <section ref={section} aria-label="Remote folder" className="space-y-3">
       <p className="text-sm text-muted-foreground">
-        You can browse remote folders here. Opening them in ARMETIQ isn’t
-        available yet.
+        {kind === "wsl"
+          ? "Choose a folder in WSL. ARMETIQ runs the Pi engine inside Linux for it."
+          : "Connect, then choose a folder. ARMETIQ runs the Pi engine on that machine."}
       </p>
       {kind === "wsl" ? (
         <div className="block space-y-1">
@@ -378,11 +432,34 @@ export function RemoteWorkspacePicker({
         <RemoteFolderResults
           folders={listing.folders}
           focus={listing.focus}
-          pending={pending}
+          pending={pending || opening}
           filter={filter}
           onFilterChange={setFilter}
           browse={run}
         />
+      )}
+      {(kind === "wsl" || tested) && listing && (
+        <div className="flex items-center gap-3 border-t border-border pt-3">
+          <p
+            role="status"
+            className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+            title={listing.folders.path}
+          >
+            {opening ? (
+              `Opening… The first time can take a minute while ARMETIQ sets up ${kind === "wsl" ? "WSL" : "the server"}.`
+            ) : (
+              <span className="font-mono">{listing.folders.path}</span>
+            )}
+          </p>
+          <Button
+            disabled={pending || opening}
+            aria-keyshortcuts="Control+Enter"
+            title="Open this folder (Ctrl+Enter)"
+            onClick={() => void openFolder()}
+          >
+            Open folder
+          </Button>
+        </div>
       )}
     </section>
   );

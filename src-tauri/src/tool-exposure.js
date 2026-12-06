@@ -1,22 +1,25 @@
 // Tools that ARMETIQ declares only on demand, to keep every request small. A deferred tool stays
 // callable from codemode and loads with tool_search. The catalog keeps it discoverable by name.
 // By default that covers tools most tasks never need; ARMETIQ_DEFERRED_TOOLS overrides the list ("" defers none).
-const rarelyNeeded = "read_session,mcp_output,browser_use,web_search,web_fetch,pi_docs,instructions_audit,api_contracts,git,project_info";
+const rarelyNeeded = "memory,read_session,mcp_output,browser_use,web_search,web_fetch,pi_docs,instructions_audit,api_contracts,git,project_info,wait_for,process_status";
 const deferred = new Set((process.env.ARMETIQ_DEFERRED_TOOLS ?? rarelyNeeded).split(",").map((name) => name.trim()).filter(Boolean));
 
 export const exposure = (name) => (deferred.has(name) ? "deferred" : "direct");
 
 // Catalog lines for ARMETIQ's own deferred tools: what each is for, in a few words.
 const summaries = {
+  memory: "Save verified lessons: shared for teammates, project for private setup, global for user preferences. Never secrets.",
   pi_docs: "Pi engine reference: options, extensions, SDK",
   git: "Repository status, diffs, log and commits, cleaned",
+  wait_for: "Loopback readiness: mode tcp or http (HEAD)",
+  process_status: "Inspect one PID or TCP listener owner",
   project_info: "Directory, project languages and versions, scripts, test command and installed tools",
   instructions_audit: "Find stale paths, scripts and symbols in agent instruction files",
   api_contracts: "Find HTTP routes, calls, env vars and topics with no counterpart",
   read_session: "Read #mentioned past sessions",
-  web_fetch: "Read a public web page",
-  browser_use: "Search, open or read a live page in the visible browser",
-  web_search: "Search the web",
+  web_fetch: "Read a public web page; render JavaScript in the isolated research browser",
+  browser_use: "Search, open or read the user’s browser with their approval",
+  web_search: "Search the web without using the user’s browser",
   mcp_output: "Page or search a long MCP result by its output id",
 };
 const summary = (description = "", name = "") => {
@@ -50,8 +53,7 @@ export default function (pi) {
       return;
     }
     event.systemPromptOptions.sections.armetiq_more_tools =
-      "More tools, not declared here. In codemode call them as tools.<name>(args) with the arguments shown; " +
-      "to call one directly, first load it with the tool_search tool, which codemode cannot call:\n" +
+      "Call these in codemode as tools.<name>(args), or load for direct use with tool_search (direct only):\n" +
       tools.map((tool) => `- ${tool.name}(${signature(tool.parameters)}): ${summary(tool.description, tool.name)}`).join("\n");
   });
 }

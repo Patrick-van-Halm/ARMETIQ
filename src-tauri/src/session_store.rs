@@ -25,12 +25,53 @@ pub(crate) fn session_exists(dir: &Path) -> bool {
     fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.file_type().is_dir())
 }
 
+/// Finds a session folder in `storage` or, failing that, in another checkout's session storage.
+pub(crate) fn find_session_dir(storage: &Path, id: &str) -> Option<PathBuf> {
+    let local = storage.join(id);
+    if session_exists(&local) {
+        return Some(local);
+    }
+    fs::read_dir(storage.parent()?)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|checkout| checkout.path().join(id))
+        .find(|dir| session_exists(dir))
+}
+
+/// Whether `path` is a Pi conversation log rather than ARMETIQ's run telemetry beside it.
+pub(crate) fn is_session_log(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+        && !crate::session_telemetry::is_telemetry_file(path)
+}
+
+/// The most recently written conversation log in a session folder.
+pub(crate) fn transcript_path(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            is_session_log(&entry.path()) && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .max_by_key(|entry| {
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+            (modified, entry.path())
+        })
+        .map(|entry| entry.path())
+}
+
 pub(crate) fn checkout_key(root: &Path) -> Result<String, String> {
     let path = root.to_str().ok_or("Checkout path is not valid Unicode.")?;
     Ok(format!("{:x}", Sha256::digest(path.as_bytes())))
 }
 
 pub(crate) fn worktrees_directory(data: &Path, workspace: &Workspace) -> Result<PathBuf, String> {
+    if crate::remote_server::ssh_location(&workspace.main_root).is_some() {
+        let key = checkout_key(&workspace.main_root)?;
+        return crate::remote_server::ssh_worktrees::worktrees_directory(
+            &workspace.main_root,
+            &key,
+        );
+    }
     Ok(data
         .join("worktrees")
         .join(checkout_key(&workspace.main_root)?))
@@ -206,18 +247,17 @@ pub(crate) fn load_sessions(dir: &Path) -> Result<Vec<SessionSummary>, String> {
             continue;
         }
         let path = entry.path();
-        let mut last_message_at = None;
+        let mut times = crate::session_history::MessageTimes::default();
         let logs: Vec<SystemTime> = fs::read_dir(&path)
             .ok()
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
-            .filter(|file| file.path().extension().is_some_and(|ext| ext == "jsonl"))
+            .filter(|file| is_session_log(&file.path()))
             .filter_map(|file| {
                 let metadata = file.metadata().ok()?;
                 if metadata.is_file() {
-                    last_message_at =
-                        last_message_at.max(crate::session_history::last_message_at(&file.path()));
+                    times.merge(crate::session_history::message_times(&file.path()));
                 }
                 metadata.modified().ok()
             })
@@ -247,7 +287,8 @@ pub(crate) fn load_sessions(dir: &Path) -> Result<Vec<SessionSummary>, String> {
             id,
             title,
             updated_at,
-            last_message_at,
+            last_message_at: times.last,
+            last_user_message_at: times.last_user,
             empty,
             archived: session_is_archived(&path)?,
         });

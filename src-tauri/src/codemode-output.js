@@ -49,7 +49,8 @@ export function clipScriptOutput(text, save, budget = scriptChars) {
     const offset = firstLine + preview.split("\n").length - (section[end] === "\n" ? 0 : 1);
     return `${preview}\n[… ${section.length - end} more characters${path ? `; saved log offset=${offset}` : ""}]`;
   });
-  return `${clipped.join("\n")}\n[${path ? `Full output: ${path}. Read the saved log at the indicated offset with a small limit instead of repeating the calls.` : "Script output clipped. Return only the lines you need."}]`;
+  const recovery = path ? `Full output: ${path}. Read the saved log at the indicated offset with a small limit instead of repeating the calls.` : "Script output clipped.";
+  return `${clipped.join("\n")}\n[${recovery} To avoid clipping, select the needed lines or fields before return or text().]`;
 }
 
 /** The plain-text form of a codemode result, or undefined to keep Pi's own text. */

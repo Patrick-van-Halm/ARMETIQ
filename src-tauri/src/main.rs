@@ -6,28 +6,37 @@ mod api_map;
 mod api_map_watch;
 mod browser;
 mod builtin_skills;
+mod code_graph;
 mod context_limits;
 mod credential_vault;
+mod desktop_preferences;
 mod engine_restart;
 mod external_link;
+mod external_mcp;
+mod file_explorer;
+mod folder_picker;
 mod installer;
 mod iterative_prompt;
+mod mention_sessions;
 mod model_settings;
 mod pi_command;
 mod prompt_image;
 mod prompt_targets;
 mod remote_folders;
+mod remote_server;
 mod resource_discovery;
 mod rpc_records;
 mod runtime;
 mod session_history;
 mod session_pool;
 mod session_store;
+mod session_telemetry;
 mod stack;
 mod stack_git;
 mod stack_search;
 mod stack_target;
 mod subagent;
+mod terminal;
 mod tool_settings;
 mod updates;
 mod web_search_keys;
@@ -49,7 +58,7 @@ use session_store::{
     session_is_archived, valid_id, workspace_sessions, worktrees_directory,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_dialog::DialogExt;
+
 use uuid::Uuid;
 use workspace::Workspace;
 
@@ -112,6 +121,7 @@ struct SessionSummary {
     title: String,
     updated_at: u64,
     last_message_at: Option<u64>,
+    last_user_message_at: Option<u64>,
     empty: bool,
     archived: bool,
 }
@@ -130,6 +140,7 @@ struct CheckoutSessions {
 struct WorkspaceSelection {
     workspace: Workspace,
     session_id: Option<String>,
+    process_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -138,70 +149,6 @@ struct SessionStart {
     id: String,
     process_id: String,
     workspace: Workspace,
-}
-
-#[tauri::command]
-async fn wsl_distributions() -> Result<Vec<String>, String> {
-    run_blocking(|| Ok(remote_folders::distros())).await
-}
-
-#[tauri::command]
-async fn browse_remote_folders(
-    app: AppHandle,
-    target: remote_folders::Remote,
-    path: String,
-) -> Result<remote_folders::Folders, String> {
-    let trust_dir = app_data(&app)?.join("ssh");
-    run_blocking(move || remote_folders::list(target, path, &trust_dir)).await
-}
-
-#[tauri::command]
-async fn browse_ssh_key(app: AppHandle) -> Result<Option<PathBuf>, String> {
-    run_blocking(move || {
-        app.dialog()
-            .file()
-            .blocking_pick_file()
-            .map(|file| {
-                file.into_path()
-                    .map_err(|err| format!("Choose a local key file: {err}"))
-            })
-            .transpose()
-    })
-    .await
-}
-
-#[tauri::command]
-async fn browse_workspace_folder(app: AppHandle) -> Result<Option<PathBuf>, String> {
-    run_blocking(move || {
-        app.dialog()
-            .file()
-            .blocking_pick_folder()
-            .map(|selected| {
-                selected
-                    .into_path()
-                    .map_err(|err| format!("Choose a local directory: {err}"))
-            })
-            .transpose()
-    })
-    .await
-}
-
-#[tauri::command]
-async fn browse_workspace_folders(app: AppHandle) -> Result<Vec<PathBuf>, String> {
-    run_blocking(move || {
-        app.dialog()
-            .file()
-            .blocking_pick_folders()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|selected| {
-                selected
-                    .into_path()
-                    .map_err(|err| format!("Choose a local directory: {err}"))
-            })
-            .collect()
-    })
-    .await
 }
 
 #[tauri::command]
@@ -246,6 +193,7 @@ async fn open_workspace(
     checkout: Option<PathBuf>,
     folder: Option<PathBuf>,
     stack_id: Option<String>,
+    known_sessions: HashMap<PathBuf, (String, String)>,
 ) -> Result<Option<WorkspaceSelection>, String> {
     let host = host.inner().clone();
     let pool = app.clone();
@@ -261,47 +209,66 @@ async fn open_workspace(
         let path = checkout.or(folder);
         let mut state = host.lock()?;
         let data = app_data(&app)?;
-        let (workspace, session_id) = if let Some(id) = stack_id {
-            let workspace = stack::open(&data, &id)?;
-            workspace::remember(&data, &workspace, None)?;
-            (workspace, None)
+        let (workspace, mut session_id) = if let Some(id) = stack_id {
+            (stack::open(&data, &id)?, None)
         } else if let Some(path) = path {
             let workspace = if switching {
                 select_checkout(&path, state.workspace()?)?
             } else {
                 workspace::open(&path)?
             };
-            workspace::remember(&data, &workspace, None)?;
             (workspace, None)
         } else {
             if let Some(workspace) = &state.workspace {
                 return Ok(Some(WorkspaceSelection {
                     workspace: workspace.clone(),
                     session_id: state.active.clone(),
+                    process_id: None,
                 }));
             }
-            let Some((workspace, session_id)) = workspace::restore(&data)? else {
+            let Some(restored) = session_pool::restore_workspace(&data, state.spare.as_ref())?
+            else {
                 return Ok(None);
             };
-            let storage = workspace_sessions(&data, &workspace.root)?;
-            let session_id = session_id.filter(|id| {
-                let dir = storage.join(id);
-                valid_id(id)
-                    && session_exists(&dir)
-                    && matches!(session_is_archived(&dir), Ok(false))
-            });
-            (workspace, session_id)
+            restored
         };
-        state.active = None;
+        let mut process_id = None;
+        if let Some((id, known_process)) = known_sessions.get(&workspace.root)
+            && valid_id(id)
+        {
+            let storage = workspace_sessions(&data, &workspace.root)?;
+            let dir = storage.join(id);
+            if session_exists(&dir) && matches!(session_is_archived(&dir), Ok(false)) {
+                session_id = Some(id.clone());
+                if state.sessions.get(id).is_some_and(|session| {
+                    session.dir == dir
+                        && session.process_id == *known_process
+                        && session.process.is_open().unwrap_or(false)
+                }) {
+                    process_id = Some(known_process.clone());
+                }
+            }
+        }
+        if !restore {
+            workspace::remember(&data, &workspace, session_id.as_deref())?;
+        }
+        state.active = session_id.clone().filter(|_| process_id.is_some());
         state.provider_setup = None;
         state.workspace = Some(workspace.clone());
         Ok(Some(WorkspaceSelection {
             workspace,
             session_id,
+            process_id,
         }))
     })
     .await?;
-    session_pool::refill(&pool);
+    // A resumed session takes priority over warming an unused engine.
+    if selection
+        .as_ref()
+        .is_some_and(|selection| selection.session_id.is_none())
+    {
+        session_pool::refill(&pool);
+    }
     Ok(selection)
 }
 
@@ -312,7 +279,7 @@ async fn create_worktree(
     name: String,
     branch: String,
     prefix: String,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let host = host.inner().clone();
     let data = app_data(&app)?;
     run_blocking(move || {
@@ -417,8 +384,12 @@ async fn remove_worktree(
 async fn list_sessions(
     app: AppHandle,
     host: State<'_, Host>,
+    workspace_root: PathBuf,
 ) -> Result<Vec<CheckoutSessions>, String> {
     let workspace = host.lock()?.workspace()?.clone();
+    if workspace.root != workspace_root {
+        return Err("The workspace has changed.".into());
+    }
     let host = host.inner().clone();
     let data = app_data(&app)?;
     run_blocking(move || {
@@ -457,8 +428,8 @@ async fn list_sessions(
                         });
                         let mut sessions = load_sessions(&dir)?;
                         // The pre-started session stays hidden until it is opened.
-                        sessions
-                            .retain(|session| spare.is_none_or(|spare| spare.id() != session.id));
+                        let hidden = spare.and_then(session_pool::Spare::hidden_id);
+                        sessions.retain(|session| hidden != Some(session.id.as_str()));
                         sessions
                     };
                     Ok(CheckoutSessions {
@@ -542,6 +513,7 @@ async fn change_session_history(
         if matches!(action, SessionAction::Archive) {
             archive_session(&dir).map_err(|err| format!("Could not archive the session: {err}"))?;
         }
+        session_pool::discard_matching(&mut state, &dir);
         let process_id = state
             .sessions
             .remove(&session_id)
@@ -614,7 +586,7 @@ async fn start_session(
                     && is_unused_session_dir(&session.dir)
             }) {
                 Some((id, _)) => (id.clone(), true),
-                None => match session_pool::claim(&mut state, &workspace) {
+                None => match session_pool::claim(&mut state, &workspace, None) {
                     Some(id) => (id, true),
                     None => (Uuid::new_v4().to_string(), false),
                 },
@@ -629,6 +601,7 @@ async fn start_session(
         if resume && session_is_archived(&session_dir)? {
             return Err("Restore this session before opening it.".into());
         }
+        session_pool::claim(&mut state, &workspace, Some(&id));
         if let Some(session) = state.sessions.get(&id) {
             if session.dir != session_dir {
                 return Err("This session ID is already in use in another checkout.".into());
@@ -858,7 +831,36 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|err| format!("Desktop operation failed: {err}"))?
 }
 
+fn setup_desktop(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let handle = app.handle().clone();
+    let data = app_data(&handle)?;
+    remote_server::init(data.clone());
+    let webview_data = data.join("webview").join("main");
+    std::thread::spawn(move || installer::remove_old_engines(&data));
+    app.manage(api_map_watch::ApiMapWatch::default());
+    app.manage(updates::Updates::new(
+        handle.package_info().version.to_string(),
+    ));
+    session_pool::warm_restore(&handle);
+    let window = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .ok_or("Missing main window configuration")?;
+    tauri::WebviewWindowBuilder::from_config(app, window)?
+        .data_directory(webview_data)
+        .incognito(true)
+        .build()?;
+    updates::start(handle);
+    Ok(())
+}
+
 fn main() {
+    if let Some(code) = remote_folders::answer_askpass() {
+        std::process::exit(code);
+    }
     if std::env::args_os()
         .skip(1)
         .eq([std::ffi::OsStr::new("--stack-tool")])
@@ -878,17 +880,21 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Host::default())
-        .setup(|app| {
-            let handle = app.handle().clone();
-            app.manage(api_map_watch::ApiMapWatch::default());
-            app.manage(updates::Updates::new(
-                handle.package_info().version.to_string(),
-            ));
-            updates::start(handle);
-            Ok(())
+        .manage(terminal::Terminals::default())
+        .manage(desktop_preferences::DesktopPreferences::default())
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                webview.state::<terminal::Terminals>().reset();
+            }
         })
+        .setup(setup_desktop)
         .invoke_handler(tauri::generate_handler![
+            desktop_preferences::load_desktop_preferences,
+            desktop_preferences::write_desktop_preference,
             resource_discovery::discover_resources,
+            external_mcp::set_external_mcp_approval,
             tool_settings::skill_settings,
             tool_settings::edit_skill_settings,
             tool_settings::mcp_settings,
@@ -900,17 +906,28 @@ fn main() {
             browser::browser_navigate,
             browser::browser_history,
             browser::browser_page,
+            browser::browser_capture,
+            browser::browser_inspect,
+            terminal::package_scripts::package_scripts,
+            terminal::terminal_profiles,
+            terminal::terminal_open,
+            terminal::terminal_write,
+            terminal::terminal_resize,
+            terminal::terminal_close,
             browser::browser_search_results,
             updates::update_status,
             updates::check_for_updates,
-            wsl_distributions,
-            browse_remote_folders,
-            browse_ssh_key,
-            browse_workspace_folder,
-            browse_workspace_folders,
+            remote_folders::wsl_distributions,
+            remote_folders::browse_remote_folders,
+            remote_server::prepare_remote_server,
+            remote_server::ssh_workspace::open_ssh_folder,
+            folder_picker::browse_ssh_key,
+            folder_picker::browse_workspace_folder,
+            folder_picker::browse_workspace_folders,
             list_stacks,
             save_stack,
             scan_api_map,
+            code_graph::scan_code_graph,
             api_map_watch::watch_api_map,
             api_map_watch::unwatch_api_map,
             open_workspace,
@@ -918,12 +935,21 @@ fn main() {
             rename_worktree,
             remove_worktree,
             list_sessions,
+            mention_sessions::list_mention_sessions,
+            session_history::read_session_preview,
+            session_history::session_transcript_path,
+            session_telemetry::append_session_telemetry,
+            session_telemetry::load_session_telemetry,
+            session_telemetry::clear_session_telemetry,
             change_session_history,
             start_provider_setup,
             start_session,
             send_prompt,
             compact_session,
             prompt_targets::find_workspace_paths,
+            file_explorer::list_workspace_dir,
+            file_explorer::read_workspace_file,
+            file_explorer::mutate_workspace_entry,
             model_settings,
             subagent::subagent_settings,
             subagent::set_subagent_settings,
@@ -939,12 +965,13 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Could not initialize ARMETIQ");
     app.run(|app, event| {
-        if let tauri::RunEvent::Exit = event
-            && let Ok(mut state) = app.state::<Host>().lock()
-        {
-            state.sessions.clear();
-            state.provider_setup = None;
-            session_pool::discard(state.spare.take());
+        if let tauri::RunEvent::Exit = event {
+            app.state::<terminal::Terminals>().shutdown();
+            if let Ok(mut state) = app.state::<Host>().lock() {
+                state.sessions.clear();
+                state.provider_setup = None;
+                session_pool::discard(state.spare.take());
+            }
         }
     });
 }

@@ -150,12 +150,19 @@ pub fn build(
             .env("ARMETIQ_PI_INSTALL", install);
     }
     // Stack workers use their own brokered tools on the recorded target.
-    if workspace_session.is_some() && stack_manifest.is_none() {
+    if let Some((cwd, _, _, _)) = workspace_session.filter(|_| stack_manifest.is_none()) {
+        crate::external_mcp::apply(app, cwd, scratch, &mut cmd)?;
         cmd.args(["--tools", "+codemode,+grep,+find,+ls"]);
         let token_tools = scratch.join("token-tools.js");
         let session_reader = scratch.join("session-reading.js");
         std::fs::write(&token_tools, include_str!("token-tools.js"))
             .and_then(|()| std::fs::write(&session_reader, include_str!("session-reading.js")))
+            .and_then(|()| {
+                std::fs::write(
+                    scratch.join("session-source.js"),
+                    include_str!("session-source.js"),
+                )
+            })
             .and_then(|()| {
                 std::fs::write(
                     scratch.join("output-excerpts.js"),
@@ -177,6 +184,9 @@ pub fn build(
             .and_then(|()| {
                 [
                     ("code-tool.js", include_str!("code-tool.js")),
+                    ("memory.js", include_str!("memory.js")),
+                    ("memory-store.js", include_str!("memory-store.js")),
+                    ("memory-recall.js", include_str!("memory-recall.js")),
                     ("tool-declarations.js", include_str!("tool-declarations.js")),
                     ("codemode-output.js", include_str!("codemode-output.js")),
                     ("file-tools.js", include_str!("file-tools.js")),
@@ -184,6 +194,8 @@ pub fn build(
                     ("enclosing-blocks.js", include_str!("enclosing-blocks.js")),
                     ("run-output.js", include_str!("run-output.js")),
                     ("workspace-tools.js", include_str!("workspace-tools.js")),
+                    ("wait-for.js", include_str!("wait-for.js")),
+                    ("process-status.js", include_str!("process-status.js")),
                     ("lsp-client.js", include_str!("lsp-client.js")),
                     ("lsp-discovery.js", include_str!("lsp-discovery.js")),
                     ("lsp-install.js", include_str!("lsp-install.js")),
@@ -223,7 +235,11 @@ pub fn build(
                 std::fs::write(scratch.join("mcp-output.js"), include_str!("mcp-output.js"))
             })
             .and_then(|()| {
-                std::fs::write(scratch.join("web-tools.js"), include_str!("web-tools.js"))
+                std::fs::write(scratch.join("web-tools.js"), include_str!("web-tools.js"))?;
+                std::fs::write(
+                    scratch.join("web-html.js"),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/web-html.js")),
+                )
             })
             .and_then(|()| {
                 std::fs::write(
@@ -238,6 +254,9 @@ pub fn build(
             .arg(session_reader)
             .arg("-e")
             .arg(skill_reader)
+            .arg("-e")
+            .arg(scratch.join("memory.js"))
+            .env("ARMETIQ_MEMORY_DIR", app_data.join("memory"))
             .arg("-e")
             .arg(scratch.join("web-tools.js"))
             .env(
@@ -276,7 +295,8 @@ pub fn build(
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        // ARMETIQ keeps a redacted tail to record why the engine stopped.
+        .stderr(Stdio::piped());
     if workspace_session.is_some() && stack_manifest.is_none() {
         crate::subagent::configure(&mut cmd, &app_data, scratch)?;
     }

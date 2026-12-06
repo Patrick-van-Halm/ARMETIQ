@@ -5,50 +5,26 @@ import {
   type LoopPlan,
   type LoopStep,
 } from "./iterative-prompt";
-import {
-  type CheckoutSessions,
-  claudeLimitReply,
-  claudeLimitSummary,
-  errorText,
-} from "./pi-events";
+import { type CheckoutSessions, errorText, type Workspace } from "./pi-events";
 import { failPrompt, failSteer, sessionTarget } from "./pi-session-events";
 import {
   canChangeSession,
   canCompose,
+  claudeLimit,
   emptySession,
   type Model,
   type SessionView,
   sessionView,
 } from "./pi-workspace-state";
+import {
+  markTracePrompt,
+  markTraceQueued,
+  markTraceSteer,
+  recordTraceEvent,
+} from "./run-trace";
 
 const imageModelError =
   "Choose a model that supports images or remove the screenshot.";
-
-export function stampSessionActivity<T extends SessionView>(
-  previous: T,
-  next: T,
-): T {
-  const last = next.items.at(-1);
-  // Mid-run agent replies are progress; only user messages and run completion reorder.
-  const messageMoved =
-    previous.lastMessageAt !== next.lastMessageAt &&
-    !(
-      previous.run &&
-      next.run &&
-      !(last?.kind === "message" && last.role === "user")
-    );
-  if (
-    !next.session ||
-    previous.session?.processId !== next.session.processId ||
-    (previous.draft === next.draft &&
-      previous.draftImages === next.draftImages &&
-      previous.dialogs.length === next.dialogs.length &&
-      Boolean(previous.run) === Boolean(next.run) &&
-      !messageMoved)
-  )
-    return next;
-  return { ...next, lastActivityAt: Date.now() };
-}
 
 export function useSessionViews(
   current: RefObject<Model>,
@@ -58,17 +34,24 @@ export function useSessionViews(
   const background = useRef(new Map<string, SessionView>());
   const viewing = useRef(false);
   const listRequest = useRef(0);
+  const lastSessions = useRef(new Map<string, [string, string]>());
+  const checkoutLists = useRef(new Map<string, CheckoutSessions[]>());
+  /** Workspace each stashed process belongs to, keyed by process ID. */
+  const sessionWorkspaces = useRef(new Map<string, Workspace>());
 
   const refreshSessions = useCallback(
     async (showLoading = true) => {
-      if (!current.current.workspace || current.current.listener !== "ready")
-        return;
+      const { workspace, listener } = current.current;
+      if (!workspace || listener !== "ready") return;
       const request = ++listRequest.current;
       if (showLoading)
         update((s) => ({ ...s, listing: true, listError: null }));
       try {
-        const checkouts = await invoke<CheckoutSessions[]>("list_sessions");
+        const checkouts = await invoke<CheckoutSessions[]>("list_sessions", {
+          workspaceRoot: workspace.root,
+        });
         if (request !== listRequest.current) return;
+        checkoutLists.current.set(workspace.mainRoot, checkouts);
         update((s) => ({ ...s, listing: false, listError: null, checkouts }));
       } catch (error) {
         if (request !== listRequest.current) return;
@@ -115,10 +98,10 @@ export function useSessionViews(
       } else {
         const previous = background.current.get(processId);
         if (!previous) return;
-        const view = stampSessionActivity(previous, reduce(previous));
+        const view = reduce(previous);
         background.current.set(processId, view);
         if (
-          previous.lastActivityAt !== view.lastActivityAt ||
+          previous.lastUserMessageAt !== view.lastUserMessageAt ||
           previous.unread !== view.unread ||
           previous.dialogs !== view.dialogs ||
           previous.run !== view.run
@@ -193,6 +176,17 @@ export function useSessionViews(
         autoCompaction: source === "queue" ? s.autoCompaction : null,
         startError: null,
       }));
+      markTracePrompt(target.sessionId, {
+        source:
+          typeof source === "string"
+            ? source
+            : validation
+              ? "loopCheck"
+              : "loop",
+        queuedId: queued?.id,
+        images: images.length,
+        chars: message.length,
+      });
       try {
         await invoke("send_prompt", {
           ...target,
@@ -201,9 +195,15 @@ export function useSessionViews(
           validation: validation ? (loop.retry ? "retry" : "check") : null,
         });
       } catch (error) {
-        updateSession(target.processId, (s) =>
-          s.run === run ? failPrompt(s, error) : s,
-        );
+        updateSession(target.processId, (s) => {
+          if (s.run !== run) return s;
+          recordTraceEvent(target.sessionId, {
+            type: "response",
+            command: "prompt",
+            success: false,
+          });
+          return failPrompt(s, error);
+        });
       }
     },
     [updateSession],
@@ -236,16 +236,13 @@ export function useSessionViews(
         draftImages: [],
         queue: [...view.queue, item],
       }));
+      markTraceQueued(item.id);
     }
   }
 
   function continueAfterLimit() {
     const s = current.current;
-    if (
-      canCompose(s) &&
-      (s.error ? claudeLimitSummary(s.error) : claudeLimitReply(s.items))
-    )
-      void dispatchPrompt(s, "continue");
+    if (canCompose(s) && claudeLimit(s)) void dispatchPrompt(s, "continue");
   }
 
   async function steerPrompt(id: string) {
@@ -267,6 +264,12 @@ export function useSessionViews(
       return;
     }
     update((view) => ({ ...view, steeringId: id, error: null }));
+    markTraceSteer(target.sessionId, {
+      source: "steer",
+      queuedId: id,
+      images: item.images.length,
+      chars: item.text.length,
+    });
     try {
       await invoke("send_prompt", {
         ...target,
@@ -275,6 +278,11 @@ export function useSessionViews(
         steerId: id,
       });
     } catch (error) {
+      recordTraceEvent(target.sessionId, {
+        type: "response",
+        command: "steer",
+        success: false,
+      });
       updateSession(target.processId, (view) =>
         view.steeringId === id ? failSteer(view, error) : view,
       );
@@ -330,11 +338,19 @@ export function useSessionViews(
 
   const stashSession = useCallback(() => {
     const state = current.current;
-    if (state.session && !state.session.setup)
+    if (state.session && !state.session.setup) {
+      if (state.workspace) {
+        lastSessions.current.set(state.workspace.root, [
+          state.session.id,
+          state.session.processId,
+        ]);
+        sessionWorkspaces.current.set(state.session.processId, state.workspace);
+      }
       background.current.set(state.session.processId, {
         ...sessionView(state),
         session: { ...state.session, resumed: true },
       });
+    }
   }, [current]);
 
   function getSessionView(id: string): SessionView | undefined {
@@ -426,6 +442,9 @@ export function useSessionViews(
 
   return {
     background,
+    lastSessions,
+    checkoutLists,
+    sessionWorkspaces,
     viewing,
     updateSession,
     dispatchPrompt,

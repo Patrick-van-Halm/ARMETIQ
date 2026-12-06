@@ -22,6 +22,7 @@ export function visibleSessions(
       title: "Untitled session",
       updatedAt: 0,
       lastMessageAt: null,
+      lastUserMessageAt: null,
       empty: true,
       archived: false,
     });
@@ -32,32 +33,30 @@ export function visibleSessions(
       if (item.archived !== archived) return [];
       const view = pi.getSessionView(item.id);
       const active = item.id === activeId;
-      const draft = Boolean(view?.draft.trim() || view?.draftImages.length);
-      const attention = Boolean(view?.unread || view?.dialogs.length);
-      const working = Boolean(view?.run);
       const blank =
         item.empty &&
-        !draft &&
-        !attention &&
-        !working &&
+        !view?.draft.trim() &&
+        !view?.draftImages.length &&
+        !view?.unread &&
+        !view?.dialogs.length &&
+        !view?.run &&
         !view?.items.length &&
         !view?.queue.length;
       if (!archived && blank && !active) return [];
-      const priority = blank
-        ? 0
-        : draft
-          ? 1
-          : attention
-            ? 2
-            : active || working
-              ? 3
-              : 4;
-      // Log mtime moves with agent progress; while working, keep the send-time stamp.
-      const changedAt =
-        working && view?.lastActivityAt
-          ? view.lastActivityAt
-          : Math.max(item.updatedAt ?? 0, view?.lastActivityAt ?? 0);
-      return [{ item, view, blank, priority, changedAt }];
+      // Only user sends reorder; selecting a session or agent progress must not.
+      const sentAt = Math.max(
+        item.lastUserMessageAt ?? 0,
+        view?.lastUserMessageAt ?? 0,
+      );
+      return [
+        {
+          item,
+          view,
+          blank,
+          priority: blank ? 0 : 1,
+          changedAt: sentAt || item.updatedAt,
+        },
+      ];
     })
     .sort(
       (a, b) =>
@@ -206,6 +205,11 @@ export function CheckoutSessionList({
                   }
                   shortcuts={disabled ? undefined : shortcuts}
                   onKeyDown={onKeyDown}
+                  transcript={
+                    item.empty
+                      ? undefined
+                      : { checkout: checkout.root, id: item.id }
+                  }
                   onClick={() =>
                     archived
                       ? void change(item.id, "restore", label)
