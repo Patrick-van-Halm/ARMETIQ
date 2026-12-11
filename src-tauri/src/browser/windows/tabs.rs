@@ -267,7 +267,7 @@ fn create(
 ) -> Result<u32, String> {
     let id = NEXT_ID.replace(NEXT_ID.get() + 1);
     // Created outside the borrow: building a WebView pumps messages.
-    let tab = Browser::new(window, None, id, agent)?;
+    let tab = Browser::new(window, false, id, agent)?;
     TABS.with_borrow_mut(|tabs| {
         tabs.list.push(tab);
         if show || tabs.active.is_none() {

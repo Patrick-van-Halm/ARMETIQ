@@ -41,13 +41,10 @@ export function handleResearchRequest(
           const url = input.length <= 2048 ? URL.parse(input) : null;
           if (
             !request.startsWith("scrape:") ||
-            url?.protocol !== "https:" ||
-            url.port ||
-            url.username ||
-            url.password
+            (url?.protocol !== "https:" && url?.protocol !== "http:")
           )
             throw new Error(
-              "Rendered research requires a public HTTPS address on port 443.",
+              "Rendered research requires an HTTP or HTTPS address.",
             );
           result = await collectBrowserPage(url.href, undefined, isActive);
         }

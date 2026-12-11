@@ -6,7 +6,7 @@ pub(super) mod interact;
 pub(super) mod tabs;
 
 use super::{
-    Bounds, BrowserState, EmulatedViewport, History, Page, SearchResult, View, public_url,
+    Bounds, BrowserState, EmulatedViewport, History, Page, SearchResult, View, web_url,
 };
 use serde::Deserialize;
 use std::{
@@ -196,18 +196,18 @@ pub fn layout(bounds: Option<Bounds>, research: bool) -> Result<(), String> {
 pub fn navigate(
     window: &WebviewWindow,
     url: &Url,
-    proxy: Option<u16>,
+    research: bool,
     new_tab: bool,
     agent: bool,
 ) -> Result<(), String> {
-    if proxy.is_none() && agent {
+    if !research && agent {
         return tabs::agent_open(window, url, new_tab).map(drop);
     }
-    if proxy.is_none() {
+    if !research {
         return tabs::open(window, Some(url), new_tab).map(drop);
     }
     if RESEARCH.with_borrow(Option::is_none) {
-        let browser = Browser::new(window, proxy, 0, false)?;
+        let browser = Browser::new(window, true, 0, false)?;
         RESEARCH.with_borrow_mut(|slot| *slot = Some(browser));
     }
     with_view(View::Research, |view, _| {
@@ -296,7 +296,7 @@ pub async fn search_results(
                         && item.title_html.len() <= 4096
                         && item.snippet_html.len() <= 16384
                         && item.url.len() <= 2048
-                        && Url::parse(&item.url).is_ok_and(|url| public_url(&url))
+                        && Url::parse(&item.url).is_ok_and(|url| web_url(&url))
                 })
                 .collect())
         },
@@ -373,14 +373,10 @@ fn set_input_enabled(view: &WebView, enabled: bool) -> Result<(), String> {
 impl Browser {
     fn new(
         window: &WebviewWindow,
-        proxy: Option<u16>,
+        research: bool,
         id: u32,
         dedicated: bool,
     ) -> Result<Self, String> {
-        let research = proxy.is_some();
-        let arguments = proxy.map_or_else(String::new, |port| format!(
-            "--proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp --auth-schemes=basic"
-        ));
         let data = window
             .app_handle()
             .path()
@@ -402,7 +398,6 @@ impl Browser {
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_general_autofill_enabled(false)
-            .with_additional_browser_args(&arguments)
             .with_permission_handler(|_| wry::PermissionResponse::Deny)
             .build_as_child(window)
             .map_err(browser_error)?;

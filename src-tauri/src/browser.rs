@@ -4,8 +4,6 @@ use tauri::Url;
 use tauri::WebviewWindow;
 
 #[cfg(windows)]
-mod research_proxy;
-#[cfg(windows)]
 mod windows;
 
 #[derive(Clone, Serialize)]
@@ -211,22 +209,12 @@ pub async fn browser_navigate(
 ) -> Result<String, String> {
     #[cfg(windows)]
     {
-        // Only the isolated research browser is limited to public sites.
-        let any_address = !research.unwrap_or_default();
-        let target = destination(&input, search.unwrap_or_default(), any_address)?;
-        let proxy = if research.unwrap_or_default() {
-            if target.scheme() != "https" || target.port_or_known_default() != Some(443) {
-                return Err("Rendered research requires an HTTPS address on port 443.".into());
-            }
-            Some(research_proxy::port().await?)
-        } else {
-            None
-        };
+        let target = destination(&input, search.unwrap_or_default())?;
         return windows::on_main(window, move |window| {
             windows::navigate(
                 window,
                 &target,
-                proxy,
+                research.unwrap_or_default(),
                 new_tab.unwrap_or_default(),
                 agent.unwrap_or_default(),
             )?;
@@ -457,7 +445,7 @@ pub async fn browser_search_results(
 }
 
 #[cfg(any(windows, test))]
-fn destination(input: &str, search: bool, any_address: bool) -> Result<Url, String> {
+fn destination(input: &str, search: bool) -> Result<Url, String> {
     let input = input.trim();
     if input.is_empty() || input.len() > 4096 || input.chars().any(char::is_control) {
         return Err("Enter a web address or a search up to 4,096 bytes.".into());
@@ -474,11 +462,10 @@ fn destination(input: &str, search: bool, any_address: bool) -> Result<Url, Stri
         };
         return Url::parse(&input)
             .ok()
-            .filter(|url| public_url(url) || (any_address && web_url(url)))
-            .ok_or_else(|| address_error(any_address).into());
+            .filter(web_url)
+            .ok_or_else(|| ADDRESS_ERROR.into());
     }
-    if any_address
-        && !input.chars().any(char::is_whitespace)
+    if !input.chars().any(char::is_whitespace)
         // aislop-ignore-next-line ai-slop/hardcoded-url -- HTTP is the default scheme for scheme-less local addresses, not a deployment URL.
         && let Ok(url) = Url::parse(&format!("http://{input}"))
         && (local_url(&url) || url.port().is_some())
@@ -489,7 +476,7 @@ fn destination(input: &str, search: bool, any_address: bool) -> Result<Url, Stri
     if !input.chars().any(char::is_whitespace)
         && (host.contains('.') || host.eq_ignore_ascii_case("localhost"))
     {
-        return destination(&format!("https://{input}"), false, any_address);
+        return destination(&format!("https://{input}"), false);
     }
     if !host.is_empty()
         && input[host.len()..].starts_with(':')
@@ -497,7 +484,7 @@ fn destination(input: &str, search: bool, any_address: bool) -> Result<Url, Stri
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     {
-        return Err(address_error(any_address).into());
+        return Err(ADDRESS_ERROR.into());
     }
     Ok(search_url(input))
 }
@@ -524,13 +511,7 @@ fn web_host(url: &Url) -> Option<&str> {
 }
 
 #[cfg(any(windows, test))]
-fn address_error(any_address: bool) -> &'static str {
-    if any_address {
-        "Enter an HTTP or HTTPS address."
-    } else {
-        "Only public HTTP and HTTPS addresses can be opened."
-    }
-}
+const ADDRESS_ERROR: &str = "Enter an HTTP or HTTPS address.";
 
 #[cfg(any(windows, test))]
 fn web_url(url: &Url) -> bool {
@@ -594,7 +575,7 @@ mod tests {
     use super::{destination, local_url};
 
     #[test]
-    fn browser_tabs_open_local_addresses_that_research_refuses() {
+    fn local_addresses_open_over_http() {
         for input in [
             "localhost:3000",
             "192.168.178.1",
@@ -603,45 +584,34 @@ mod tests {
             "169.254.169.254",
             "devbox:8080",
         ] {
-            let url = destination(input, false, true).unwrap();
+            let url = destination(input, false).unwrap();
             assert_eq!(url.scheme(), "http", "{input}");
-            assert!(destination(url.as_str(), false, false).is_err(), "{input}");
         }
-        for input in ["http://ipc.localhost", "http://user@localhost"] {
-            assert!(destination(input, false, true).is_ok(), "{input}");
+        for input in ["http://ipc.localhost", "http://user@localhost", "https://agent.dev.local."] {
+            assert!(destination(input, false).is_ok(), "{input}");
         }
-        assert!(local_url(&destination("router.lan", false, true).unwrap()));
+        assert!(local_url(&destination("router.lan", false).unwrap()));
         assert_eq!(
-            destination("devbox", false, true).unwrap().host_str(),
+            destination("devbox", false).unwrap().host_str(),
             Some("duckduckgo.com")
         );
     }
 
     #[test]
-    fn address_bar_searches_and_opens_public_addresses_without_leaking_invalid_urls() {
-        let search = destination("Rust & Markdown", false, false).unwrap();
+    fn address_bar_searches_and_rejects_non_web_schemes() {
+        let search = destination("Rust & Markdown", false).unwrap();
         assert_eq!(search.host_str(), Some("duckduckgo.com"));
         assert_eq!(search.query_pairs().next().unwrap().1, "Rust & Markdown");
         assert_eq!(
-            destination("example.com/docs", false, false)
+            destination("example.com/docs", false)
                 .unwrap()
                 .as_str(),
             "https://example.com/docs"
         );
-        let forced = destination("example.com", true, false).unwrap();
+        let forced = destination("example.com", true).unwrap();
         assert_eq!(forced.host_str(), Some("duckduckgo.com"));
-        for input in [
-            "file:///C:/",
-            "javascript:alert(1)",
-            "//user@example.com",
-            "http://2130706433",
-            "localhost:1420",
-            "http://[::ffff:127.0.0.1]",
-            // aislop-ignore-next-line ai-slop/hardcoded-url -- This test address covers internal suffixes with a trailing dot.
-            "https://agent.dev.local.",
-            "http://ipc.localhost",
-        ] {
-            assert!(destination(input, false, false).is_err(), "{input}");
+        for input in ["file:///C:/", "javascript:alert(1)", "data:text/html,x"] {
+            assert!(destination(input, false).is_err(), "{input}");
         }
     }
 }

@@ -1,9 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { lookup } from "node:dns/promises";
 import { mkdir, writeFile } from "node:fs/promises";
 import { get as httpGet } from "node:http";
 import { get as httpsGet } from "node:https";
-import { BlockList, isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -18,30 +16,8 @@ const maxRedirects = 3;
 const timeoutMs = 30_000;
 const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
-const blocked = new BlockList();
-for (const [net, prefix] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],
-  ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 3]]) {
-  blocked.addSubnet(net, prefix, "ipv4");
-}
-for (const [net, prefix] of [["::", 127], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]]) blocked.addSubnet(net, prefix, "ipv6");
-
-function isPrivate(address) {
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address)?.[1];
-  const ip = mapped ?? address;
-  return blocked.check(ip, isIP(ip) === 6 ? "ipv6" : "ipv4");
-}
-
-async function publicAddresses(url) {
+function requireWebUrl(url) {
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new BlockedError("Only http and https URLs are supported.");
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (/^localhost$|\.localhost$|\.local$|\.internal$/i.test(host)) throw new BlockedError("Local and internal addresses are blocked.");
-  if (url.username || url.password) throw new BlockedError("URLs with credentials are not supported.");
-  const family = isIP(host);
-  const addresses = family ? [{ address: host, family }] : await lookup(host, { all: true });
-  if (!addresses.length || addresses.some(({ address }) => isPrivate(address))) {
-    throw new BlockedError("Local and internal addresses are blocked.");
-  }
-  return addresses;
 }
 
 async function readCapped(response) {
@@ -58,16 +34,11 @@ async function readCapped(response) {
 async function fetchPage(rawUrl, signal) {
   let url = new URL(rawUrl);
   for (let hop = 0; ; hop++) {
-    const addresses = await publicAddresses(url);
+    requireWebUrl(url);
     const get = url.protocol === "https:" ? httpsGet : httpGet;
     const response = await new Promise((resolve, reject) => {
       const request = get(url, {
         agent: false,
-        // Keep the URL hostname for Host and TLS while using only the verified addresses.
-        lookup(_hostname, options, callback) {
-          if (options.all) callback(null, addresses);
-          else callback(null, addresses[0].address, addresses[0].family);
-        },
         signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)].filter(Boolean)),
         headers: { "User-Agent": userAgent, Accept: "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5", "Accept-Language": "en-US,en;q=0.9", "Accept-Encoding": "identity" },
       }, resolve);
@@ -180,7 +151,7 @@ async function directFetch(url, signal) {
   return { finalUrl, status: response.statusCode, title: page.title, text: page.text, truncated };
 }
 
-/** Failures the browser must not retry: private addresses and non-text content. */
+/** Failures the browser must not retry: unsupported schemes and non-text content. */
 class BlockedError extends Error {}
 
 function formatResults(results) {
@@ -219,8 +190,7 @@ export default function (pi) {
     }
     if (!browserAvailable(ctx)) throw new Error("Rendered extraction requires the ARMETIQ Research Browser on Windows.");
     const target = new URL(url);
-    // The research proxy independently validates and pins addresses for browser requests.
-    await publicAddresses(target);
+    requireWebUrl(target);
     const result = await requestBrowser(ctx, signal, "scrape", target.href, true);
     if (!result) throw new Error("Research browser reading was cancelled.");
     const page = result.page;
@@ -234,12 +204,12 @@ export default function (pi) {
     name: "web_fetch",
     exposure: exposure("web_fetch"),
     label: "Fetch web page",
-    description: "Read a public web page. Use render=true for a public HTTPS page that needs JavaScript; research uses an isolated, read-only browser without approval. Supply query for exact phrase excerpts. Reuse snapshot with the same URL and desired startChar to read more.",
-    promptSnippet: "Read a public web page as text",
+    description: "Read a web page, including localhost. Use render=true for a page that needs JavaScript; research uses an isolated, read-only browser without approval. Supply query for exact phrase excerpts. Reuse snapshot with the same URL and desired startChar to read more.",
+    promptSnippet: "Read a web page as text",
     parameters: Type.Object({
       url: Type.String({ description: "Absolute http or https URL", maxLength: 2048 }),
       snapshot: Type.Optional(Type.String({ maxLength: 36, description: "ID from a previous result for this URL" })),
-      render: Type.Optional(Type.Boolean({ description: "Use the isolated research browser for a fresh HTTPS render (Windows)" })),
+      render: Type.Optional(Type.Boolean({ description: "Use the isolated research browser for a fresh render (Windows)" })),
       query: Type.Optional(Type.String({ minLength: 1, maxLength: 200, description: "Case-insensitive literal phrase to find" })),
       startChar: Type.Optional(Type.Integer({ minimum: 0, description: "Character offset to page or search from" })),
       maxChars: Type.Optional(Type.Integer({ minimum: 200, maximum: 20_000, description: "Body character budget (default 2,000)" })),

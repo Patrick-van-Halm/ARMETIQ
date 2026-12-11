@@ -1,6 +1,6 @@
 //! Shows downloads the browser can display (documents, images, media, text); cancels every other download.
 
-use super::super::{public_url, web_url};
+use super::super::web_url;
 use super::Session;
 use std::{
     cell::Cell,
@@ -55,10 +55,10 @@ fn preview_dir() -> PathBuf {
     std::env::temp_dir().join("armetiq-browser-previews")
 }
 
-/// Pages a browser may show: research shows public HTTPS sites; other tabs show any web page, its blobs and previews.
+/// Pages a browser may show: any web page; user and agent tabs also show its blobs and previews.
 pub(super) fn viewable(url: &Url, research: bool) -> bool {
     if research {
-        return public_url(url) && url.scheme() == "https";
+        return web_url(url);
     }
     match url.scheme() {
         "blob" => Url::parse(url.path()).is_ok_and(|inner| web_url(&inner)),
