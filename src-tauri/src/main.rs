@@ -962,6 +962,7 @@ fn main() {
             prompt_targets::find_workspace_paths,
             file_explorer::list_workspace_dir,
             file_explorer::read_workspace_file,
+            file_explorer::media::read_workspace_media,
             file_explorer::mutate_workspace_entry,
             file_explorer::write_workspace_file,
             file_explorer::workspace_git_changes,

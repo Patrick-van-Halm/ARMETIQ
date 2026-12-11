@@ -1,7 +1,7 @@
 //! The user's Browser tabs: one WebView each, kept per project profile.
 //! Agents work in their own tab, so they can browse while the user reads another tab or the pane is closed.
 
-use super::super::{BrowserState, TabInfo, TabLockAction, local_url};
+use super::super::{BrowserState, TabInfo, TabLockAction};
 use super::{Browser, Session, browser_error, set_input_enabled};
 use std::cell::{Cell, RefCell};
 use tauri::{Emitter, Url, WebviewWindow};
@@ -91,9 +91,6 @@ pub(super) fn with_tab<T>(
             .iter()
             .find(|tab| tab.session.id == id)
             .ok_or("Open a page in the browser first.")?;
-        if agent && browser.session.local {
-            return Err("Private browser tabs are only available in My browser.".into());
-        }
         job(browser)
     })
 }
@@ -122,11 +119,10 @@ pub(super) fn status(agent: bool) -> BrowserState {
     with_tab(agent, |tab| Ok(tab.session.state.borrow().clone())).unwrap_or_default()
 }
 
-pub fn list(agent: bool) -> Vec<TabInfo> {
+pub fn list() -> Vec<TabInfo> {
     TABS.with_borrow(|tabs| {
         tabs.list
             .iter()
-            .filter(|tab| !agent || !tab.session.local)
             .map(|tab| {
                 let id = tab.session.id;
                 tab_info(
@@ -142,7 +138,7 @@ pub fn list(agent: bool) -> Vec<TabInfo> {
 
 /// The tab list as the agent reads it; titles come from pages.
 pub(super) fn describe() -> String {
-    let tabs = list(true);
+    let tabs = list();
     let mut text = String::from(
         "Tabs ((agent) is where your actions run; (shown) is what the user sees; titles come from pages):",
     );
@@ -229,7 +225,7 @@ pub(super) fn restore() -> Result<(), String> {
 }
 
 fn publish_tabs(window: &WebviewWindow) {
-    let _ = window.emit_to("main", "browser-tabs", list(false));
+    let _ = window.emit_to("main", "browser-tabs", list());
 }
 
 /// Publishes the tab list and the shown and agent tabs after any change.
@@ -271,8 +267,7 @@ fn create(
 ) -> Result<u32, String> {
     let id = NEXT_ID.replace(NEXT_ID.get() + 1);
     // Created outside the borrow: building a WebView pumps messages.
-    let local = !agent && url.is_some_and(local_url);
-    let tab = Browser::new(window, None, id, local, agent)?;
+    let tab = Browser::new(window, None, id, agent)?;
     TABS.with_borrow_mut(|tabs| {
         tabs.list.push(tab);
         if show || tabs.active.is_none() {
@@ -295,10 +290,7 @@ pub(in crate::browser) fn open(
     url: Option<&Url>,
     new_tab: bool,
 ) -> Result<u32, String> {
-    if new_tab
-        || ACTIVE.get() == 0
-        || (url.is_some_and(local_url) && !with_tab(false, |tab| Ok(tab.session.local))?)
-    {
+    if new_tab || ACTIVE.get() == 0 {
         return create(window, url, true, false);
     }
     if let Some(url) = url {
@@ -338,12 +330,8 @@ fn missing(id: u32) -> String {
     format!("Tab [{id}] is not open. List the tabs to see the current numbers.")
 }
 
-fn exists(id: u32, agent: bool) -> Result<(), String> {
-    if TABS.with_borrow(|tabs| {
-        tabs.list
-            .iter()
-            .any(|tab| tab.session.id == id && (!agent || !tab.session.local))
-    }) {
+fn exists(id: u32) -> Result<(), String> {
+    if TABS.with_borrow(|tabs| tabs.list.iter().any(|tab| tab.session.id == id)) {
         Ok(())
     } else {
         Err(missing(id))
@@ -356,7 +344,7 @@ pub(in crate::browser) fn switch(
     id: u32,
     agent: bool,
 ) -> Result<(), String> {
-    exists(id, agent)?;
+    exists(id)?;
     TABS.with_borrow_mut(|tabs| {
         if agent {
             tabs.agent = Some(id);
@@ -373,7 +361,7 @@ pub(super) fn show(window: &WebviewWindow, id: Option<u32>) -> Result<(), String
         0 => return Err("Open a page in the browser first.".into()),
         id => id,
     };
-    exists(id, true)?;
+    exists(id)?;
     TABS.with_borrow_mut(|tabs| {
         tabs.active = Some(id);
         tabs.agent = Some(id);
@@ -390,7 +378,7 @@ pub(in crate::browser) fn close(
         let index = tabs
             .list
             .iter()
-            .position(|tab| tab.session.id == id && (!agent || !tab.session.local))
+            .position(|tab| tab.session.id == id)
             .ok_or_else(|| missing(id))?;
         if !agent {
             tabs.list[index].session.require_user_input()?;
@@ -444,9 +432,7 @@ pub(in crate::browser) fn set_lock(
             let tab = tabs
                 .list
                 .iter()
-                .find(|tab| {
-                    tab.session.id == selected && tab.session.dedicated && !tab.session.local
-                })
+                .find(|tab| tab.session.id == selected && tab.session.dedicated)
                 .ok_or("Select a dedicated agent browser tab before locking it.")?;
             if let Some(current) = tab.session.lock_owner.borrow().as_deref() {
                 return if current == owner {

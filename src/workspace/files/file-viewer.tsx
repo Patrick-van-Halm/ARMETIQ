@@ -8,6 +8,7 @@ import { InlineError } from "@/components/ui/inline-error";
 import { RevealLabel } from "@/components/ui/reveal-label";
 import { CodeEditor, type LineRange } from "./code-editor";
 import { useFileDraft } from "./file-draft";
+import { MediaPreview } from "./media-preview";
 import { dropMention, mentionToken } from "./mention-drag";
 
 type Preview = {
@@ -15,6 +16,8 @@ type Preview = {
   size: number;
   truncated: boolean;
   editable: boolean;
+  /** MIME type of an image, audio, video or PDF the webview can show. */
+  media?: string;
 };
 type Loaded = { path: string; preview?: Preview; error?: string };
 
@@ -100,6 +103,15 @@ export function FileViewer({
       <p role="status" className="p-3 text-sm text-muted-foreground">
         Opening file…
       </p>
+    );
+  else if (preview.media)
+    body = (
+      <MediaPreview
+        workspaceRoot={workspaceRoot}
+        path={path}
+        mime={preview.media}
+        refresh={refresh}
+      />
     );
   else if (draft.text === null)
     body = (

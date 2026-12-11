@@ -211,8 +211,9 @@ pub async fn browser_navigate(
 ) -> Result<String, String> {
     #[cfg(windows)]
     {
-        let allow_local = !research.unwrap_or_default() && !agent.unwrap_or_default();
-        let target = destination(&input, search.unwrap_or_default(), allow_local)?;
+        // Only the isolated research browser is limited to public sites.
+        let any_address = !research.unwrap_or_default();
+        let target = destination(&input, search.unwrap_or_default(), any_address)?;
         let proxy = if research.unwrap_or_default() {
             if target.scheme() != "https" || target.port_or_known_default() != Some(443) {
                 return Err("Rendered research requires an HTTPS address on port 443.".into());
@@ -376,13 +377,9 @@ pub async fn browser_profile(window: WebviewWindow, key: String) -> Result<(), S
 #[tauri::command]
 pub async fn browser_tabs(
     window: WebviewWindow,
-    agent: Option<bool>,
 ) -> Result<Vec<TabInfo>, String> {
     #[cfg(windows)]
-    return windows::on_main(window, move |_| {
-        Ok(windows::tabs::list(agent.unwrap_or_default()))
-    })
-    .await;
+    return windows::on_main(window, move |_| Ok(windows::tabs::list())).await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -405,7 +402,7 @@ pub async fn browser_tab(
             TabAction::Switch => windows::tabs::switch(window, id()?, agent),
             TabAction::Close => windows::tabs::close(window, id()?, agent),
         }?;
-        Ok(windows::tabs::list(agent))
+        Ok(windows::tabs::list())
     })
     .await;
     #[cfg(not(windows))]
@@ -460,7 +457,7 @@ pub async fn browser_search_results(
 }
 
 #[cfg(any(windows, test))]
-fn destination(input: &str, search: bool, allow_local: bool) -> Result<Url, String> {
+fn destination(input: &str, search: bool, any_address: bool) -> Result<Url, String> {
     let input = input.trim();
     if input.is_empty() || input.len() > 4096 || input.chars().any(char::is_control) {
         return Err("Enter a web address or a search up to 4,096 bytes.".into());
@@ -477,14 +474,14 @@ fn destination(input: &str, search: bool, allow_local: bool) -> Result<Url, Stri
         };
         return Url::parse(&input)
             .ok()
-            .filter(|url| public_url(url) || (allow_local && local_url(url)))
-            .ok_or_else(|| address_error(allow_local).into());
+            .filter(|url| public_url(url) || (any_address && web_url(url)))
+            .ok_or_else(|| address_error(any_address).into());
     }
-    if allow_local
+    if any_address
         && !input.chars().any(char::is_whitespace)
         // aislop-ignore-next-line ai-slop/hardcoded-url -- HTTP is the default scheme for scheme-less local addresses, not a deployment URL.
         && let Ok(url) = Url::parse(&format!("http://{input}"))
-        && local_url(&url)
+        && (local_url(&url) || url.port().is_some())
     {
         return Ok(url);
     }
@@ -492,7 +489,7 @@ fn destination(input: &str, search: bool, allow_local: bool) -> Result<Url, Stri
     if !input.chars().any(char::is_whitespace)
         && (host.contains('.') || host.eq_ignore_ascii_case("localhost"))
     {
-        return destination(&format!("https://{input}"), false, allow_local);
+        return destination(&format!("https://{input}"), false, any_address);
     }
     if !host.is_empty()
         && input[host.len()..].starts_with(':')
@@ -500,7 +497,7 @@ fn destination(input: &str, search: bool, allow_local: bool) -> Result<Url, Stri
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     {
-        return Err(address_error(allow_local).into());
+        return Err(address_error(any_address).into());
     }
     Ok(search_url(input))
 }
@@ -527,27 +524,28 @@ fn web_host(url: &Url) -> Option<&str> {
 }
 
 #[cfg(any(windows, test))]
-fn address_error(allow_local: bool) -> &'static str {
-    if allow_local {
-        "Enter an HTTP or HTTPS address without sign-in details."
+fn address_error(any_address: bool) -> &'static str {
+    if any_address {
+        "Enter an HTTP or HTTPS address."
     } else {
         "Only public HTTP and HTTPS addresses can be opened."
     }
 }
 
 #[cfg(any(windows, test))]
+fn web_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+/// A non-public address typed without a scheme, which opens over HTTP: localhost, an IP or a
+/// dotted internal name. A single word stays a search.
+#[cfg(any(windows, test))]
 fn local_url(url: &Url) -> bool {
     let Some(host) = web_host(url) else {
         return false;
     };
-    if host.trim_end_matches('.') == "localhost" {
-        return true;
-    }
-    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
-        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
-        Err(_) => false,
-    }
+    let host = host.trim_end_matches('.');
+    !public_url(url) && (host == "localhost" || host.contains(['.', ':']))
 }
 
 #[cfg(any(windows, test))]
@@ -596,26 +594,27 @@ mod tests {
     use super::{destination, local_url};
 
     #[test]
-    fn local_development_and_router_addresses_are_for_manual_tabs_only() {
+    fn browser_tabs_open_local_addresses_that_research_refuses() {
         for input in [
             "localhost:3000",
             "192.168.178.1",
             "127.0.0.1:8080",
             "[::1]:8000",
+            "169.254.169.254",
+            "devbox:8080",
         ] {
             let url = destination(input, false, true).unwrap();
-            assert!(local_url(&url), "{input}");
-            assert_eq!(url.scheme(), "http");
+            assert_eq!(url.scheme(), "http", "{input}");
             assert!(destination(url.as_str(), false, false).is_err(), "{input}");
         }
-        // Keep link-local metadata and the app's reserved hostname out of both modes.
-        for input in [
-            "http://169.254.169.254",
-            "http://ipc.localhost",
-            "http://user@localhost",
-        ] {
-            assert!(destination(input, false, true).is_err(), "{input}");
+        for input in ["http://ipc.localhost", "http://user@localhost"] {
+            assert!(destination(input, false, true).is_ok(), "{input}");
         }
+        assert!(local_url(&destination("router.lan", false, true).unwrap()));
+        assert_eq!(
+            destination("devbox", false, true).unwrap().host_str(),
+            Some("duckduckgo.com")
+        );
     }
 
     #[test]

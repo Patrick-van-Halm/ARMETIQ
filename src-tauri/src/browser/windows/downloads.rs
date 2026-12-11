@@ -1,6 +1,6 @@
 //! Shows downloads the browser can display (documents, images, media, text); cancels every other download.
 
-use super::super::public_url;
+use super::super::{public_url, web_url};
 use super::Session;
 use std::{
     cell::Cell,
@@ -55,17 +55,17 @@ fn preview_dir() -> PathBuf {
     std::env::temp_dir().join("armetiq-browser-previews")
 }
 
-/// Pages a browser may show: public sites; the user's browser also shows blobs from them and its previews.
+/// Pages a browser may show: research shows public HTTPS sites; other tabs show any web page, its blobs and previews.
 pub(super) fn viewable(url: &Url, research: bool) -> bool {
     if research {
         return public_url(url) && url.scheme() == "https";
     }
     match url.scheme() {
-        "blob" => Url::parse(url.path()).is_ok_and(|inner| public_url(&inner)),
+        "blob" => Url::parse(url.path()).is_ok_and(|inner| web_url(&inner)),
         "file" => url
             .to_file_path()
             .is_ok_and(|path| path.parent() == Some(preview_dir().as_path())),
-        _ => public_url(url),
+        _ => web_url(url),
     }
 }
 
@@ -268,10 +268,8 @@ mod tests {
         );
         let blob = Url::parse("blob:https://a.example/0b6e").unwrap();
         assert!(viewable(&blob, false) && !viewable(&blob, true));
-        assert!(!viewable(
-            &Url::parse("blob:http://127.0.0.1/0b6e").unwrap(),
-            false
-        ));
+        let local = Url::parse("blob:http://127.0.0.1/0b6e").unwrap();
+        assert!(viewable(&local, false) && !viewable(&local, true));
         assert!(!viewable(
             &Url::parse("file:///C:/Windows/win.ini").unwrap(),
             false

@@ -5,7 +5,7 @@
 // Remote processes started by the host are channels; so are tunnels, which remote programs
 // open through a Unix socket to reach Windows (the credential vault and local MCP servers).
 /* global rest -- the loader in remote_server/connection.rs passes the remaining input */
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { randomBytes, timingSafeEqual } = require("node:crypto");
 const { chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } = require("node:fs");
 const net = require("node:net");
@@ -14,6 +14,24 @@ const { dirname, join } = require("node:path");
 
 // Processes started here must run as themselves, not as Bun.
 delete process.env.BUN_BE_BUN;
+
+// `wsl --exec` and SSH commands skip the user's interactive shell setup (most .bashrc files return
+// early when not interactive), so tools from nvm, conda and the like are missing.
+// Adopt the environment an interactive login shell builds, as a terminal would.
+function loadShellEnvironment() {
+  const mark = randomBytes(8).toString("hex");
+  const { stdout } = spawnSync(process.env.SHELL || "/bin/sh", ["-lic", `printf %s ${mark}; env -0; printf %s ${mark}`], {
+    stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 10_000, maxBuffer: 4 * 1024 * 1024,
+  });
+  const parts = stdout?.split(mark);
+  if (parts?.length !== 3) return;
+  const keep = new Set(["HOME", "PWD", "OLDPWD", "SHLVL", "_"]);
+  for (const entry of parts[1].split("\0")) {
+    const split = entry.indexOf("=");
+    if (split > 0 && !keep.has(entry.slice(0, split))) process.env[entry.slice(0, split)] = entry.slice(split + 1);
+  }
+}
+loadShellEnvironment();
 const base = join(homedir(), ".armetiq-server");
 // ARMETIQ supplies the engine's settings, skills and keys. The remote user's own Pi setup
 // stays separate, and its package checks would otherwise delay every engine start.

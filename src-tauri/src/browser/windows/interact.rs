@@ -322,7 +322,7 @@ pub(in crate::browser) async fn run(
     );
     // A click can open a link in a new tab, which then becomes the agent's tab.
     let (count, list) = on_main(window.clone(), |_| {
-        Ok((tabs::list(true).len(), tabs::describe()))
+        Ok((tabs::list().len(), tabs::describe()))
     })
     .await?;
     if count > 1 {

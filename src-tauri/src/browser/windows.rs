@@ -6,8 +6,7 @@ pub(super) mod interact;
 pub(super) mod tabs;
 
 use super::{
-    Bounds, BrowserState, EmulatedViewport, History, Page, SearchResult, View, local_url,
-    public_url,
+    Bounds, BrowserState, EmulatedViewport, History, Page, SearchResult, View, public_url,
 };
 use serde::Deserialize;
 use std::{
@@ -57,14 +56,13 @@ struct Session {
     user_agent: RefCell<Option<String>>,
     viewport: Cell<Option<EmulatedViewport>>,
     research: bool,
-    local: bool,
     dedicated: bool,
     lock_owner: RefCell<Option<String>>,
 }
 
 impl Session {
     fn viewable(&self, url: &Url) -> bool {
-        downloads::viewable(url, self.research) || (self.local && local_url(url))
+        downloads::viewable(url, self.research)
     }
 
     fn require_user_input(&self) -> Result<(), String> {
@@ -87,7 +85,7 @@ impl Session {
         let active = tabs::ACTIVE.get() == self.id;
         let tab = tabs::tab_info(self, &snapshot, active, tabs::AGENT.get() == self.id);
         let _ = self.app.emit_to("main", "browser-tab", tab);
-        if !self.local && tabs::agent_id() == self.id {
+        if tabs::agent_id() == self.id {
             let _ = self
                 .app
                 .emit_to("main", "agent-browser-state", snapshot.clone());
@@ -209,7 +207,7 @@ pub fn navigate(
         return tabs::open(window, Some(url), new_tab).map(drop);
     }
     if RESEARCH.with_borrow(Option::is_none) {
-        let browser = Browser::new(window, proxy, 0, false, false)?;
+        let browser = Browser::new(window, proxy, 0, false)?;
         RESEARCH.with_borrow_mut(|slot| *slot = Some(browser));
     }
     with_view(View::Research, |view, _| {
@@ -377,7 +375,6 @@ impl Browser {
         window: &WebviewWindow,
         proxy: Option<u16>,
         id: u32,
-        local: bool,
         dedicated: bool,
     ) -> Result<Self, String> {
         let research = proxy.is_some();
@@ -394,12 +391,7 @@ impl Browser {
         let data = if research {
             data.join("research-browser")
         } else {
-            data.join(if local {
-                "local-browser-profiles"
-            } else {
-                "browser-profiles"
-            })
-            .join(tabs::profile_dir())
+            data.join("browser-profiles").join(tabs::profile_dir())
         };
         let mut context = wry::WebContext::new(Some(data));
         // A raw child has no Tauri IPC, command permissions, host objects or application storage.
@@ -428,7 +420,6 @@ impl Browser {
             user_agent: RefCell::default(),
             viewport: Cell::default(),
             research,
-            local,
             dedicated,
             lock_owner: RefCell::default(),
         });
@@ -456,7 +447,7 @@ impl Browser {
                     .map_err(browser_error)?;
                 research_restrictions(&core).map_err(browser_error)?;
             }
-            register_restrictions(&core, research, local, id, window.app_handle())
+            register_restrictions(&core, research, id, window.app_handle())
                 .map_err(browser_error)?;
             register_status_events(&core, &session).map_err(browser_error)?;
             downloads::register(&core, &session).map_err(browser_error)?;
@@ -472,7 +463,6 @@ impl Browser {
 unsafe fn register_restrictions(
     core: &ICoreWebView2,
     research: bool,
-    local: bool,
     opener: u32,
     app: &tauri::AppHandle,
 ) -> windows_core::Result<()> {
@@ -491,7 +481,7 @@ unsafe fn register_restrictions(
                     let target = Url::parse(&uri).ok().filter(|url| {
                         !research
                             && url.scheme() != "file"
-                            && (downloads::viewable(url, false) || (local && local_url(url)))
+                            && downloads::viewable(url, false)
                             && (user.as_bool() || url.scheme() == "blob")
                     });
                     // A blob belongs to its page, so it stays in this tab; other links open a new tab.
@@ -614,7 +604,7 @@ unsafe fn register_status_events(
                         state.error = None;
                     } else {
                         state.error = Some(
-                            "This page tried to open a non-public or unsupported address.".into(),
+                            "This page tried to open an unsupported address.".into(),
                         );
                     }
                 });

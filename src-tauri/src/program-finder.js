@@ -1,15 +1,20 @@
 import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
+import { release } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { inside } from "./lsp-roots.js";
 
 const windows = process.platform === "win32";
 const binary = (name) => windows ? `${name}.exe` : name;
+// WSL appends Windows PATH entries under /mnt/<drive>. Their shims (npm, npx) run Windows programs
+// that cannot handle Linux paths; Windows npm overflows its stack on \\wsl.localhost folders.
+const wslInterop = process.platform === "linux" && /microsoft/i.test(release());
+const windowsMount = (dir) => wslInterop && /^\/mnt\/[a-z](\/|$)/i.test(dir);
 
 // Finds programs on PATH. Programs or npm shims supplied by the selected workspace are never used.
 export function programFinder(cwd, path = process.env.PATH ?? "") {
   const root = realpathSync(cwd);
   const directories = path.split(delimiter).map((dir) => dir.replace(/^"|"$/g, ""))
-    .filter((dir) => isAbsolute(dir) && !inside(cwd, dir));
+    .filter((dir) => isAbsolute(dir) && !windowsMount(dir) && !inside(cwd, dir));
   function outsideWorkspace(file, mode, directory = false) {
     try {
       if (!file || !isAbsolute(file) || inside(cwd, file)) return undefined;

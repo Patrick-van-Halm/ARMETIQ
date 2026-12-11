@@ -10,6 +10,7 @@ use tauri::State;
 use crate::{Host, run_blocking, workspace::Workspace};
 
 mod git_changes;
+pub mod media;
 mod mutations;
 
 const PREVIEW_LIMIT: u64 = 512 * 1024;
@@ -31,6 +32,9 @@ pub struct FilePreview {
     truncated: bool,
     /// The whole file is valid UTF-8 text at a path that supports saving.
     editable: bool,
+    /// The MIME type of an image, audio, video or PDF the webview can show.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media: Option<&'static str>,
 }
 
 /// Resolves a workspace-relative path and refuses anything outside the root.
@@ -94,6 +98,15 @@ fn local_entries(dir: &Path) -> Result<Vec<Entry>, String> {
 
 fn preview(root: &Path, relative: &str) -> Result<FilePreview, String> {
     let (bytes, size) = read_prefix(root, relative, PREVIEW_LIMIT)?;
+    if let Some(mime) = media::mime(&bytes).filter(|_| size <= media::LIMIT) {
+        return Ok(FilePreview {
+            text: None,
+            size,
+            truncated: false,
+            editable: false,
+            media: Some(mime),
+        });
+    }
     let mut preview = text_preview(bytes, size);
     preview.editable = preview.editable && mutations::save_target(root, relative).is_ok();
     Ok(preview)
@@ -148,6 +161,7 @@ fn text_preview(bytes: Vec<u8>, size: u64) -> FilePreview {
         text: (!binary).then(|| String::from_utf8_lossy(&bytes).into_owned()),
         size,
         truncated,
+        media: None,
     }
 }
 
@@ -317,6 +331,11 @@ fn paths_stay_inside_the_workspace() {
         Some("hello")
     );
     assert!(preview(fixture.path(), "bin.dat").unwrap().text.is_none());
+    fs::write(fixture.path().join("a.gif"), b"GIF89a\x01\0").unwrap();
+    assert_eq!(
+        preview(fixture.path(), "a.gif").unwrap().media,
+        Some("image/gif")
+    );
     assert!(preview(fixture.path(), "src").is_err());
     assert!(list(fixture.path(), "..").is_err());
     assert!(list(fixture.path(), "src/../..").is_err());
