@@ -53,13 +53,19 @@ impl Trust {
 
     pub(super) fn lock(&self) -> Result<File, String> {
         let lock = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.app_file.with_extension("lock"))
             .map_err(|_| TRUST_ERROR)?;
-        lock.try_lock()
-            .map_err(|_| "Another SSH request is checking host keys. Try again in a moment.")?;
+        // Only requests allowed to add a host key need exclusive access.
+        let result = if self.allow_new {
+            lock.try_lock()
+        } else {
+            lock.try_lock_shared()
+        };
+        result.map_err(|_| "Another SSH request is checking host keys. Try again in a moment.")?;
         match fs::symlink_metadata(&self.app_file) {
             Ok(metadata) if metadata.is_file() => (),
             Err(error) if error.kind() == ErrorKind::NotFound => (),
@@ -156,4 +162,27 @@ fn host_entries(file: &Path, host: &str) -> Result<String, String> {
         return Err(TRUST_ERROR.into());
     }
     String::from_utf8(result.stdout).map_err(|_| TRUST_ERROR.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_readers_share_the_lock_but_enrollment_is_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let browse = Trust::open(dir.path(), false).unwrap();
+        let enroll = Trust::open(dir.path(), true).unwrap();
+
+        let first = browse.lock().unwrap();
+        let second = browse.lock().unwrap();
+        assert!(enroll.lock().is_err());
+        drop((first, second));
+
+        let enrollment = enroll.lock().unwrap();
+        assert!(browse.lock().is_err());
+        assert!(enroll.lock().is_err());
+        drop(enrollment);
+        assert!(browse.lock().is_ok());
+    }
 }
