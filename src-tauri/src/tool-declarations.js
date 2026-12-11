@@ -5,10 +5,11 @@
 const ruleParts = [
   ["code", "code for supported language symbols"], [null, "grep for text and regex"], [null, "find for globs"], [null, "ls for directory entries"],
   [null, "read for file contents (pattern for matching blocks of one known file)"], ["project_info", "project_info for languages, scripts and the test command"],
-  ["git", "git for repository status, diffs and history"], ["check", "check for test, lint or build verification"],
+  ["git", "git for repository status, diffs and history"], ["check", "check for configured test, lint or build commands; do not guess a checker"],
 ];
 export const readRule = (active = []) => `Choose by evidence: ${ruleParts.filter(([tool]) => !tool || active.includes(tool)).map(([, part]) => part).join(", ")}, bash for running programs when you need their output. Never list, search or view files through the shell. Reuse search results; refine the scope or pattern if more evidence is needed.`;
-export const scopeRule = "Change only what the task needs: fix the cause in the fewest files, and leave unrelated code, tests and formatting alone.";
+export const scopeRule = "Read the affected code first. Before every change, stop at the first option that fully solves the task: skip unnecessary work; reuse code in the project; use the standard library; use a native platform feature; use an installed dependency; use one clear line; otherwise write the minimum that works. Fix the cause and leave unrelated code, tests and formatting alone. Preserve validation, security and accessibility.";
+export const testRule = "Test to verify that the requested behavior works and stays working, never to raise a coverage metric. Stop at the first sufficient option: skip tests for behavior outside the codebase or not maintained by the project (test our integration, not the dependency); skip new tests for straightforward, low-risk changes; run an existing test if it catches the relevant failure; extend an existing case if it can catch that failure with a small change; otherwise add the smallest focused test for the at-risk behavior. Honor explicit test requests and always run required checks.";
 // Each model turn resends the whole context, so fewer turns cost fewer tokens and less time.
 export const turnRule = "Work in few turns: gather everything you need in one batch, make all edits in one call or script, run the check once, then reply.";
 

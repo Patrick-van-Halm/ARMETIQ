@@ -7,7 +7,7 @@ import {
 import { AcpConnection } from "./acp-connection.js";
 import { AcpSession } from "./acp-session.js";
 import { AcpToolServer } from "./acp-tool-server.js";
-import { fingerprint, firstPrompt, promptContent, toolResult } from "./acp-transcript.js";
+import { advertiseTools, fingerprint, firstPrompt, promptContent, toolResult } from "./acp-transcript.js";
 import { applyTurnUsage, tokenCount } from "./acp-usage.js";
 
 const stopReasons = { end_turn: "stop", max_tokens: "length", max_turn_requests: "stop", cancelled: "aborted" };
@@ -17,8 +17,10 @@ const stopReasons = { end_turn: "stop", max_tokens: "length", max_turn_requests:
 //
 // `agent` describes one agent:
 //   launch(signal)            resolves to { command, args, env }; may wait for an install
+//   stale()                   optional: true when the running agent must restart, such as for a new token
 //   sessionMeta(request)      extra `_meta` for session/new
 //   configure(connection, sessionId, request)  optional setup after session/new
+//   toolCallName(name)        optional provider-facing tool name for instructions and replay
 //   checkAvailability(request)  optional local check before opening or prompting a session
 //   usageNotice(text)         optional recognizer for a standalone quota banner
 //   promptError(error, request, notice)  optional normalization of a terminal prompt error
@@ -28,13 +30,20 @@ export function createAcpProvider(agent) {
   const state = { connection: null, starting: null, session: null, signature: "", seen: [], busy: false };
 
   async function connect(signal) {
+    if (state.connection && !state.connection.closed && agent.stale?.()) {
+      state.session?.close();
+      state.session = null;
+      state.connection.close();
+    }
     if (state.connection && !state.connection.closed) return state.connection;
     state.starting ??= (async () => {
       await toolServer.start();
+      signal?.throwIfAborted();
       const { command, args, env } = await agent.launch(signal);
+      signal?.throwIfAborted();
       const connection = new AcpConnection({ command, args, env, cwd: process.cwd() });
       try {
-        const info = await connection.initialize();
+        const info = await connection.duringStartup(signal, () => connection.initialize());
         if (!info?.agentCapabilities?.mcpCapabilities?.http) {
           throw new Error(`${agent.name} can't use ARMETIQ's tools. Update it and try again.`);
         }
@@ -50,22 +59,27 @@ export function createAcpProvider(agent) {
 
   async function open(request, messages, signal) {
     const connection = await connect(signal);
+    signal?.throwIfAborted();
     const session = new AcpSession({ connection, tools: request.tools, toolServer });
-    const takesSystemPrompt = Boolean(connection.info.agentCapabilities?.sessionCapabilities?.systemPrompt);
+    const capabilities = connection.info.agentCapabilities;
+    const takesSystemPrompt = Boolean(capabilities?.sessionCapabilities?.systemPrompt);
+    const system = advertiseTools(request.system, request.tools, agent.toolCallName);
     try {
-      await session.open({
-        cwd: process.cwd(),
-        ...(takesSystemPrompt && request.system
-          ? { systemPrompt: { mode: "override", content: [{ type: "text", text: request.system }] } }
-          : {}),
-        _meta: agent.sessionMeta?.(request),
+      await connection.duringStartup(signal, async () => {
+        await session.open({
+          cwd: process.cwd(),
+          ...(takesSystemPrompt && system
+            ? { systemPrompt: { mode: "override", content: [{ type: "text", text: system }] } }
+            : {}),
+          _meta: agent.sessionMeta?.(request),
+        });
+        await agent.configure?.(connection, session.sessionId, request);
       });
-      await agent.configure?.(connection, session.sessionId, request);
     } catch (error) {
       session.close();
       throw error;
     }
-    session.prompt(firstPrompt(messages, takesSystemPrompt ? "" : request.system));
+    session.prompt(firstPrompt(messages, takesSystemPrompt ? "" : system, capabilities?.promptCapabilities?.image, agent.toolCallName));
     return session;
   }
 
@@ -76,7 +90,8 @@ export function createAcpProvider(agent) {
     const added = messages.slice(state.seen.length);
     const results = new Set(added.filter((message) => message.role === "toolResult").map((message) => message.toolCallId));
     const users = added.filter((message) => message.role === "user");
-    const continues = current && !current.closed && state.signature === signature && added.length > 0 &&
+    const continues = current && !current.closed && !current.connection.closed && !agent.stale?.() &&
+      state.signature === signature && added.length > 0 &&
       state.seen.every((entry, index) => entry === fingerprint(messages[index] ?? {})) &&
       users.length + results.size === added.length && current.answers(results) &&
       // A new prompt can only start once the agent's turn has ended.
@@ -85,7 +100,8 @@ export function createAcpProvider(agent) {
       for (const message of added) {
         if (message.role === "toolResult") current.answer(message.toolCallId, toolResult(message));
       }
-      if (users.length) current.prompt(users.flatMap((message) => promptContent(message.content)));
+      const acceptsImages = current.connection.info.agentCapabilities?.promptCapabilities?.image;
+      if (users.length) current.prompt(users.flatMap((message) => promptContent(message.content, acceptsImages)));
       return { session: current, shared: true };
     }
     current?.close();

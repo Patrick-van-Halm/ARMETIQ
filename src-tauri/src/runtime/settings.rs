@@ -17,6 +17,7 @@ pub struct SettingsSession {
     pub(super) stdin: Arc<Mutex<Option<crate::remote_server::EngineStdin>>>,
     pub(super) connection: Arc<Mutex<Connection>>,
     pub(super) speed: Arc<tempfile::TempDir>,
+    pub(super) remote_extension_dir: Option<String>,
     pub(super) speed_file: PathBuf,
 }
 
@@ -33,9 +34,20 @@ impl SettingsSession {
 
     fn check_extension(&self, file: &str, names: &[&str]) -> Result<(), String> {
         let list = self.request(json!({"type": "get_commands"}))?;
-        let expected = self.speed.path().join(file).canonicalize();
-        let Ok(expected) = expected else {
-            return Err("The required ARMETIQ extension is unavailable.".into());
+        let remote_path = self
+            .remote_extension_dir
+            .as_ref()
+            .map(|dir| format!("{dir}/{file}"));
+        let local_path = if remote_path.is_none() {
+            Some(
+                self.speed
+                    .path()
+                    .join(file)
+                    .canonicalize()
+                    .map_err(|_| "The required ARMETIQ extension is unavailable.")?,
+            )
+        } else {
+            None
         };
         let commands = list["commands"]
             .as_array()
@@ -45,9 +57,13 @@ impl SettingsSession {
                 string(command, "name") == *name
                     && string(command, "source") == "extension"
                     && command["sourceInfo"]["path"].as_str().is_some_and(|path| {
-                        std::path::Path::new(path)
-                            .canonicalize()
-                            .is_ok_and(|path| path == expected)
+                        if let Some(expected) = &remote_path {
+                            path == expected
+                        } else {
+                            Path::new(path)
+                                .canonicalize()
+                                .is_ok_and(|path| Some(&path) == local_path.as_ref())
+                        }
                     })
             })
         }) {
@@ -115,6 +131,34 @@ impl SettingsSession {
             .ok()
             .and_then(|models| serde_json::from_value(models).ok())
             .unwrap_or_default()
+    }
+
+    /// Asks the engine to read every connected provider's usage again; readings arrive as events.
+    pub fn refresh_usage(&self) -> Result<(), String> {
+        self.check_extension("provider-usage.js", &["armetiq-usage"])?;
+        self.request_with_id(
+            |id| json!({"type": "prompt", "message": format!("/armetiq-usage {id}")}),
+        )?;
+        Ok(())
+    }
+
+    /// Spends one banked usage reset and returns `{ ok, message }`.
+    pub fn redeem_usage_reset(&self, provider: &str, credit: &str) -> Result<Value, String> {
+        // Both become slash-command arguments, so keep each to one plain token.
+        let plain = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 256
+                && value
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'))
+        };
+        if !plain(provider) || !plain(credit) {
+            return Err("Invalid usage reset.".into());
+        }
+        self.check_extension("provider-usage.js", &["armetiq-usage-reset"])?;
+        self.request_with_id(|id| {
+            json!({"type": "prompt", "message": format!("/armetiq-usage-reset {id} {provider} {credit}")})
+        })
     }
 
     pub fn apply_context_limit(&self) -> Result<(), String> {

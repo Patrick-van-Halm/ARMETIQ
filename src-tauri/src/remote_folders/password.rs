@@ -6,7 +6,6 @@ use russh::{ChannelMsg, Disconnect, client, keys::PublicKeyOrCertificate};
 use std::{process::Output, sync::Arc, time::Duration};
 
 const UNKNOWN: &str = "The SSH command outcome is unknown.";
-const LIST_ERROR: &str = "Could not list this SSH folder. Check the path and permissions.";
 
 #[derive(Debug)]
 struct ConnectError(String);
@@ -61,6 +60,7 @@ pub(super) fn list(
     password: &str,
     command: &str,
     trust: Trust,
+    failure: &str,
 ) -> Result<Vec<u8>, String> {
     let output = run(
         host,
@@ -72,7 +72,7 @@ pub(super) fn list(
         Duration::from_secs(12),
     )?;
     if !output.status.success() {
-        return Err(LIST_ERROR.into());
+        return Err(failure.into());
     }
     Ok(output.stdout)
 }

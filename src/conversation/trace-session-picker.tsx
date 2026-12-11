@@ -14,6 +14,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "../components/ui/popover";
+import { RevealLabel } from "../components/ui/reveal-label";
 import { ago, type SessionTrace } from "./trace-runs";
 
 const allValue = "__all__";
@@ -150,13 +151,14 @@ export function TraceSessionPicker({
           variant="ghost"
           size="icon-sm"
           aria-label="Show all sessions"
-          title="Show all sessions"
+          className="group/reveal relative hover:z-10 focus-visible:z-10"
           onClick={() => {
             onSelect("");
             document.getElementById(id)?.focus();
           }}
         >
-          <X aria-hidden="true" />
+          <RevealLabel className="pr-9">Show all sessions</RevealLabel>
+          <X aria-hidden="true" className="relative" />
         </Button>
       )}
     </div>

@@ -1,9 +1,11 @@
+import { cn } from "cn";
 import type {
   SubagentEntry,
   SubagentRun,
   ToolActivity,
 } from "../engine/pi-events";
 import { Markdown } from "./lazy-markdown";
+import { SubagentGroup } from "./subagent-group";
 import { ToolGroup } from "./tool-calls";
 
 type Exchange = {
@@ -16,6 +18,7 @@ type Exchange = {
 type Part =
   | { kind: "text"; role: string; text: string }
   | { kind: "tools"; items: ToolActivity[] }
+  | { kind: "subagents"; items: ToolActivity[] }
   | Exchange;
 /** A call still waiting for its result. */
 type Open = { id: string | undefined; settle: (entry: SubagentEntry) => void };
@@ -60,7 +63,7 @@ function toParts(transcript: SubagentEntry[], running: boolean): Part[] {
     return Boolean(match);
   };
   transcript.forEach((entry, index) => {
-    const { role, text, id, nested } = entry;
+    const { role, text, id, nested, subagent } = entry;
     if (role === "tool") {
       const space = text.indexOf(" ");
       const name = space < 0 ? text : text.slice(0, space);
@@ -91,6 +94,7 @@ function toParts(transcript: SubagentEntry[], running: boolean): Part[] {
         status: !running && status === "Running" ? "Interrupted" : status,
         startedAt: nested?.startedAt,
         durationMs: nested?.durationMs,
+        ...(subagent && { subagent }),
       };
       if (nested) {
         const parent = calls.get(nested.parentId);
@@ -100,9 +104,11 @@ function toParts(transcript: SubagentEntry[], running: boolean): Part[] {
       }
       if (id) calls.set(id, call);
       if (nested) return;
+      // A stack lead's subagents show apart from its tool calls, as in the main conversation.
+      const kind = name === "subagent" ? "subagents" : "tools";
       const last = parts.at(-1);
-      if (last?.kind === "tools") last.items.push(call);
-      else parts.push({ kind: "tools", items: [call] });
+      if (last?.kind === kind) last.items.push(call);
+      else parts.push({ kind, items: [call] });
       open.push({
         id,
         settle: (result) => {
@@ -152,21 +158,29 @@ function ExchangeView({ part, running }: { part: Exchange; running: boolean }) {
 export function SubagentTranscript({
   run,
   running,
+  scroll = true,
 }: {
   run: SubagentRun;
   running: boolean;
+  /** Off when a scrolling parent already bounds the height. */
+  scroll?: boolean;
 }) {
   const parts = toParts(run.transcript, running);
   return (
     <ol
       aria-label="Subagent transcript"
-      className="max-h-[70vh] space-y-3 overflow-auto border-l border-border pl-3"
+      className={cn(
+        "space-y-3 border-l border-border pl-3",
+        scroll && "max-h-[70vh] overflow-auto",
+      )}
     >
       {parts.map((part, index) => (
         // biome-ignore lint/suspicious/noArrayIndexKey: entries are append-only and have no ID
         <li key={index} className="min-w-0">
           {part.kind === "tools" ? (
             <ToolGroup items={part.items} />
+          ) : part.kind === "subagents" ? (
+            <SubagentGroup items={part.items} nested />
           ) : part.kind === "exchange" ? (
             <ExchangeView part={part} running={running} />
           ) : (

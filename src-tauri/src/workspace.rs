@@ -70,7 +70,7 @@ pub fn open_checkout(root: &Path, main_root: &Path) -> Result<Workspace, String>
     if !root.is_absolute() || !main_root.is_absolute() {
         return Err("Checkout paths must be absolute.".into());
     }
-    let workspace = resolve(root, false)?;
+    let workspace = resolve(root, MissingRepo::Reject)?;
     if workspace.root != root || workspace.main_root != main_root {
         return Err("The checkout no longer belongs to the same workspace.".into());
     }
@@ -113,7 +113,7 @@ pub fn create_worktree(
     if branch.len() > 255 {
         return Err("Enter a branch name of at most 255 bytes, including the prefix.".into());
     }
-    check_new_branch(&workspace.root, &branch)?;
+    check_new_branch(&workspace.root, &branch, None)?;
     let args = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
     let output = git(&workspace.root, &args)?;
     let commit = if output.status.success() {
@@ -170,7 +170,7 @@ fn new_local_worktree(directory: &Path, name: &str) -> Result<String, String> {
         .map_err(|_| "The worktree path is not UTF-8.".into())
 }
 
-fn check_new_branch(root: &Path, name: &str) -> Result<(), String> {
+fn check_new_branch(root: &Path, name: &str, renamed: Option<&str>) -> Result<(), String> {
     let checked = checked_git(root, &["check-ref-format", "--branch", name])?;
     if git_line(&checked.stdout)? != name.as_bytes() {
         return Err("Enter a branch name, not a Git shortcut.".into());
@@ -180,7 +180,10 @@ fn check_new_branch(root: &Path, name: &str) -> Result<(), String> {
     if worktrees.stdout.split(|&byte| byte == 0).any(|field| {
         field
             .strip_prefix(b"branch refs/heads/")
-            .is_some_and(|branch| branch.eq_ignore_ascii_case(name.as_bytes()))
+            .is_some_and(|branch| {
+                renamed.map(str::as_bytes) != Some(branch)
+                    && branch.eq_ignore_ascii_case(name.as_bytes())
+            })
     }) {
         return Err(format!(
             "The branch {name} is already used by another checkout."
@@ -204,8 +207,22 @@ pub fn rename_worktree(
         return Err("Enter a branch name between 1 and 255 bytes.".into());
     }
     if name != branch {
-        check_new_branch(root, name)?;
-        checked_git(root, &["branch", "-m", "--", branch, name])?;
+        check_new_branch(root, name, Some(branch))?;
+        if name.eq_ignore_ascii_case(branch) {
+            // On case-insensitive filesystems, the source ref also appears at the destination.
+            let temp = format!("armetiq-rename-{}", uuid::Uuid::new_v4().simple());
+            checked_git(root, &["branch", "-m", "--", branch, &temp])?;
+            if let Err(error) = checked_git(root, &["branch", "-m", "--", &temp, name]) {
+                return match checked_git(root, &["branch", "-m", "--", &temp, branch]) {
+                    Ok(_) => Err(error),
+                    Err(restore) => Err(format!(
+                        "{error}\nCould not restore the original branch name from {temp}: {restore}"
+                    )),
+                };
+            }
+        } else {
+            checked_git(root, &["branch", "-m", "--", branch, name])?;
+        }
     }
     Ok(name.to_owned())
 }
@@ -249,7 +266,13 @@ pub fn remove_worktree(
     }
     // A detached checkout is safe to remove only when its commit is kept by a branch or tag.
     let unreachable = || -> Result<bool, String> {
-        let refs = ["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)"];
+        let refs = [
+            "for-each-ref",
+            "--contains",
+            "HEAD",
+            "--count=1",
+            "--format=%(refname)",
+        ];
         Ok(checked_git(root, &refs)?.stdout.is_empty())
     };
     if registered.branch.is_none() && (action == WorktreeAction::Cleanup || unreachable()?) {
@@ -358,13 +381,31 @@ pub fn list_checkouts(workspace: &Workspace, directory: &Path) -> Result<Vec<Che
     Ok(checkouts)
 }
 
-pub fn open(path: &Path) -> Result<Workspace, String> {
-    resolve(path, true)
+/// The error for a folder outside any Git repository when the user has not agreed to initialize one.
+pub const NOT_GIT_REPOSITORY: &str = "This folder isn't a Git repository yet.";
+
+/// What to do when a folder is not inside any Git repository.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MissingRepo {
+    Init,
+    Ask,
+    Reject,
 }
 
-fn resolve(path: &Path, allow_init: bool) -> Result<Workspace, String> {
+pub fn open(path: &Path, init_git: bool) -> Result<Workspace, String> {
+    resolve(
+        path,
+        if init_git {
+            MissingRepo::Init
+        } else {
+            MissingRepo::Ask
+        },
+    )
+}
+
+fn resolve(path: &Path, missing: MissingRepo) -> Result<Workspace, String> {
     if crate::remote_server::ssh_location(path).is_some() {
-        return crate::remote_server::resolve_ssh(path, allow_init);
+        return crate::remote_server::resolve_ssh(path, missing);
     }
     let selected_path = canonical_directory(path)?;
     let probe = ["rev-parse", "--is-inside-work-tree"];
@@ -374,11 +415,15 @@ fn resolve(path: &Path, allow_init: bool) -> Result<Workspace, String> {
         && discovery.stderr
             == b"fatal: not a git repository (or any of the parent directories): .git\n";
     if initialized {
-        if !allow_init {
-            return Err(format!(
-                "Checkout is no longer a Git worktree: {}",
-                path.display()
-            ));
+        match missing {
+            MissingRepo::Init => {}
+            MissingRepo::Ask => return Err(NOT_GIT_REPOSITORY.into()),
+            MissingRepo::Reject => {
+                return Err(format!(
+                    "Checkout is no longer a Git worktree: {}",
+                    path.display()
+                ));
+            }
         }
         reject_skipped_metadata(&selected_path, None)?;
         checked_git(&selected_path, &["init", "--quiet", "--template="])?;
@@ -411,34 +456,37 @@ fn resolve(path: &Path, allow_init: bool) -> Result<Workspace, String> {
         root.clone()
     };
 
-    let args = ["symbolic-ref", "--quiet", "HEAD"];
-    let head = git(&root, &args)?;
-    let branch = if head.status.success() {
-        let name = git_line(&head.stdout)?
-            .strip_prefix(b"refs/heads/")
-            .filter(|name| !name.is_empty())
-            .ok_or("Git HEAD does not point to a local branch.")?;
-        Some(
-            std::str::from_utf8(name)
-                .map_err(|_| "Git branch name is not UTF-8.")?
-                .into(),
-        )
-    } else if head.status.code() == Some(1) && head.stdout.is_empty() && head.stderr.is_empty() {
-        None // Detached HEAD. An unborn branch still has a symbolic HEAD.
-    } else {
-        return Err(git_error(&args, &head));
-    };
-
     Ok(Workspace {
+        branch: head_branch(&root)?,
         selected_path,
         root,
         main_root,
-        branch,
         initialized,
         linked,
         stack_name: None,
         stack_repos: Vec::new(),
     })
+}
+
+/// The checkout's current local branch, or `None` for a detached HEAD.
+pub(crate) fn head_branch(root: &Path) -> Result<Option<String>, String> {
+    let args = ["symbolic-ref", "--quiet", "HEAD"];
+    let head = git(root, &args)?;
+    if head.status.success() {
+        let name = git_line(&head.stdout)?
+            .strip_prefix(b"refs/heads/")
+            .filter(|name| !name.is_empty())
+            .ok_or("Git HEAD does not point to a local branch.")?;
+        Ok(Some(
+            std::str::from_utf8(name)
+                .map_err(|_| "Git branch name is not UTF-8.")?
+                .into(),
+        ))
+    } else if head.status.code() == Some(1) && head.stdout.is_empty() && head.stderr.is_empty() {
+        Ok(None) // Detached HEAD. An unborn branch still has a symbolic HEAD.
+    } else {
+        Err(git_error(&args, &head))
+    }
 }
 
 fn canonical_directory(path: &Path) -> Result<PathBuf, String> {
@@ -498,7 +546,7 @@ fn directory_from_git(bytes: &[u8]) -> Result<PathBuf, String> {
     canonical_directory(path)
 }
 
-fn git_directory(path: &Path, option: &str) -> Result<PathBuf, String> {
+pub(crate) fn git_directory(path: &Path, option: &str) -> Result<PathBuf, String> {
     let output = checked_git(path, &["rev-parse", "--path-format=absolute", option])?;
     directory_from_git(git_line(&output.stdout)?)
 }
@@ -555,7 +603,7 @@ fn main_worktree(root: &Path, common_dir: &Path) -> Result<PathBuf, String> {
     Ok(main_root)
 }
 
-fn git(path: &Path, args: &[&str]) -> Result<Output, String> {
+pub(crate) fn git(path: &Path, args: &[&str]) -> Result<Output, String> {
     if crate::remote_server::ssh_location(path).is_some() {
         return crate::remote_server::ssh_git(path, args);
     }
@@ -673,7 +721,7 @@ pub fn find_paths(root: &Path, query: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn checked_git(path: &Path, args: &[&str]) -> Result<Output, String> {
+pub(crate) fn checked_git(path: &Path, args: &[&str]) -> Result<Output, String> {
     let output = git(path, args)?;
     if output.status.success() {
         Ok(output)
@@ -700,7 +748,9 @@ mod tests {
     fn path_search_lists_nested_folders_once_and_respects_git_ignores() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
-        open(root).unwrap();
+        assert_eq!(open(root, false).unwrap_err(), NOT_GIT_REPOSITORY);
+        assert!(!root.join(".git").exists());
+        open(root, true).unwrap();
         fs::create_dir_all(root.join("src/my folder")).unwrap();
         fs::create_dir(root.join("ignored")).unwrap();
         fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
@@ -738,7 +788,7 @@ mod tests {
         let main = fixture.path().join("main");
         let directory = fixture.path().join("worktrees");
         fs::create_dir(&main).unwrap();
-        let workspace = open(&main).unwrap();
+        let workspace = open(&main, true).unwrap();
         checked_git(
             &main,
             &[
@@ -759,7 +809,7 @@ mod tests {
         create_worktree(&workspace, &directory, "docs", "", "team/").unwrap();
         create_worktree(&workspace, &directory, "", "", "team/").unwrap();
 
-        let branch_at = |folder: &str| open(&directory.join(folder)).unwrap().branch.unwrap();
+        let branch_at = |folder: &str| open(&directory.join(folder), true).unwrap().branch.unwrap();
         assert_eq!(branch_at("login"), "team/fix/auth");
         assert_eq!(branch_at("docs"), "team/docs");
         let generated = fs::read_dir(&directory)
@@ -770,6 +820,9 @@ mod tests {
         assert_eq!(branch_at(&generated), format!("team/{generated}"));
         assert!(create_worktree(&workspace, &directory, "other", "fix/auth", "team/").is_err());
         assert!(!directory.join("other").exists());
+        let login = canonical_directory(&directory.join("login")).unwrap();
+        rename_worktree(&workspace, &login, "team/fix/auth", "team/fix/Auth").unwrap();
+        assert_eq!(branch_at("login"), "team/fix/Auth");
     }
 
     #[test]
@@ -778,7 +831,7 @@ mod tests {
         let data = fixture.path().join("app-data");
         let main = fixture.path().join("main");
         fs::create_dir(&main).unwrap();
-        let main_workspace = open(&main).unwrap();
+        let main_workspace = open(&main, true).unwrap();
         checked_git(
             &main,
             &[
@@ -798,7 +851,7 @@ mod tests {
         checked_git(&main, &["worktree", "add", "--detach", "linked"]).unwrap();
         assert!(restore(&data).unwrap().is_none());
         remember(&data, &main_workspace, Some("previous-session")).unwrap();
-        remember(&data, &open(&linked).unwrap(), Some("selected-session")).unwrap();
+        remember(&data, &open(&linked, true).unwrap(), Some("selected-session")).unwrap();
 
         let (restored, session_id) = restore(&data).unwrap().unwrap();
         assert_eq!(session_id.as_deref(), Some("selected-session"));
@@ -834,23 +887,35 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let main = fixture.path().join("main");
         fs::create_dir(&main).unwrap();
-        let workspace = open(&main).unwrap();
+        let workspace = open(&main, true).unwrap();
         let commit = |root: &Path| {
             let args = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
-            let args = [&args[..], &["commit", "--allow-empty", "--no-gpg-sign", "-m", "x"]].concat();
+            let args = [
+                &args[..],
+                &["commit", "--allow-empty", "--no-gpg-sign", "-m", "x"],
+            ]
+            .concat();
             checked_git(root, &args).unwrap();
         };
         commit(&main);
         let managed = fixture.path().join("managed");
         for name in ["kept", "lost"] {
             let path = fixture.path().join(name);
-            checked_git(&main, &["worktree", "add", "--detach", path.to_str().unwrap()]).unwrap();
+            checked_git(
+                &main,
+                &["worktree", "add", "--detach", path.to_str().unwrap()],
+            )
+            .unwrap();
         }
         commit(&fixture.path().join("lost"));
 
         let checkouts = list_checkouts(&workspace, &managed).unwrap();
         assert_eq!(checkouts.len(), 3);
-        assert!(checkouts[1..].iter().all(|c| c.worktree_action == Some(WorktreeAction::Delete)));
+        assert!(
+            checkouts[1..]
+                .iter()
+                .all(|c| c.worktree_action == Some(WorktreeAction::Delete))
+        );
         let remove = |name: &str| {
             let root = canonical_directory(&fixture.path().join(name)).unwrap();
             remove_worktree(&workspace, &managed, &root, WorktreeAction::Delete, false)

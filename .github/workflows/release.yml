@@ -26,7 +26,7 @@ jobs:
       - name: Check out release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ env.TAG }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -63,5 +63,6 @@ jobs:
         run: |
           $installers = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter '*-setup.exe' -File
           if (-not $installers) { throw 'Built NSIS installer not found.' }
-          gh release upload $env:TAG $installers.FullName --clobber
+          # Fail on duplicate asset names rather than deleting the existing installer.
+          gh release upload $env:TAG $installers.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

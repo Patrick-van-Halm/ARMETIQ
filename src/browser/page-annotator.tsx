@@ -1,19 +1,35 @@
-import { Trash2, X } from "lucide-react";
+import {
+  ArrowUpRight,
+  Circle,
+  MapPin,
+  Pencil,
+  Square,
+  Trash2,
+  X,
+} from "lucide-react";
 import { type PointerEvent, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { ExtendingText } from "@/components/ui/extending-text";
+import { RevealLabel } from "@/components/ui/reveal-label";
 import { Textarea } from "@/components/ui/textarea";
-import type { BrowserCapture, InspectBox } from "./browser-client";
+import { isDialogOpen } from "@/lib/modal";
+import {
+  type DrawPoint,
+  type DrawTool,
+  drawingPath,
+  type MarkDrawing,
+  makeDrawing,
+} from "./annotation-drawing";
+import type { BrowserCapture } from "./browser-client";
 import { MARK_COLOR, type PageAnnotations } from "./page-annotations";
 
-const PIN = 16;
-type Point = { x: number; y: number };
-
-const boxFrom = (a: Point, b: Point) => ({
-  x: Math.min(a.x, b.x),
-  y: Math.min(a.y, b.y),
-  width: Math.abs(a.x - b.x),
-  height: Math.abs(a.y - b.y),
-});
+const tools = [
+  { id: "pin", key: "1", label: "Pin", Icon: MapPin },
+  { id: "rectangle", key: "2", label: "Rectangle", Icon: Square },
+  { id: "ellipse", key: "3", label: "Ellipse", Icon: Circle },
+  { id: "arrow", key: "4", label: "Arrow", Icon: ArrowUpRight },
+  { id: "pen", key: "5", label: "Freehand", Icon: Pencil },
+] satisfies { id: DrawTool; key: string; label: string; Icon: typeof MapPin }[];
 
 function Badge({ label }: { label: string }) {
   return (
@@ -48,72 +64,89 @@ function useFitScale(shot: BrowserCapture) {
   return { frame, scale };
 }
 
-/** The frozen page: drag to mark an area, or click to drop a pin. Boxes are in page pixels. */
+/** Draw in page pixels, independent of how much the screenshot is scaled. */
 function MarkSurface({
   shot,
   scale,
-  boxes,
+  annotations,
+  tool,
   onMark,
 }: {
   shot: BrowserCapture;
   scale: number;
-  boxes: InspectBox[];
-  onMark: (box: InspectBox) => void;
+  annotations: PageAnnotations["annotations"];
+  tool: DrawTool;
+  onMark: (drawing: MarkDrawing) => void;
 }) {
-  const surface = useRef<HTMLDivElement>(null);
-  const start = useRef<Point | null>(null);
-  const [draft, setDraft] = useState<InspectBox | null>(null);
-  const at = (event: PointerEvent<HTMLElement>) => {
-    const rect = surface.current?.getBoundingClientRect();
+  const gesture = useRef<{
+    pointerId: number;
+    tool: DrawTool;
+    points: DrawPoint[];
+  } | null>(null);
+  const [draft, setDraft] = useState<MarkDrawing | null>(null);
+
+  function at(event: PointerEvent<HTMLDivElement>): DrawPoint {
+    const rect = event.currentTarget.getBoundingClientRect();
     const clamp = (value: number, max: number) =>
       Math.min(Math.max(value, 0), max);
     return {
-      x: clamp((event.clientX - (rect?.left ?? 0)) / scale, shot.width),
-      y: clamp((event.clientY - (rect?.top ?? 0)) / scale, shot.height),
+      x: clamp((event.clientX - rect.left) / scale, shot.width),
+      y: clamp((event.clientY - rect.top) / scale, shot.height),
     };
-  };
-  const cancel = () => {
-    start.current = null;
+  }
+
+  function cancel() {
+    gesture.current = null;
     setDraft(null);
-  };
-  const shown = [
-    ...boxes.map((box, index) => ({ key: index, box, label: index + 1 })),
-    ...(draft ? [{ key: -1, box: draft, label: 0 }] : []),
-  ];
+  }
+
+  function update(event: PointerEvent<HTMLDivElement>) {
+    const active = gesture.current;
+    if (active?.pointerId !== event.pointerId) return null;
+    const point = at(event);
+    const first = active.points[0];
+    if (!first) return null;
+    if (active.tool === "pen") {
+      const last = active.points.at(-1);
+      if (last && Math.hypot(point.x - last.x, point.y - last.y) >= 1) {
+        // Keep long strokes bounded while keeping their whole path.
+        const points =
+          active.points.length >= 512
+            ? active.points.filter((_, index) => index % 2 === 0)
+            : active.points;
+        active.points = [...points, point];
+      }
+    } else {
+      active.points = [first, point];
+    }
+    return makeDrawing(active.tool, active.points, shot);
+  }
 
   return (
     <div
-      ref={surface}
       role="img"
-      aria-label={`Screenshot of ${shot.title || shot.url} with ${boxes.length} marks`}
+      aria-label={`Screenshot of ${shot.title || shot.url} with ${annotations.length} marks`}
       className="relative cursor-crosshair touch-none select-none"
       style={{ width: shot.width * scale, height: shot.height * scale }}
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        if (event.button !== 0 || gesture.current || scale <= 0) return;
         event.currentTarget.setPointerCapture(event.pointerId);
-        start.current = at(event);
-        setDraft({ ...start.current, width: 0, height: 0 });
+        const points = [at(event)];
+        gesture.current = { pointerId: event.pointerId, tool, points };
+        setDraft(makeDrawing(tool, points, shot));
       }}
       onPointerMove={(event) => {
-        if (start.current) setDraft(boxFrom(start.current, at(event)));
+        const drawing = update(event);
+        if (drawing) setDraft(drawing);
       }}
       onPointerUp={(event) => {
-        const from = start.current;
+        const drawing = update(event);
+        if (!drawing) return;
         cancel();
-        if (!from) return;
-        const box = boxFrom(from, at(event));
-        onMark(
-          box.width < 6 && box.height < 6
-            ? {
-                x: Math.max(0, from.x - PIN / 2),
-                y: Math.max(0, from.y - PIN / 2),
-                width: PIN,
-                height: PIN,
-              }
-            : box,
-        );
+        onMark(drawing);
       }}
       onPointerCancel={cancel}
+      onLostPointerCapture={cancel}
     >
       <img
         src={shot.image}
@@ -123,26 +156,39 @@ function MarkSurface({
         height={shot.height * scale}
         className="pointer-events-none block max-w-none"
       />
-      {shown.map(({ key, box, label }) => (
-        <div
-          key={key}
+      <svg
+        aria-hidden="true"
+        viewBox={`0 0 ${shot.width} ${shot.height}`}
+        className="pointer-events-none absolute inset-0 size-full"
+        fill="none"
+        stroke={MARK_COLOR}
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        {annotations.map(({ id, drawing }) => (
+          <path
+            key={id}
+            d={drawingPath(drawing)}
+            vectorEffect="non-scaling-stroke"
+          />
+        ))}
+        {draft && (
+          <path d={drawingPath(draft)} vectorEffect="non-scaling-stroke" />
+        )}
+      </svg>
+      {annotations.map(({ id, drawing: { box } }, index) => (
+        <span
+          key={id}
           aria-hidden="true"
-          className="pointer-events-none absolute border-2"
+          className="pointer-events-none absolute"
           style={{
-            left: box.x * scale,
-            top: box.y * scale,
-            width: box.width * scale,
-            height: box.height * scale,
-            borderColor: MARK_COLOR,
-            backgroundColor: `${MARK_COLOR}1a`,
+            left: Math.max(0, Math.min(box.x * scale, shot.width * scale - 24)),
+            top: Math.max(0, box.y * scale - 20),
           }}
         >
-          {label > 0 && (
-            <span className="absolute -top-5 -left-0.5">
-              <Badge label={String(label)} />
-            </span>
-          )}
-        </div>
+          <Badge label={String(index + 1)} />
+        </span>
       ))}
     </div>
   );
@@ -188,33 +234,30 @@ function MarkList({
       <ol className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
         {!annotations.length && (
           <li className="text-xs text-muted-foreground">
-            Drag on the page to mark an area, or click to drop a pin. Each mark
-            gets a number you can refer to in your message.
+            Choose a drawing tool, then mark the screenshot. Send your marks
+            from the chat composer.
           </li>
         )}
         {annotations.map(({ id, note, element }, index) => (
           <li key={id} className="space-y-1.5">
             <div className="flex items-center gap-2 text-xs">
               <Badge label={String(index + 1)} />
-              <span
-                className="min-w-0 flex-1 truncate font-mono text-muted-foreground"
-                title={element?.selector}
-              >
+              <ExtendingText className="flex-1 font-mono text-muted-foreground">
                 {element === undefined
                   ? "Finding element…"
                   : element
                     ? `<${element.tag}> ${element.selector}`
                     : "No element found"}
-              </span>
+              </ExtendingText>
               <Button
                 size="icon-sm"
                 variant="ghost"
-                className="size-6"
+                className="group/reveal relative size-6 hover:z-10 focus-visible:z-10"
                 aria-label={`Remove mark ${index + 1}`}
-                title="Remove mark"
                 onClick={() => marks.remove(id)}
               >
-                <X aria-hidden="true" />
+                <RevealLabel className="pr-8">Remove mark</RevealLabel>
+                <X aria-hidden="true" className="relative" />
               </Button>
             </div>
             <Textarea
@@ -248,21 +291,70 @@ function Annotator({
   shot: BrowserCapture;
 }) {
   const [focusId, setFocusId] = useState<number | null>(null);
+  const [tool, setTool] = useState<DrawTool>("rectangle");
   const { frame, scale } = useFitScale(shot);
+  useEffect(() => {
+    function choose(event: KeyboardEvent) {
+      if (
+        event.defaultPrevented ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        isDialogOpen() ||
+        (event.target instanceof HTMLElement &&
+          event.target.closest("input, textarea, select, [contenteditable]"))
+      )
+        return;
+      const choice = tools.find(({ key }) => key === event.key);
+      if (choice) {
+        event.preventDefault();
+        setTool(choice.id);
+      }
+    }
+    window.addEventListener("keydown", choose);
+    return () => window.removeEventListener("keydown", choose);
+  }, []);
   return (
-    <div className="absolute inset-0 flex bg-background @max-3xl:flex-col">
-      <div
-        ref={frame}
-        className="grid min-h-0 min-w-0 flex-1 place-items-center overflow-hidden bg-muted/30"
+    <div className="absolute inset-0 flex flex-col bg-background">
+      <fieldset
+        aria-label="Drawing tools"
+        className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1"
       >
-        <MarkSurface
-          shot={shot}
-          scale={scale}
-          boxes={marks.annotations.map(({ box }) => box)}
-          onMark={(box) => setFocusId(marks.add(box))}
-        />
+        {tools.map(({ id, key, label, Icon }) => (
+          <Button
+            key={id}
+            size="icon-sm"
+            type="button"
+            variant={tool === id ? "secondary" : "ghost"}
+            aria-label={label}
+            aria-pressed={tool === id}
+            aria-keyshortcuts={key}
+            title={`${label} (${key})`}
+            onClick={() => setTool(id)}
+          >
+            <Icon aria-hidden="true" />
+          </Button>
+        ))}
+        <span className="px-1 text-xs text-muted-foreground">
+          {tools.find(({ id }) => id === tool)?.label}
+        </span>
+      </fieldset>
+      <div className="flex min-h-0 flex-1 @max-3xl:flex-col">
+        <div
+          ref={frame}
+          className="grid min-h-0 min-w-0 flex-1 place-items-center overflow-hidden bg-muted/30"
+        >
+          <MarkSurface
+            shot={shot}
+            scale={scale}
+            annotations={marks.annotations}
+            tool={tool}
+            onMark={(drawing) => setFocusId(marks.add(drawing))}
+          />
+        </div>
+        <MarkList marks={marks} focusId={focusId} />
       </div>
-      <MarkList marks={marks} focusId={focusId} />
     </div>
   );
 }

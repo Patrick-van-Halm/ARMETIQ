@@ -7,7 +7,9 @@ use portable_pty::CommandBuilder;
 
 use super::task::Task;
 use crate::remote_folders::{program, quote};
-use crate::remote_server::{ssh_location, ssh_read_file, ssh_terminal, wsl_location};
+use crate::remote_server::{
+    ssh_location, ssh_read_file, ssh_terminal, ssh_workspace::quote_login_shell, wsl_location,
+};
 
 /// The program a task runs, as an argument list; `None` opens the user's shell.
 fn task_argv(task: Option<&Task>, folder: &str) -> Option<Vec<String>> {
@@ -22,6 +24,14 @@ fn task_argv(task: Option<&Task>, folder: &str) -> Option<Vec<String>> {
     }
 }
 
+fn shell_exec(argv: &[String]) -> String {
+    let args = argv
+        .iter()
+        .map(|arg| quote_login_shell(arg))
+        .collect::<Vec<_>>();
+    format!("exec {}", args.join(" "))
+}
+
 /// The terminal command for a WSL or SSH folder, or `None` for a local folder.
 pub(super) fn command(cwd: &str, task: Option<&Task>) -> Result<Option<CommandBuilder>, String> {
     let root = Path::new(cwd);
@@ -29,8 +39,15 @@ pub(super) fn command(cwd: &str, task: Option<&Task>) -> Result<Option<CommandBu
         let mut wsl = CommandBuilder::new(program("wsl.exe")?.get_program());
         wsl.args(["--distribution", &distro, "--cd", &path]);
         if let Some(argv) = task_argv(task, &path) {
-            wsl.arg("--exec");
-            wsl.args(argv);
+            // WSL's direct exec skips shell setup, including nvm's PATH changes.
+            wsl.args([
+                "--exec",
+                "sh",
+                "-c",
+                "exec \"${SHELL:-/bin/sh}\" -lic \"$1\"",
+                "armetiq",
+                &shell_exec(&argv),
+            ]);
         }
         wsl
     } else if let Some((_, path)) = ssh_location(root) {
@@ -38,13 +55,7 @@ pub(super) fn command(cwd: &str, task: Option<&Task>) -> Result<Option<CommandBu
         let line = match task_argv(task, &path) {
             Some(argv) => format!(
                 "exec \"${{SHELL:-/bin/sh}}\" -lic {}",
-                quote(&format!(
-                    "exec {}",
-                    argv.iter()
-                        .map(|arg| quote(arg))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ))
+                quote(&shell_exec(&argv))
             ),
             None => "exec \"${SHELL:-/bin/sh}\" -l".into(),
         };

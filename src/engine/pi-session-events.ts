@@ -15,6 +15,12 @@ import {
   recoverPrompt,
   type SessionView,
 } from "./pi-workspace-state";
+import { applyRecall, combineSteers, steerParts } from "./steer-recall";
+import {
+  applySubagentNotice,
+  readSubagentReport,
+  subagentNotice,
+} from "./subagent-events";
 
 function finishRun(state: SessionView): SessionView {
   const text = streamText(state.blocks);
@@ -36,14 +42,18 @@ function finishRun(state: SessionView): SessionView {
     stopping: false,
     replyError: null,
     dialogs: [],
+    subagents: state.subagents.filter(({ status }) => status === "Running"),
   };
 }
 
-/** Undelivered steers go back to the front of the queue so nothing is lost. */
+/** Undelivered steers go back to the front of the queue so nothing is lost; Send now merges them. */
 function returnSteers(state: SessionView): SessionView {
-  return state.steered.length
-    ? { ...state, steered: [], queue: [...state.steered, ...state.queue] }
-    : state;
+  const [first] = state.steered;
+  if (!first) return state;
+  const steers = state.sendNow
+    ? [combineSteers(state.steered, first.id)]
+    : state.steered.flatMap(steerParts);
+  return { ...state, steered: [], queue: [...steers, ...state.queue] };
 }
 
 /** Pi delivers steers in order; prefer an exact text match in case an extension reorders. */
@@ -68,6 +78,9 @@ export function failSteer(state: SessionView, detail: unknown): SessionView {
   return {
     ...state,
     steeringId: null,
+    queue: state.queue.flatMap((item) =>
+      item.id === state.steeringId ? steerParts(item) : [item],
+    ),
     error: `Could not steer: ${errorText(detail, "The message is still queued.")}`,
   };
 }
@@ -76,6 +89,7 @@ export function failStop(state: SessionView, detail: unknown): SessionView {
   return {
     ...state,
     stopping: false,
+    sendNow: false,
     error: `Could not stop run: ${errorText(detail, "Try stopping the run again.")}`,
   };
 }
@@ -162,6 +176,8 @@ export function applyEvent(
       session: { ...state.session, connected: false },
       steeringId: null,
       steered: [],
+      recall: null,
+      sendNow: false,
       modelSettings: null,
       modelSettingsError: null,
       providerAuth: null,
@@ -169,7 +185,7 @@ export function applyEvent(
         ? { message: "Provider sign-in interrupted.", urgent: false }
         : state.notice,
       ...recovered,
-      queue: [...state.steered, ...recovered.queue],
+      queue: [...state.steered.flatMap(steerParts), ...recovered.queue],
       error: errorText(
         event.message,
         "The Pi engine disconnected. Reopen the session to continue.",
@@ -249,6 +265,15 @@ export function applyEvent(
     if (
       event.method === "notify" &&
       typeof event.message === "string" &&
+      event.message.startsWith(subagentNotice)
+    )
+      return {
+        ...state,
+        subagents: applySubagentNotice(state.subagents, event.message),
+      };
+    if (
+      event.method === "notify" &&
+      typeof event.message === "string" &&
       event.message
     ) {
       return {
@@ -298,6 +323,17 @@ export function applyEvent(
       steered: item && !handled ? [...state.steered, item] : state.steered,
     };
   }
+  const recalled = applyRecall(state, event);
+  if (recalled) return recalled;
+  // Reports reach Pi as boundary entries, or as custom messages when sent between runs.
+  const report =
+    event.type === "entry_appended"
+      ? readSubagentReport(event.entry)
+      : event.type === "message_end" && record(event.message)?.role === "custom"
+        ? readSubagentReport(event.message)
+        : undefined;
+  if (report && state.session?.connected)
+    return { ...state, items: [...state.items, report] };
   if (!state.run) return state;
   const settings = state.modelSettings;
   const fallbackAuthor =
@@ -409,6 +445,7 @@ export function applyEvent(
     case "agent_settled":
       return {
         ...finishRun(returnSteers(state)),
+        sendNow: false,
         unread:
           state.unread ||
           (!viewing && Boolean(streamText(state.blocks).trim())),
@@ -416,7 +453,7 @@ export function applyEvent(
         notice:
           state.run.loop && (event.aborted === true || state.run.loop.cancelled)
             ? { message: "Loop stopped.", urgent: false, loop: true }
-            : event.aborted === true
+            : event.aborted === true && !state.sendNow
               ? { message: "Run cancelled.", urgent: false }
               : state.notice,
       };

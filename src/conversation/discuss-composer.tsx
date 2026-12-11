@@ -1,7 +1,15 @@
 import { MessageSquareText } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { OptionSelect } from "@/components/option-select";
+import { ExtendingText } from "../components/ui/extending-text";
 import type { ChatImage } from "../engine/chat-image";
+import { canChangeSession } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
 import type { GraphContextItem } from "../workspace/code-graph/graph-context";
 import { ConversationComposer } from "./conversation-composer";
@@ -14,13 +22,18 @@ export type DiscussContext = {
   source: string;
   items: GraphContextItem[];
   images: ChatImage[];
+  /** A screenshot for the current marks is still being prepared. */
+  imagePending?: boolean;
   /** How to select, shown while nothing is selected. */
   hint: string;
 };
 
 const NEW_SESSION = "new";
 
-function withContext(draft: string, { source, items }: DiscussContext) {
+export function formatDiscussContext(
+  draft: string,
+  { source, items }: Pick<DiscussContext, "source" | "items">,
+) {
   if (!items.length) return draft;
   const list = items
     .map(
@@ -71,27 +84,59 @@ export function DiscussComposer({
   context: DiscussContext;
   onSent: () => void;
 }) {
-  const [choice, setChoice] = useState(NEW_SESSION);
+  const [pending, setPending] = useState(true);
+  const [newProcess, setNewProcess] = useState<string>();
   const latest = useRef(pi);
   const origin = useRef(pi.state.session?.id);
+  const destination = useRef<Promise<string | undefined>>(null);
+  const managedProcess = useRef<string>(undefined);
   const sent = useRef(false);
   useEffect(() => {
     latest.current = pi;
   });
+  const choose = useCallback((choice: string) => {
+    const { newSession, startSession } = latest.current;
+    setPending(true);
+    const request =
+      choice === NEW_SESSION ? newSession() : startSession(choice);
+    destination.current = request;
+    void request.then((processId) => {
+      if (processId) managedProcess.current = processId;
+      if (destination.current !== request) return;
+      if (processId && choice === NEW_SESSION) setNewProcess(processId);
+      setPending(false);
+    });
+  }, []);
   useEffect(() => {
-    const { state, newSession, startSession } = latest.current;
-    if (choice === NEW_SESSION) void newSession();
-    else if (state.session?.id !== choice) void startSession(choice);
-  }, [choice]);
-  useEffect(
-    () => () => {
-      const { state, startSession } = latest.current;
+    // aislop-ignore-next-line react/set-state-in-effect -- starts the pane's session once on mount
+    choose(NEW_SESSION);
+    return () => {
+      const request = destination.current;
+      destination.current = null;
+      // aislop-ignore-next-line react-hooks/exhaustive-deps -- the latest request and origin are wanted at close time
       const back = origin.current;
-      if (!sent.current && back && state.session?.id !== back)
-        void startSession(back);
-    },
-    [],
-  );
+      if (sent.current || !back || !request) return;
+      void request.then(() => {
+        const { readState, startSession } = latest.current;
+        const active = readState().session;
+        if (
+          active &&
+          active.processId === managedProcess.current &&
+          active.id !== back
+        )
+          void startSession(back);
+      });
+    };
+  }, [choose]);
+
+  const active = pi.state.session;
+  const choice =
+    active && active.processId === newProcess
+      ? NEW_SESSION
+      : (active?.id ?? "");
+  const options = sessionOptions(pi);
+  if (choice && !options.some(({ value }) => value === choice))
+    options.push({ value: choice, label: "Current session" });
 
   const { items } = context;
   const summary = items.length
@@ -103,18 +148,15 @@ export function DiscussComposer({
         <OptionSelect
           size="sm"
           label="Send to session"
-          title="Send to session"
           className="h-7 w-auto max-w-64 text-xs"
           value={choice}
-          options={sessionOptions(pi)}
-          onValueChange={setChoice}
+          options={options}
+          disabled={pending || !canChangeSession(pi.state)}
+          onValueChange={choose}
         />
-        <p
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground"
-          title={summary}
-        >
+        <p className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground">
           <MessageSquareText aria-hidden="true" className="size-3.5 shrink-0" />
-          <span className="truncate">{summary}</span>
+          <ExtendingText>{summary}</ExtendingText>
         </p>
       </div>
       <ConversationComposer
@@ -123,8 +165,10 @@ export function DiscussComposer({
         emptyConversation={false}
         connectButton={connectButton}
         attach={{
-          text: (draft) => withContext(draft, context),
+          text: (draft) => formatDiscussContext(draft, context),
           images: context.images,
+          imagePending: context.imagePending === true,
+          blocked: pending,
           onSent: () => {
             sent.current = true;
             onSent();

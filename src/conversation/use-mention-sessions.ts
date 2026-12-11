@@ -10,23 +10,23 @@ export type MentionSession = {
   root: string;
   mainRoot: string;
   lastUserMessageAt: number | null;
+  stackName: string | null;
 };
 
 type Loaded = { key: string; sessions: MentionSession[]; error?: string };
 
 /**
  * Saved sessions across known workspaces, most recent user message first.
- * Reloads when the checkouts or `reload` change; `null` when mentions are unavailable.
+ * Reloads when the checkouts or `reload` change.
  */
 export function useMentionSessions(
-  checkouts: MentionCheckout[] | null,
+  checkouts: MentionCheckout[],
   reload: unknown,
 ) {
-  const key = checkouts ? JSON.stringify(checkouts) : null;
+  const key = JSON.stringify(checkouts);
   const [loaded, setLoaded] = useState<Loaded>();
   // biome-ignore lint/correctness/useExhaustiveDependencies: `reload` only triggers a fresh list.
   useEffect(() => {
-    if (!key) return;
     let current = true;
     // Callers build a fresh array each render, so the serialized `key` is what's sent.
     const checkouts: unknown = JSON.parse(key);
@@ -43,15 +43,14 @@ export function useMentionSessions(
       current = false;
     };
   }, [key, reload]);
-  if (!key) return null;
   // Keep the previous list while a reload runs so chips don't flicker.
   return loaded;
 }
 
 /** The workspace pill shown with a session: folder name, marked WSL or SSH when remote. */
-export function workspacePill({ root, mainRoot }: MentionSession) {
+export function workspacePill({ root, mainRoot, stackName }: MentionSession) {
   const remote = remoteFolder(mainRoot);
-  const name = folderName(displayPath(mainRoot));
+  const name = stackName ?? folderName(displayPath(mainRoot));
   return {
     label: remote ? `${name} · ${remote.kind.toUpperCase()}` : name,
     title: `Workspace: ${displayPath(root)}`,

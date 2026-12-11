@@ -22,7 +22,7 @@ function Duration({ text }: { text: string }) {
   );
 }
 
-function RunningDuration({ startedAt }: { startedAt: number }) {
+export function RunningDuration({ startedAt }: { startedAt: number }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);

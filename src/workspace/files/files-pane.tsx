@@ -1,12 +1,13 @@
 import { RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { RevealLabel } from "@/components/ui/reveal-label";
 import type { FileChange } from "./file-actions";
 import { FileTree } from "./file-tree";
+import type { FileDiff } from "./git-changes";
 
 /** Side pane with the workspace file tree; the open file shows in the chat area. */
 export function FilesPane({
-  sessionId,
-  processId,
+  workspaceRoot,
   openFile,
   onOpenFile,
   readOnly,
@@ -14,9 +15,12 @@ export function FilesPane({
   refresh,
   onRefresh,
   onClose,
+  changes,
+  stack,
 }: {
-  sessionId: string;
-  processId: string;
+  changes: FileDiff[];
+  stack: boolean;
+  workspaceRoot: string;
   openFile: string | null;
   onOpenFile: (path: string) => void;
   readOnly: boolean;
@@ -35,32 +39,38 @@ export function FilesPane({
         <Button
           size="icon-sm"
           variant="ghost"
-          className="ml-auto"
+          className="group/reveal relative hover:z-10 focus-visible:z-10 ml-auto"
           aria-label="Refresh files"
-          title="Refresh files"
           onClick={onRefresh}
         >
-          <RefreshCw aria-hidden="true" />
+          <RevealLabel className="pr-9">Refresh files</RevealLabel>
+          <RefreshCw aria-hidden="true" className="relative" />
         </Button>
         <Button
           size="icon-sm"
           variant="ghost"
           aria-label="Close files"
-          title="Close (Ctrl+E)"
+          aria-keyshortcuts="Control+E"
           onClick={onClose}
+          className="group/reveal relative hover:z-10 focus-visible:z-10"
         >
-          <X aria-hidden="true" />
+          <RevealLabel className="pr-9">
+            Close files{" "}
+            <span className="font-normal text-muted-foreground">Ctrl+E</span>
+          </RevealLabel>
+          <X aria-hidden="true" className="relative" />
         </Button>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         <FileTree
-          sessionId={sessionId}
-          processId={processId}
+          workspaceRoot={workspaceRoot}
           refresh={refresh}
           openFile={openFile}
           onOpenFile={onOpenFile}
           readOnly={readOnly}
           onChange={onChange}
+          changes={changes}
+          stack={stack}
         />
       </div>
     </aside>

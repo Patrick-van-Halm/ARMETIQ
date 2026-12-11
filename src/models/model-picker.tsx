@@ -10,11 +10,13 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command";
+import { HoverCard } from "@/components/ui/hover-card";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { RevealLabel } from "@/components/ui/reveal-label";
 import {
   type ModelChoice,
   modelKey,
@@ -25,12 +27,14 @@ import {
 
 // cmdk needs a non-empty value for the automatic row.
 const automaticValue = "__automatic__";
+const agentValue = (id: string) => `__agent__${id}`;
 
 /** A searchable model list grouped by provider, with favorites first. */
 export function ModelPicker({
   id,
   models,
   value,
+  agents,
   nameOf,
   automaticLabel,
   label = "Model",
@@ -44,6 +48,11 @@ export function ModelPicker({
   models: ModelChoice[];
   /** The chosen model's key, or "" for the automatic choice or none. */
   value: string;
+  agents?: {
+    options: { id: string; name: string }[];
+    activeId: string | null;
+    onSelect: (id: string) => void;
+  };
   nameOf: (provider: string) => string;
   /** Adds a first row, with key "", for a choice that follows another setting. */
   automaticLabel?: string;
@@ -61,7 +70,13 @@ export function ModelPicker({
   const [active, setActive] = useState("");
 
   const selected = models.find((model) => modelKey(model) === value);
-  const shown = selected?.name ?? automaticLabel ?? label;
+  const selectedAgent = agents?.options.find(
+    ({ id }) => id === agents.activeId,
+  );
+  const hasAgents = Boolean(agents?.options.length);
+  const choosingLabel = hasAgents ? "Model or agent" : label;
+  const shown =
+    selectedAgent?.name ?? selected?.name ?? automaticLabel ?? label;
   const ordered = orderModels(models, nameOf);
   const favored = ordered.filter((model) =>
     favorites.includes(modelKey(model)),
@@ -78,87 +93,105 @@ export function ModelPicker({
     setOpen(next);
     setQuery("");
     // Start on the current choice, as a native select does.
-    setActive(value || (automaticLabel ? automaticValue : ""));
+    setActive(
+      selectedAgent
+        ? agentValue(selectedAgent.id)
+        : value || (automaticLabel ? automaticValue : ""),
+    );
   }
 
   function choose(model: ModelChoice | null) {
     setOpen(false);
-    if ((model ? modelKey(model) : "") !== value) onChange(model);
+    if (agents?.activeId || (model ? modelKey(model) : "") !== value)
+      onChange(model);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.key.toLowerCase() !== "d" || !event.ctrlKey) return;
     event.preventDefault();
-    if (active && active !== automaticValue) toggleFavoriteModel(active);
+    if (models.some((model) => modelKey(model) === active))
+      toggleFavoriteModel(active);
   }
 
   const item = (model: ModelChoice, favorite: boolean) => {
     const key = modelKey(model);
     return (
-      <CommandItem
+      <HoverCard
         key={key}
-        value={key}
-        keywords={[model.name, model.id, nameOf(model.provider)]}
-        data-checked={key === value}
-        title={`${nameOf(model.provider)} · ${model.name}`}
-        className="group/model"
-        onSelect={() => choose(model)}
+        content={`${nameOf(model.provider)} · ${model.name}`}
       >
-        <span className="min-w-0 flex-1 truncate">
-          {model.name}
-          {favorite && <span className="sr-only"> (favorite)</span>}
-        </span>
-        {favorite && (
-          <span className="shrink-0 truncate text-xs text-muted-foreground">
-            {nameOf(model.provider)}
-          </span>
-        )}
-        {/* Keyboard users toggle this with Ctrl+D on the highlighted row. */}
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-hidden="true"
-          title={`${favorite ? "Remove from" : "Add to"} favorites (Ctrl+D)`}
-          className={cn(
-            "pointer-events-auto flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-background/60",
-            favorite
-              ? "text-warning"
-              : "text-muted-foreground opacity-0 group-data-selected/model:opacity-100 hover:text-foreground",
-          )}
-          onPointerDown={(event) => event.preventDefault()}
-          onClick={(event) => {
-            event.stopPropagation();
-            toggleFavoriteModel(key);
-          }}
+        <CommandItem
+          value={key}
+          keywords={[model.name, model.id, nameOf(model.provider)]}
+          data-checked={!agents?.activeId && key === value}
+          className="group/model"
+          onSelect={() => choose(model)}
         >
-          <Star className={cn("size-3.5", favorite && "fill-current")} />
-        </button>
-      </CommandItem>
+          <span className="min-w-0 flex-1 truncate">
+            {model.name}
+            {favorite && <span className="sr-only"> (favorite)</span>}
+          </span>
+          {favorite && (
+            <span className="shrink-0 truncate text-xs text-muted-foreground">
+              {nameOf(model.provider)}
+            </span>
+          )}
+          {/* Keyboard users toggle this with Ctrl+D on the highlighted row. */}
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-hidden="true"
+            className={cn(
+              "group/reveal pointer-events-auto relative flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md hover:z-10 hover:bg-background/60",
+              favorite
+                ? "text-warning"
+                : "text-muted-foreground opacity-0 group-data-selected/model:opacity-100 hover:text-foreground",
+            )}
+            onPointerDown={(event) => event.preventDefault()}
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleFavoriteModel(key);
+            }}
+          >
+            <RevealLabel className="pr-8">
+              {favorite ? "Remove from favorites" : "Add to favorites"}{" "}
+              <span className="font-normal text-muted-foreground">Ctrl+D</span>
+            </RevealLabel>
+            <Star
+              className={cn("relative size-3.5", favorite && "fill-current")}
+            />
+          </button>
+        </CommandItem>
+      </HoverCard>
     );
   };
 
   return (
     <Popover open={open} onOpenChange={openChange}>
-      <PopoverTrigger asChild>
-        <Button
-          id={id}
-          variant="outline"
-          aria-label={`${label}: ${shown}`}
-          title={shortcut ? `${label} (${shortcut})` : label}
-          disabled={disabled}
-          className={cn(
-            "w-full min-w-0 justify-between px-2.5 font-normal",
-            triggerClassName,
-          )}
-        >
-          <span className="min-w-0 truncate">{shown}</span>
-          <ChevronDown aria-hidden="true" className="opacity-60" />
-        </Button>
-      </PopoverTrigger>
+      <HoverCard
+        content={shortcut ? `${choosingLabel} (${shortcut})` : choosingLabel}
+      >
+        <PopoverTrigger asChild>
+          <Button
+            id={id}
+            variant="outline"
+            aria-label={`${selectedAgent ? "Agent" : choosingLabel}: ${shown}`}
+            aria-keyshortcuts={shortcut?.replace("Ctrl+", "Control+")}
+            disabled={disabled}
+            className={cn(
+              "w-full min-w-0 justify-between px-2.5 font-normal",
+              triggerClassName,
+            )}
+          >
+            <span className="min-w-0 truncate">{shown}</span>
+            <ChevronDown aria-hidden="true" className="opacity-60" />
+          </Button>
+        </PopoverTrigger>
+      </HoverCard>
       <PopoverContent
         align="start"
         className="w-80 max-w-[calc(100vw-1rem)] gap-0 p-0"
-        aria-label={`Choose ${label.toLowerCase()}`}
+        aria-label={`Choose ${choosingLabel.toLowerCase()}`}
         onEscapeKeyDown={(event) => {
           // Escape clears a search before it closes the list.
           if (!query) return;
@@ -168,13 +201,22 @@ export function ModelPicker({
       >
         <Command value={active} onValueChange={setActive} onKeyDown={onKeyDown}>
           <CommandInput
-            aria-label="Search models"
-            placeholder="Search models…"
+            aria-label={
+              hasAgents ? "Search models and agents" : "Search models"
+            }
+            aria-keyshortcuts="Control+D"
+            placeholder={
+              hasAgents ? "Search models and agents…" : "Search models…"
+            }
             value={query}
             onValueChange={setQuery}
           />
           <CommandList className="max-h-[min(22rem,50dvh)]">
-            <CommandEmpty>No models match your search.</CommandEmpty>
+            <CommandEmpty>
+              {hasAgents
+                ? "No models or agents match your search."
+                : "No models match your search."}
+            </CommandEmpty>
             {automaticLabel && (
               <CommandGroup>
                 <CommandItem
@@ -185,6 +227,26 @@ export function ModelPicker({
                 >
                   {automaticLabel}
                 </CommandItem>
+              </CommandGroup>
+            )}
+            {agents && hasAgents && (
+              <CommandGroup heading="Saved agents">
+                {agents.options.map(({ id, name }) => (
+                  <CommandItem
+                    key={id}
+                    value={agentValue(id)}
+                    keywords={[name]}
+                    data-checked={id === agents.activeId}
+                    onSelect={() => {
+                      setOpen(false);
+                      if (id !== agents.activeId) agents.onSelect(id);
+                    }}
+                  >
+                    <span className="min-w-0 flex-1 truncate" title={name}>
+                      {name}
+                    </span>
+                  </CommandItem>
+                ))}
               </CommandGroup>
             )}
             {favored.length > 0 && (
@@ -205,7 +267,7 @@ export function ModelPicker({
             ))}
           </CommandList>
           <p className="border-t border-border px-3 py-1.5 text-[0.7rem] text-muted-foreground">
-            Enter to choose · Ctrl+D to favorite
+            Enter to choose · Ctrl+D to favorite{hasAgents && " a model"}
             {hint && ` · ${hint}`}
           </p>
         </Command>

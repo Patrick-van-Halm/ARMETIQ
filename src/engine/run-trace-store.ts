@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { record } from "./pi-events";
 
-const kinds = ["run", "model", "tool", "lifecycle", "error"] as const;
+const kinds = ["run", "model", "tool", "worker", "lifecycle", "error"] as const;
 const statuses = ["running", "completed", "error", "aborted"] as const;
 const usageFields = [
   "input",
@@ -20,10 +20,16 @@ export type TraceEvent = Readonly<{
   id: string;
   kind: (typeof kinds)[number];
   name: string;
+  engineId?: string | undefined;
+  previousEngineId?: string | undefined;
+  runId?: string | undefined;
+  workerId?: string | undefined;
+  toolId?: string | undefined;
   startedAt: number;
   status: (typeof statuses)[number];
   durationMs?: number | undefined;
   firstTextMs?: number | undefined;
+  firstVisibleTextMs?: number | undefined;
   provider?: string | undefined;
   model?: string | undefined;
   usage?: TraceUsage | undefined;
@@ -42,10 +48,27 @@ export function number(value: unknown): number | undefined {
     : undefined;
 }
 
-export function identifier(value: unknown): string | undefined {
-  return typeof value === "string" && /^[\w./:@+-]{1,128}$/.test(value)
+export function uuid(value: unknown): string | undefined {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value)
     ? value
     : undefined;
+}
+
+/** Bound provider/model/tool identifiers; don't accept URLs, paths or key-shaped values. */
+export function label(value: unknown, model = false): string | undefined {
+  if (
+    typeof value !== "string" ||
+    value.length > 100 ||
+    /(?:^|\/)(?:sk-|gh[pousr]_|github_pat_|AIza|xox[baprs]-|AKIA|ASIA)/u.test(
+      value,
+    )
+  )
+    return undefined;
+  const pattern = model
+    ? /^[\w][\w.+-]*(?:\/[\w][\w.+-]*)?$/
+    : /^[\w][\w.+-]*$/;
+  return pattern.test(value) ? value : undefined;
 }
 
 export function usage(value: unknown): TraceUsage | undefined {
@@ -62,29 +85,131 @@ export function usage(value: unknown): TraceUsage | undefined {
   return Object.keys(counts).length ? counts : undefined;
 }
 
+const textMeta: Readonly<Record<string, readonly string[]>> = {
+  source: ["draft", "queue", "continue", "loop", "loopCheck", "steer"],
+  reason: ["threshold", "overflow"],
+  stopReason: ["stop", "length", "toolUse", "error", "aborted"],
+  level: ["off", "minimal", "low", "medium", "high", "xhigh"],
+  thinkingLevel: ["off", "minimal", "low", "medium", "high", "xhigh"],
+  providerThinkingLevel: ["off", "minimal", "low", "medium", "high", "xhigh"],
+  workerStatus: [
+    "queued",
+    "working",
+    "finished",
+    "failed",
+    "stopped",
+    "timed-out",
+    "interrupted",
+  ],
+  command: ["prompt", "steer", "follow_up", "abort", "compact", "clear_queue"],
+  errorCategory: [
+    "aborted",
+    "context_overflow",
+    "rate_limit",
+    "overloaded",
+    "auth",
+    "timeout",
+    "network",
+    "server",
+    "invalid_request",
+    "other",
+  ],
+};
+
+const numericMeta = new Set([
+  "images",
+  "promptChars",
+  "queuedMs",
+  "clientQueueMs",
+  "firstTokenMs",
+  "firstStreamUpdateMs",
+  "thinkingMs",
+  "thinkingBlocks",
+  "toolCalls",
+  "toolCallWritingMs",
+  "stopMs",
+  "turns",
+  "updates",
+  "tokensBefore",
+  "tokensAfter",
+  "sessionTokens",
+  "contextTokens",
+  "attempt",
+  "maxAttempts",
+  "delayMs",
+  "steering",
+  "followUp",
+  "workerQueueMs",
+  "workerLastProgressMs",
+]);
+const booleanMeta = new Set(["stoppedByUser", "durationMeasured", "willRetry"]);
+
 export function meta(value: unknown): TraceMeta | undefined {
   const source = record(value);
   if (!source) return;
   const result: Record<string, string | number | boolean> = {};
   for (const [key, item] of Object.entries(source)) {
-    if (!/^\w{1,40}$/.test(key)) continue;
     const safe =
-      typeof item === "boolean" ? item : (number(item) ?? identifier(item));
+      typeof item === "boolean" && booleanMeta.has(key)
+        ? item
+        : numericMeta.has(key)
+          ? number(item)
+          : key === "responseModel"
+            ? label(item, true)
+            : typeof item === "string" &&
+                Object.hasOwn(textMeta, key) &&
+                textMeta[key]?.includes(item)
+              ? item
+              : undefined;
     if (safe !== undefined) result[key] = safe;
   }
   return Object.keys(result).length ? result : undefined;
 }
 
+const fixedNames = new Set([
+  "Run",
+  "Model",
+  "Model response failed",
+  "Tool",
+  "Repository worker",
+  "Compaction",
+  "Compaction failed",
+  "Engine ready",
+  "Engine restarted",
+  "Engine error",
+  "Engine disconnected",
+  "Retry scheduled",
+  "Retry finished",
+  "Summary retry scheduled",
+  "Summary retry started",
+  "Summary retry finished",
+  "Retry failed",
+  "Prompt rejected",
+  "Command failed",
+  "Agent started",
+  "Agent ended; retry pending",
+  "Agent ended",
+  "Queue changed",
+  "Thinking level changed",
+  "Session renamed",
+  "Extension entry added",
+  "Extension error",
+  "Steering message sent",
+  "Steering dispatch requested",
+  "Stop requested",
+]);
+
 function restoreRow(value: unknown): TraceEvent | undefined {
   const row = record(value);
   if (!row) return;
-  const id = identifier(row.id);
+  const id = uuid(row.id);
   const startedAt = number(row.startedAt);
   const kind = kinds.find((candidate) => candidate === row.kind);
   const status = statuses.find((candidate) => candidate === row.status);
   if (
     !id ||
     startedAt === undefined ||
+    startedAt > 8.64e15 ||
     !kind ||
     !status ||
     typeof row.name !== "string" ||
@@ -94,13 +219,25 @@ function restoreRow(value: unknown): TraceEvent | undefined {
   return {
     id,
     kind,
-    name: row.name,
+    name: fixedNames.has(row.name)
+      ? row.name
+      : kind === "model"
+        ? (label(row.model, true) ?? "Model")
+        : kind === "tool"
+          ? (label(row.name) ?? "Tool")
+          : "Session event",
+    engineId: uuid(row.engineId),
+    previousEngineId: uuid(row.previousEngineId),
+    runId: uuid(row.runId),
+    workerId: uuid(row.workerId),
+    toolId: uuid(row.toolId),
     startedAt,
     status: status === "running" ? "aborted" : status,
     durationMs: number(row.durationMs),
     firstTextMs: number(row.firstTextMs),
-    provider: identifier(row.provider),
-    model: identifier(row.model),
+    firstVisibleTextMs: number(row.firstVisibleTextMs),
+    provider: label(row.provider),
+    model: label(row.model, true),
     usage: usage(row.usage),
     meta: meta(row.meta),
   };
@@ -125,7 +262,7 @@ export async function loadTraces(): Promise<StoredTrace[]> {
   return entries
     .flatMap((entry) => {
       const item = record(entry);
-      const id = identifier(item?.sessionId);
+      const id = uuid(item?.sessionId);
       const rows = restoreRows(item?.rows);
       return id && rows.length
         ? [{ id, rows, updatedAt: number(item?.updatedAt) ?? 0 }]

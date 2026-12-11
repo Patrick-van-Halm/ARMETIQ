@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 
-const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ENCODED_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_IMAGES: usize = 8;
 
 pub fn validate_all(images: &[PromptImage]) -> Result<(), String> {
@@ -11,6 +11,33 @@ pub fn validate_all(images: &[PromptImage]) -> Result<(), String> {
     images.iter().try_for_each(PromptImage::validate)
 }
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+const MAX_SHOWN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads a local PNG or JPEG that an agent reply shows, as a data URL for the transcript.
+#[tauri::command(async)]
+pub fn read_chat_image(path: String) -> Result<String, String> {
+    let unavailable = || "This image is unavailable.".to_owned();
+    let path = std::path::Path::new(&path);
+    if !path.is_absolute() {
+        return Err(unavailable());
+    }
+    let size = std::fs::metadata(path).map_err(|_| unavailable())?;
+    if !size.is_file() || size.len() > MAX_SHOWN_BYTES {
+        return Err(unavailable());
+    }
+    let bytes = std::fs::read(path).map_err(|_| unavailable())?;
+    let mime_type = if bytes.starts_with(PNG_SIGNATURE) {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else {
+        return Err("Only PNG and JPEG images can be shown.".into());
+    };
+    Ok(format!(
+        "data:{mime_type};base64,{}",
+        STANDARD.encode(bytes)
+    ))
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

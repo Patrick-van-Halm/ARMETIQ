@@ -1,3 +1,5 @@
+import { markdownClasses } from "./markdown-marks";
+
 type Kind = "folder" | "file" | "session" | "skill";
 export type Chip = {
   token: string;
@@ -18,8 +20,16 @@ export type MentionContext = {
   openFile?: ((path: string) => void) | undefined;
 };
 
+const UNQUOTED_PATH = String.raw`[^\s@"\x60]`;
+const UNQUOTED_MENTION = new RegExp(`^${UNQUOTED_PATH}+$`);
+
+export function formatPathMention(path: string) {
+  return `@${UNQUOTED_MENTION.test(path) ? path : JSON.stringify(path)}`;
+}
+
 // A mention becomes a chip once whitespace follows it, so typing a query stays plain text.
-const TOKEN = String.raw`(?:^|\s)(@"(?:[^"\\]|\\.)*"|@[^\s@"\x60]+|#[^\s#]+|\/[\w:-]+)`;
+// Markdown emphasis (`**`, `*`, `_`, `~~`) may wrap it: `**@a.ts**` is a bold chip.
+const TOKEN = String.raw`(?:^|\s)([*_~]*)(@"(?:[^"\\]|\\.)*"|@${UNQUOTED_PATH}+|#[^\s#]+|\/[\w:-]+)([*_~]*)`;
 const MENTION = new RegExp(`${TOKEN}(?=\\s)`, "g");
 // Sent text is final, so a mention at the very end is complete too.
 const SENT_MENTION = new RegExp(`${TOKEN}(?=\\s|$)`, "g");
@@ -53,6 +63,14 @@ function pathKey(body: string) {
   }
 }
 
+/** Splits a `path:12` or `path:12-20` file mention into its path and line suffix. */
+function splitLines(key: string) {
+  const match = /^(.+?):(\d+(?:-\d+)?)$/.exec(key);
+  return match?.[1] && match[2]
+    ? { path: match[1], lines: match[2] }
+    : { path: key, lines: "" };
+}
+
 function pathLabels(paths: string[]) {
   const parts = (path: string) => path.replace(/\/$/, "").split("/");
   const counts = new Map<string, number>();
@@ -69,6 +87,17 @@ function pathLabels(paths: string[]) {
   };
 }
 
+/** The mention without the emphasis markers that close `open`, or null when
+ * markers follow it that don't close an opening one. Paths can contain
+ * `_`, `*` and `~`, so only markers that mirror the opening ones are dropped. */
+function withoutClose(open: string, raw: string, after: string) {
+  const close = [...open].reverse().join("");
+  const full = raw + after;
+  if (open && full.length > close.length + 1 && full.endsWith(close))
+    return full.slice(0, -close.length);
+  return after ? null : raw;
+}
+
 export function segmentsOf(
   text: string,
   context: MentionContext,
@@ -76,8 +105,11 @@ export function segmentsOf(
 ): Segment[] {
   const found: { start: number; token: string; kind: Kind; key: string }[] = [];
   for (const match of text.matchAll(sent ? SENT_MENTION : MENTION)) {
-    const token = match[1] ?? "";
-    const start = (match.index ?? 0) + match[0].length - token.length;
+    const [, open = "", raw = "", after = ""] = match;
+    const start =
+      (match.index ?? 0) + match[0].length - raw.length - after.length;
+    const token = withoutClose(open, raw, after);
+    if (!token) continue;
     const body = token.slice(1);
     if (token[0] === "@") {
       const key = pathKey(body);
@@ -98,25 +130,31 @@ export function segmentsOf(
   const pathLabel = pathLabels(
     found
       .filter(({ kind }) => kind === "file" || kind === "folder")
-      .map(({ key }) => key),
+      .map(({ key }) => splitLines(key).path),
   );
   const segments: Segment[] = [];
   let at = 0;
   for (const { start, token, kind, key } of found) {
     if (start > at) segments.push(text.slice(at, start));
+    const { path, lines } =
+      kind === "file" ? splitLines(key) : { path: key, lines: "" };
+    const suffix = lines ? `:${lines}` : "";
     const label =
       kind === "session"
         ? (context.sessionTitles.get(key) ?? key)
         : kind === "skill"
           ? key.replace(/^skill:/, "")
-          : pathLabel(key);
-    const detail = kind === "file" || kind === "folder" ? key : label;
+          : pathLabel(path) + suffix;
+    const where = lines
+      ? `, ${lines.includes("-") ? "lines" : "line"} ${lines}`
+      : "";
+    const detail = kind === "file" || kind === "folder" ? path + where : label;
     segments.push({
       token,
       kind,
       label,
       title: `${KIND_NAMES[kind]}: ${detail}`,
-      target: key,
+      target: path,
     });
     at = start + token.length;
   }
@@ -143,13 +181,14 @@ function chipIcon(kind: Kind) {
   return svg;
 }
 
-function chipNode({ token, kind, label, title }: Chip) {
+function chipNode({ token, kind, label, title }: Chip, marks: string) {
   const chip = document.createElement("span");
   chip.contentEditable = "false";
   chip.dataset.token = token;
-  chip.title = title;
+  chip.dataset.marks = marks;
+  // The composer shows this label in a hover card (see chip-hover.tsx).
   chip.setAttribute("aria-label", title);
-  chip.className = CHIP_CLASS;
+  chip.className = marks ? `${CHIP_CLASS} ${marks}` : CHIP_CLASS;
   const text = document.createElement("span");
   text.className = "truncate";
   text.textContent = label;
@@ -157,11 +196,102 @@ function chipNode({ token, kind, label, title }: Chip) {
   return chip;
 }
 
+type Piece =
+  | { chip: Chip; marks: string }
+  | { text: string; className: string };
+
+/** Emphasis a chip takes from Markdown around it; other styling stays on the text. */
+const CHIP_MARKS = ["font-semibold", "italic", "line-through"];
+
+/** Splits the draft into chips and runs of text that share Markdown styling. */
+function layout(segments: Segment[]): Piece[] {
+  // Chips are masked so Markdown can't match inside them, such as `__init__` in a path.
+  const classes = markdownClasses(
+    segments
+      .map((segment) =>
+        typeof segment === "string"
+          ? segment
+          : "".repeat(segment.token.length),
+      )
+      .join(""),
+  );
+  const pieces: Piece[] = [];
+  let at = 0;
+  for (const segment of segments) {
+    if (typeof segment !== "string") {
+      const marks = (classes[at] ?? "")
+        .split(" ")
+        .filter((name) => CHIP_MARKS.includes(name))
+        .join(" ");
+      pieces.push({ chip: segment, marks });
+      at += segment.token.length;
+      continue;
+    }
+    for (const [index, char] of segment.split("").entries()) {
+      const className = classes[at + index] ?? "";
+      const last = pieces.at(-1);
+      if (last && "text" in last && last.className === className)
+        last.text += char;
+      else pieces.push({ text: char, className });
+    }
+    at += segment.length;
+  }
+  return pieces;
+}
+
+type Shape = [string, number][];
+
+function addShape(shape: Shape, kind: string, length: number) {
+  const chip = kind.startsWith("chip:");
+  if (!chip && !length) return;
+  const last = shape.at(-1);
+  if (last && !chip && last[0] === kind) last[1] += length;
+  else shape.push([kind, length]);
+}
+
+/** The editor's styled runs, or null when the browser changed its structure. */
+function domShape(root: HTMLElement) {
+  const shape: Shape = [];
+  for (const child of root.childNodes) {
+    if (child.nodeType === Node.TEXT_NODE)
+      addShape(shape, "", child.textContent?.length ?? 0);
+    else if (!(child instanceof HTMLElement)) return null;
+    else if (child.dataset.token !== undefined)
+      addShape(shape, `chip:${child.dataset.marks ?? ""}`, 0);
+    else if (child.tagName === "BR" && child.dataset.end !== undefined)
+      continue;
+    else if (
+      child.tagName === "SPAN" &&
+      child.childNodes.length === 1 &&
+      child.firstChild?.nodeType === Node.TEXT_NODE
+    )
+      addShape(shape, child.className, child.textContent?.length ?? 0);
+    else return null;
+  }
+  return JSON.stringify(shape);
+}
+
+/** Whether the editor's Markdown styling still matches its text. */
+export function marksMatch(root: HTMLElement, segments: Segment[]) {
+  const shape: Shape = [];
+  for (const piece of layout(segments))
+    if ("chip" in piece) addShape(shape, `chip:${piece.marks}`, 0);
+    else addShape(shape, piece.className, piece.text.length);
+  return domShape(root) === JSON.stringify(shape);
+}
+
+function textNode({ text, className }: { text: string; className: string }) {
+  const node = document.createTextNode(text);
+  if (!className) return node;
+  const span = document.createElement("span");
+  span.className = className;
+  span.append(node);
+  return span;
+}
+
 export function render(root: HTMLElement, segments: Segment[]) {
-  const nodes: Node[] = segments.map((segment) =>
-    typeof segment === "string"
-      ? document.createTextNode(segment)
-      : chipNode(segment),
+  const nodes: Node[] = layout(segments).map((piece) =>
+    "chip" in piece ? chipNode(piece.chip, piece.marks) : textNode(piece),
   );
   const last = segments.at(-1);
   // A trailing newline needs a line break element to show its empty line.
@@ -179,9 +309,11 @@ function serializeNode(child: Node): string {
   if (child.dataset.token !== undefined) return child.dataset.token;
   if (child.tagName === "BR")
     return child.dataset.end === undefined ? "\n" : "";
-  // Browsers can wrap dropped or restored lines in blocks.
+  // Browsers can wrap dropped or restored lines in blocks, and sent messages render Markdown blocks.
   const inner = serialize(child);
-  return child.tagName === "DIV" ? `\n${inner}` : inner;
+  return /^(DIV|P|LI|H[1-6]|PRE|BLOCKQUOTE|TR)$/.test(child.tagName)
+    ? `\n${inner}`
+    : inner;
 }
 
 export function serialize(parent: Node): string {
@@ -218,10 +350,19 @@ export function placeCaret(root: HTMLElement, offset: number) {
   range.setStart(root, root.childNodes.length);
   let rest = offset;
   for (const [index, child] of [...root.childNodes].entries()) {
-    if (child.nodeType === Node.TEXT_NODE) {
-      const length = child.textContent?.length ?? 0;
-      if (rest <= length) {
-        range.setStart(child, rest);
+    const text =
+      child.nodeType === Node.TEXT_NODE
+        ? child
+        : child instanceof HTMLElement &&
+            child.tagName === "SPAN" &&
+            child.dataset.token === undefined
+          ? child.firstChild
+          : null;
+    if (text) {
+      const length = text.textContent?.length ?? 0;
+      // At the end of a styled run, the caret moves on so new text isn't styled.
+      if (rest < length || (rest === length && text === child)) {
+        range.setStart(text, rest);
         break;
       }
       rest -= length;

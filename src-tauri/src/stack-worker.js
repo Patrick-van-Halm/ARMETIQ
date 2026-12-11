@@ -1,10 +1,34 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
+import { modelUsage, usageNumbers } from "./name-session.js";
 import { outputStyle } from "./output-style.js";
+import { runPiWorker } from "./pi-rpc-worker.js";
 import { registerSkillReader } from "./skill-reading.js";
+import { workerPullRequestEvidence } from "./stack-task-state.js";
+import { registerTranscriptRedaction } from "./transcript-redaction.js";
+import { nameSubagent, onWorkerRecord, settleName } from "./subagent-runtime.js";
 
 export const outputLimit = 12_000;
 export const instructionsLimit = 64_000;
+export const stackUsagePrefix = "armetiq-stack-usage:";
+
+function relayUsage(message, publish) {
+  let notice;
+  try {
+    notice = JSON.parse(message.slice(stackUsagePrefix.length));
+  } catch {
+    return;
+  }
+  if (typeof notice?.workerId !== "string" || !/^lead\/\d+(?:\/title)?$/.test(notice.workerId)) return;
+  const { workerId, phase, complete } = notice;
+  if (phase === "started") publish({ workerId, phase });
+  else if (phase === "ended") publish({ workerId, phase, complete: complete === true });
+  else if (phase === "assistant") publish({ workerId, phase, ...usageNumbers(notice), complete: complete === true });
+}
 export const problem = (error) => error instanceof Error ? error.message : "Stack work failed.";
 
 export function toolResult(text, isError = false) {
@@ -16,17 +40,162 @@ export function toolResult(text, isError = false) {
   };
 }
 
-export function invokeHelper(member, action, signal, command, patterns) {
+const updateGap = 250;
+
+// A worker's trace, streamed to the UI as a subagent run at most every `updateGap`.
+export function traceRun(id, name, model, effort, onUpdate) {
+  const run = { id, name, model: model.name, effort, transcript: [], userAnswers: [] };
+  const details = () => ({
+    subagent: { id, name: run.name, model: run.model, effort: run.effort, speed: run.speed, tokens: run.tokens, transcript: [...run.transcript] },
+  });
+  let timer;
+  run.update = () => {
+    timer ??= setTimeout(() => {
+      timer = undefined;
+      onUpdate?.({ content: [{ type: "text", text: "" }], details: details() });
+    }, updateGap);
+  };
+  run.finish = (text, isError = false) => {
+    clearTimeout(timer);
+    run.update = () => {};
+    return { ...toolResult(text, isError), details: details() };
+  };
+  return run;
+}
+
+const workerExtensions = [
+  // tool-exposure.js runs before stack-worker.js so the worker prompt can list deferred tools.
+  "model-speed.js", "provider-auth.js", "claude-agent.js", "tool-exposure.js", "stack-worker.js",
+  "model-context.js", "token-tools.js", "web-tools.js", "mcp-output.js", "memory.js", "external-mcp.js",
+];
+// Added to Pi's defaults, as in a normal session. `+`/`-` entries keep deferred tools (git, memory,
+// browser_use, web_search and others) callable from codemode and loadable with tool_search.
+const checkoutTools = ["+codemode", "+grep", "+find", "+ls", "+tool_search"];
+// MCP and saved project trust apply as in a normal session on this checkout.
+const commonArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files"];
+const extensionArgs = (dir, files) => files.flatMap((file) => ["-e", join(dir, file)]);
+const helperExecutable = () => process.env.ARMETIQ_STACK_HELPER_EXE ?? process.env.ARMETIQ_VAULT_EXE;
+const helperEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  /^(systemroot|windir|comspec|path|pathext|home|userprofile|appdata|localappdata|programdata|temp|tmp|tmpdir|ARMETIQ_STACK_TRUST_DIR|ARMETIQ_WSL_HOME)$/i.test(key)));
+// Do not give the checkout shell the coordinator's manifest, repo credentials, or raw provider keys.
+const localWorkerEnv = () => ({
+  ...helperEnv(),
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    /^(ProgramFiles(?:\(x86\))?|ProgramW6432|PI_CODING_AGENT_DIR|XDG_DATA_HOME|ARMETIQ_(?:STACK_(?:PI|HELPER_EXE|WORKER_SCRATCH)|PI_INSTALL|VAULT_EXE|CREDENTIAL_DIR|CONTEXT_LIMITS|AGENTS_FILE|SPEED_FILE|GRAPH_HELPER|LSP_TOOLS_DIR))$/i.test(key))),
+  ...(process.env.ARMETIQ_STACK_TRUST_DIR && { ARMETIQ_MEMORY_DIR: join(dirname(process.env.ARMETIQ_STACK_TRUST_DIR), "memory") }),
+  ARMETIQ_SUBAGENT_ROLE: "worker",
+});
+
+function checkoutArgs(scratch) {
+  return [...commonArgs, "--tools", checkoutTools.join(","), "-e", "builtin:codemode", "-e", "builtin:tool-search", "-e", "builtin:mcp", ...extensionArgs(scratch, workerExtensions)];
+}
+
+async function workerProcess({ member, skills }, signal) {
+  const native = process.env.ARMETIQ_STACK_NATIVE;
+  const scratch = native ? dirname(fileURLToPath(import.meta.url)) : process.env.ARMETIQ_STACK_WORKER_SCRATCH;
+  if (!scratch) throw new Error("Stack checkout tools are unavailable.");
+  const local = member.target.kind === "local";
+  const args = checkoutArgs(scratch);
+  if (local) {
+    const executable = process.env.ARMETIQ_STACK_PI;
+    if (!executable) throw new Error("The local Pi worker is unavailable.");
+    // Revalidate the recorded checkout, including its Git identity, before every spawn.
+    const { text: cwd, isError } = await invokeHelper(member, "checkout", signal);
+    if (isError) throw new Error(cwd);
+    if (!isAbsolute(cwd)) throw new Error("The stack helper returned an invalid checkout path.");
+    // ARMETIQ prepares this member's approved MCP servers at stack launch, keyed by checkout path.
+    const mcp = join(dirname(scratch), "stack-mcp", `local-${createHash("sha256").update(cwd).digest("hex")}.json`);
+    return { executable, args, cwd, env: { ...localWorkerEnv(), ...(existsSync(mcp) && { ARMETIQ_EXTERNAL_MCP: mcp }) } };
+  }
+  if (native) {
+    // All nested workers use their lead's native checkout and share its credential tunnel.
+    return {
+      executable: join(process.env.ARMETIQ_PI_INSTALL, "pi"),
+      args,
+      env: { ...process.env, ARMETIQ_STACK_NATIVE: "subagent" },
+    };
+  }
+  const executable = helperExecutable();
+  if (!executable) throw new Error("The stack worker helper is unavailable.");
+  return {
+    executable,
+    args: ["--stack-worker"],
+    env: {
+      ...helperEnv(), ARMETIQ_STACK_WORKER_SCRATCH: scratch, ARMETIQ_SPEED_FILE: process.env.ARMETIQ_SPEED_FILE,
+      ARMETIQ_STACK_TERRA_VAULT_DIR: process.env.ARMETIQ_STACK_TERRA_VAULT_DIR,
+    },
+    launch: { member, args: ["--mode", "rpc", ...args], skills: skills.map((skill) => skill.path) },
+  };
+}
+
+// Runs one task in a fresh repo worker. A lead can start subagents on the same repo; they cannot.
+export async function delegate(assignment, prompt, model, level, signal, run) {
+  const readEvidence = workerPullRequestEvidence();
+  const publish = run.onUsage;
+  const workerId = assignment.lead ? "lead" : `lead/${assignment.subagent}`;
+  let started = 0;
+  let ended = 0;
+  let settled = false;
+  let outOfBandUsage = false;
+  publish?.({ workerId, phase: "started" });
+  try {
+    return await runPiWorker({
+      ...await workerProcess(assignment, signal),
+      // Lets the worker's browser and research requests reach the caller's UI (`run.ui`).
+      onStart: (worker) => Object.assign(run, { worker, signal }),
+      steps: [
+        {
+          command: { type: "prompt", message: `/armetiq-stack-init ${JSON.stringify({
+            ...assignment, ...(publish && assignment.lead && { observeUsage: true }),
+          })}` },
+          check: (data) => data?.disposition === "handled" ? undefined : "The Pi worker rejected prompt.",
+        },
+        { command: { type: "set_model", provider: model.provider, modelId: model.id } },
+        { command: { type: "set_thinking_level", level } },
+        {
+          command: { type: "get_state" },
+          check: (data) => data?.thinkingLevel !== level || data?.model?.provider !== model.provider || data?.model?.id !== model.id
+            ? "The Pi worker could not match the selected model and effort."
+            : undefined,
+        },
+        { command: { type: "prompt", message: `Repository task:\n${prompt}` } },
+      ],
+      signal,
+      onReady: run.onReady,
+      onRecord: (record) => {
+        // Forward only the scoped copy, never the child's uncorrelated notification as well.
+        if (record?.type === "extension_ui_request" && record.method === "notify" && record.message?.startsWith(stackUsagePrefix)) {
+          if (publish && assignment.lead) relayUsage(record.message, publish);
+          return;
+        }
+        if (publish) {
+          if (record?.type === "message_start" && record.message?.role === "assistant") started++;
+          else if (record?.type === "message_end" && record.message?.role === "assistant") {
+            ended++;
+            publish({ workerId, phase: "assistant", ...modelUsage(record.message) });
+          } else if (record?.type === "agent_settled") settled = record.aborted !== true;
+          else if (record?.type === "compaction_start" || record?.type === "auto_retry_start") outOfBandUsage = true;
+        }
+        onWorkerRecord(run, record);
+        const evidence = readEvidence(record);
+        if (evidence) run.onPullRequest?.(evidence);
+      },
+    });
+  } finally {
+    publish?.({ workerId, phase: "ended", complete: settled && ended > 0 && started === ended && !signal.aborted && !outOfBandUsage });
+  }
+}
+
+export function invokeHelper(member, action, signal, patterns) {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new Error("Stack work was cancelled."));
-    const exe = process.env.ARMETIQ_VAULT_EXE;
+    const exe = helperExecutable();
     if (!exe) return reject(new Error("The stack tool helper is unavailable."));
     // Keep provider environment variables and WSLENV out of the target broker.
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-      /^(systemroot|windir|comspec|path|pathext|home|userprofile|appdata|localappdata|programdata|temp|tmp|tmpdir|ARMETIQ_STACK_TRUST_DIR)$/i.test(key)));
+    const env = helperEnv();
     const child = execFile(exe, ["--stack-tool"], {
       env, signal, windowsHide: true, maxBuffer: action === "search" ? 2 * 1024 * 1024 : 512 * 1024,
-      timeout: action === "instructions" ? 60_000 : 120_000,
+      timeout: action === "search" ? 120_000 : 60_000,
     }, (error, stdout) => {
       if (signal.aborted) return reject(new Error("Stack work was cancelled."));
       if (error) return reject(new Error("The stack tool helper failed, timed out, or exceeded its output limit."));
@@ -39,11 +208,17 @@ export function invokeHelper(member, action, signal, command, patterns) {
       }
     });
     child.stdin.on("error", () => child.kill());
-    child.stdin.end(JSON.stringify({ member, action, command, ...(patterns && { patterns }) }));
+    child.stdin.end(JSON.stringify({ member, action, ...(patterns && { patterns }) }));
   });
 }
 
 export default function (pi) {
+  const native = process.env.ARMETIQ_STACK_NATIVE;
+  if (native) {
+    // The target server inherits its login environment, which can redirect Git out of this checkout.
+    for (const key of Object.keys(process.env)) if (/^GIT_/i.test(key)) delete process.env[key];
+  }
+  registerTranscriptRedaction(pi);
   let assignment;
   const lifetime = new AbortController();
   const stop = () => lifetime.abort();
@@ -61,35 +236,73 @@ export default function (pi) {
     async handler(args) {
       if (assignment) throw new Error("The worker already has an assignment.");
       assignment = JSON.parse(args);
+      // Extension tools activate on registration; hide those this assignment can't use.
+      const hidden = [...(assignment.lead ? [] : ["subagent"]), ...(assignment.skills?.length ? [] : ["read_skill"])];
+      pi.setActiveTools(pi.getActiveTools().filter((name) => !hidden.includes(name)));
     },
   });
   pi.on("input", () => assignment ? { action: "continue" } : { action: "handled" });
-  pi.on("before_agent_start", () => ({
-    systemPrompt: `ARMETIQ worker for ${JSON.stringify(assignment.repo)}. Use only this repo via repo_shell (${process.platform === "win32" && assignment.member.target.kind === "local" ? "PowerShell" : "POSIX sh"}). No credential file access. ` +
-      `Stack addresses: ${JSON.stringify(assignment.addresses)}. ` +
-      "If blocked on another repo, stop with a checkpoint and HANDOFF TO <repo address>: <specific question>. Address replies to the sender. " +
+  pi.on("before_agent_start", (event) => ({
+    systemPrompt: `ARMETIQ ${assignment.lead ? "lead worker" : `subagent ${assignment.subagent} of the lead worker`} for ${JSON.stringify(assignment.repo)}. ` +
+      "Use the workspace tools only in the assigned checkout. Use bash for shell commands. " +
+      "No credential file access. " +
+      (assignment.lead
+        ? `Stack addresses: ${JSON.stringify(assignment.addresses)}. ` +
+          "If blocked on another repo, stop with a checkpoint and HANDOFF TO <repo address>: <specific question>. Address replies to the sender. " +
+          "Delegate substantial independent parts to subagents; start independent ones together, give each the files it owns, never edit files a running subagent owns, and verify their reports. Do small or tightly coupled work yourself. "
+        : "If blocked, including on another repo, stop and report what you need to the lead. ") +
+      "For issue and PR work, verify the repo, head and base, look for an existing PR before creating one, and verify remote state after an ambiguous failure before retrying. Run PR creation separately. For a live GitHub lookup, use a standalone gh pr list --repo OWNER/REPO --head BRANCH --base BASE --state open --json url,headRefName,baseRefName,state,isCrossRepository so an exact same-repo match can survive interruption. Do not copy credentials or assume a failed lookup invalidates a confirmed result. " +
       "Summarize findings, changes and checks, not transcripts.\n\n" +
       `${outputStyle}\n\n` +
       `Root AGENTS.md for this checkout only:\n${assignment.instructions || "(none)"}` +
-            (assignment.skills?.length ? `\n\nOutline applicable skills with read_skill, then read relevant sections and prerequisites. Batch independent skill calls with codemode. Enabled skills: ${JSON.stringify(assignment.skills.map(({ name }, index) => ({ id: index + 1, name })))}` : ""),
+            (assignment.skills?.length ? `\n\nOutline applicable skills with read_skill, then read relevant sections and prerequisites. Batch independent skill calls with codemode. Enabled skills: ${JSON.stringify(assignment.skills.map(({ name }, index) => ({ id: index + 1, name })))}` : "") +
+      (event.systemPromptOptions?.sections?.armetiq_more_tools ? `\n\n${event.systemPromptOptions.sections.armetiq_more_tools}` : ""),
   }));
 
-  registerSkillReader(pi, (id) => typeof id === "number"
-    ? assignment?.skills?.[id - 1]
-    : assignment?.skills?.find((skill) => skill.name === id));
+  registerSkillReader(pi, (id) => {
+    const skills = assignment?.skills;
+    const index = typeof id === "number" ? id - 1 : skills?.findIndex((skill) => skill.name === id);
+    const skill = skills?.[index];
+    if (!skill || !native) return skill;
+    const path = process.env[`ARMETIQ_STACK_SKILL_${index}`];
+    return path && { ...skill, path };
+  });
 
+  if (native === "subagent") return;
+  let nextId = 1;
   pi.registerTool({
-    name: "repo_shell",
-    label: "Repository shell",
-    description: "Run a shell command on the assigned target, starting in its active checkout.",
-    parameters: Type.Object({ command: Type.String({ minLength: 1, maxLength: 16_000 }) }),
-    async execute(_id, { command }, signal) {
-      if (!assignment) return toolResult("No repository was assigned.", true);
+    name: "subagent",
+    label: "Subagent",
+    description: "Run a self-contained task in a fresh worker on this repo and wait for its report. It shares this checkout and instructions, not this conversation, so include every detail it needs. Call several at once to run them in parallel.",
+    parameters: Type.Object({ task: Type.String({ minLength: 1, maxLength: 16_000 }) }),
+    async execute(_id, { task }, signal, onUpdate, ctx) {
+      if (!assignment?.lead) return toolResult("Only the repo lead can start subagents.", true);
+      if (!ctx.model) return toolResult("No model is selected.", true);
+      const id = String(nextId++);
+      const level = pi.getThinkingLevel();
+      const run = traceRun(id, undefined, ctx.model, level, onUpdate);
+      run.ui = ctx.ui;
+      // Checkpoint evidence as it arrives, even if this subagent never returns.
+      run.onPullRequest = (evidence) => onUpdate?.({ ...toolResult(""), details: { pullRequestEvidence: evidence } });
+      // Named like an orchestrator's subagent: first line now, a model title when ready.
+      if (assignment.observeUsage === true) {
+        run.onUsage = (notice) => ctx.ui.notify(`${stackUsagePrefix}${JSON.stringify(notice)}`);
+      }
+      nameSubagent(run, task, ctx, ctx.model, run.onUsage && (() => {
+        const workerId = `lead/${id}/title`;
+        run.onUsage({ workerId, phase: "started" });
+        return (message) => {
+          if (message) run.onUsage({ workerId, phase: "assistant", ...modelUsage(message) });
+          run.onUsage({ workerId, phase: "ended", complete: Boolean(message) });
+        };
+      }));
       try {
-        const reply = await invokeHelper(assignment.member, "shell", signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal, command);
-        return toolResult(reply.text, reply.isError);
+        const active = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+        const answer = await delegate({ ...assignment, lead: false, subagent: id }, task, ctx.model, level, active, run);
+        await settleName(run);
+        return run.finish(`Subagent ${id}:\n${answer}`);
       } catch (error) {
-        return toolResult(problem(error), true);
+        return run.finish(`Subagent ${id}: ${problem(error)}`, true);
       }
     },
   });

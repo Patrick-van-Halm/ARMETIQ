@@ -5,6 +5,87 @@ use std::{
 
 use tauri::{AppHandle, Manager};
 
+pub(crate) fn write_coding_tools(scratch: &Path) -> Result<(), String> {
+    let token_tools = scratch.join("token-tools.js");
+    std::fs::write(&token_tools, include_str!("token-tools.js"))
+        .and_then(|()| {
+            std::fs::write(
+                scratch.join("ripgrep-options.js"),
+                include_str!("ripgrep-options.js"),
+            )
+        })
+        .and_then(|()| {
+            std::fs::write(
+                scratch.join("code-navigation.js"),
+                include_str!("code-navigation.js"),
+            )
+        })
+        .and_then(|()| {
+            [
+                ("code-tool.js", include_str!("code-tool.js")),
+                ("memory.js", include_str!("memory.js")),
+                ("memory-store.js", include_str!("memory-store.js")),
+                ("memory-recall.js", include_str!("memory-recall.js")),
+                ("tool-declarations.js", include_str!("tool-declarations.js")),
+                ("codemode-output.js", include_str!("codemode-output.js")),
+                ("file-tools.js", include_str!("file-tools.js")),
+                ("read-views.js", include_str!("read-views.js")),
+                ("enclosing-blocks.js", include_str!("enclosing-blocks.js")),
+                ("run-output.js", include_str!("run-output.js")),
+                ("workspace-tools.js", include_str!("workspace-tools.js")),
+                ("wait-for.js", include_str!("wait-for.js")),
+                ("process-status.js", include_str!("process-status.js")),
+                ("lsp-client.js", include_str!("lsp-client.js")),
+                ("lsp-discovery.js", include_str!("lsp-discovery.js")),
+                ("lsp-install.js", include_str!("lsp-install.js")),
+                ("lsp-launchers.js", include_str!("lsp-launchers.js")),
+                ("lsp-locations.js", include_str!("lsp-locations.js")),
+                ("lsp-navigation.js", include_str!("lsp-navigation.js")),
+                ("lsp-owned-tcp.js", include_str!("lsp-owned-tcp.js")),
+                ("lsp-project.js", include_str!("lsp-project.js")),
+                ("lsp-roots.js", include_str!("lsp-roots.js")),
+                ("lsp-servers.js", include_str!("lsp-servers.js")),
+                ("lsp-tool-paths.js", include_str!("lsp-tool-paths.js")),
+                ("lsp-unity.js", include_str!("lsp-unity.js")),
+                ("lsp-vue.js", include_str!("lsp-vue.js")),
+                ("lsp-wsl.js", include_str!("lsp-wsl.js")),
+                ("lsp-actions.js", include_str!("lsp-actions.js")),
+                ("ts-actions.js", include_str!("ts-actions.js")),
+                ("code-edits.js", include_str!("code-edits.js")),
+                ("code-actions.js", include_str!("code-actions.js")),
+                ("code-backends.js", include_str!("code-backends.js")),
+                ("affected-tests.js", include_str!("affected-tests.js")),
+                ("structural-search.js", include_str!("structural-search.js")),
+                ("program-finder.js", include_str!("program-finder.js")),
+                ("instruction-audit.js", include_str!("instruction-audit.js")),
+                ("local-contracts.js", include_str!("local-contracts.js")),
+                ("stack-contracts.js", include_str!("stack-contracts.js")),
+            ]
+            .into_iter()
+            .try_for_each(|(name, source)| std::fs::write(scratch.join(name), source))
+        })
+        .and_then(|()| {
+            std::fs::write(
+                scratch.join("mutation-check.js"),
+                include_str!("mutation-check.js"),
+            )
+        })
+        .and_then(|()| std::fs::write(scratch.join("mcp-output.js"), include_str!("mcp-output.js")))
+        .map_err(|err| format!("Could not prepare coding tools: {err}"))?;
+    write_web_tools(scratch)
+}
+
+fn write_web_tools(scratch: &Path) -> Result<(), String> {
+    std::fs::write(scratch.join("web-tools.js"), include_str!("web-tools.js"))
+        .and_then(|()| {
+            std::fs::write(
+                scratch.join("web-html.js"),
+                include_bytes!(concat!(env!("OUT_DIR"), "/web-html.js")),
+            )
+        })
+        .map_err(|err| format!("Could not prepare web tools: {err}"))
+}
+
 /// Builds the Pi engine command: ARMETIQ's extensions, tools, and environment for one session.
 /// Extension sources are written to `scratch`, which must outlive the process.
 pub fn build(
@@ -14,6 +95,7 @@ pub fn build(
     stack_manifest: Option<&Path>,
     scratch: &Path,
     speed_file: &Path,
+    one_off: bool,
 ) -> Result<Command, String> {
     let extension = scratch.join("model-speed.js");
     let auth_extension = scratch.join("provider-auth.js");
@@ -44,13 +126,28 @@ pub fn build(
                 ("acp-connection.js", include_str!("acp-connection.js")),
                 ("acp-provider.js", include_str!("acp-provider.js")),
                 ("acp-usage.js", include_str!("acp-usage.js")),
+                ("provider-usage.js", include_str!("provider-usage.js")),
+                ("usage-sources.js", include_str!("usage-sources.js")),
+                ("claude-usage.js", include_str!("claude-usage.js")),
                 ("acp-session.js", include_str!("acp-session.js")),
                 ("acp-tool-server.js", include_str!("acp-tool-server.js")),
                 ("acp-transcript.js", include_str!("acp-transcript.js")),
+                (
+                    "transcript-redaction.js",
+                    include_str!("transcript-redaction.js"),
+                ),
+                ("name-session.js", include_str!("name-session.js")),
                 ("pi-rpc-worker.js", include_str!("pi-rpc-worker.js")),
                 ("subagent.js", include_str!("subagent.js")),
+                // Shared by subagent.js and stack-coordinator.js.
+                (
+                    "background-reports.js",
+                    include_str!("background-reports.js"),
+                ),
+                ("subagent-runtime.js", include_str!("subagent-runtime.js")),
                 // Imported by every extension that registers an on-demand tool.
                 ("tool-exposure.js", include_str!("tool-exposure.js")),
+                ("graph-tool.js", include_str!("graph-tool.js")),
             ]
             .into_iter()
             .try_for_each(|(name, source)| std::fs::write(scratch.join(name), source))
@@ -62,24 +159,37 @@ pub fn build(
             )
         })
         .map_err(|err| format!("Could not prepare model controls: {err}"))?;
+    let install = executable
+        .parent()
+        .ok_or("Pi installation directory is unavailable.")?;
     let mut cmd = Command::new(executable);
-    cmd.args(["--mode", "rpc"]);
+    cmd.args(["--mode", "rpc"])
+        .env("ARMETIQ_PI_INSTALL", install);
     if let Some((cwd, session_dir, resume, main_root)) = workspace_session {
         crate::tool_settings::apply_skills(app, &mut cmd, main_root, stack_manifest, scratch)?;
         cmd.current_dir(cwd)
+            .env("ARMETIQ_GRAPH_HELPER", &vault_exe)
+            .env("ARMETIQ_GRAPH_TRUST_DIR", app_data.join("ssh"))
             .arg("--session-dir")
             .arg(session_dir)
-            .env("ARMETIQ_SESSION_DIR", session_dir);
+            .env("ARMETIQ_SESSION_DIR", session_dir)
+            .arg("-e")
+            .arg(scratch.join("name-session.js"));
         if resume {
             cmd.arg("--continue");
         }
     } else {
-        cmd.current_dir(scratch).args([
-            "--no-session",
-            "--no-extensions",
-            "--no-mcp",
-            "--no-skills",
-        ]);
+        cmd.current_dir(scratch)
+            .args([
+                "--no-session",
+                "--no-builtin-tools",
+                "--no-context-files",
+                "--no-prompt-templates",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-skills",
+            ])
+            .env("ARMETIQ_SUBAGENT_PROFILE_REQUIRED", "1");
     }
     let skill_reader = scratch.join("skill-reading.js");
     if workspace_session.is_some() {
@@ -87,9 +197,8 @@ pub fn build(
             .map_err(|err| format!("Could not prepare skill reader: {err}"))?;
     }
     if let Some(manifest) = stack_manifest {
-        if workspace_session.is_none() {
-            return Err("A stack requires a workspace session.".into());
-        }
+        let (checkout, _, _, main) =
+            workspace_session.ok_or("A stack requires a workspace session.")?;
         let coordinator = scratch.join("stack-coordinator.js");
         std::fs::write(&coordinator, include_str!("stack-coordinator.js"))
             .and_then(|()| {
@@ -104,9 +213,23 @@ pub fn build(
                     include_str!("stack-contracts.js"),
                 )
             })
+            .and_then(|()| {
+                std::fs::write(
+                    scratch.join("stack-task-state.js"),
+                    include_str!("stack-task-state.js"),
+                )
+            })
             .map_err(|err| format!("Could not prepare stack tools: {err}"))?;
         let pi = std::fs::canonicalize(executable)
             .map_err(|err| format!("Could not locate Pi for stack workers: {err}"))?;
+        let trust = app_data.join("ssh");
+        let worker_scratch = crate::stack::prepare_worker(app, scratch, checkout, main, &trust)?;
+        let mut tools = String::from("repo_work,repo_steer,code_graph,ask,pi_docs,read_session");
+        if cfg!(windows) {
+            write_web_tools(scratch)?;
+            cmd.arg("-e").arg(scratch.join("web-tools.js"));
+            tools.push_str(",browser_use");
+        }
         cmd.args([
             "--no-builtin-tools",
             "--no-extensions",
@@ -116,20 +239,18 @@ pub fn build(
             "--no-context-files",
             "--no-approve",
             "--tools",
-            "repo_work,stack_contracts,ask,pi_docs",
+            &tools,
         ])
         .arg("-e")
         .arg(coordinator)
         .env("ARMETIQ_STACK_MANIFEST", manifest)
-        .env(
-            "ARMETIQ_STACK_TRUST_DIR",
-            credential_dir.with_file_name("ssh"),
-        )
+        .env("ARMETIQ_STACK_TRUST_DIR", trust)
         .env("ARMETIQ_STACK_PI", pi)
+        .env("ARMETIQ_STACK_WORKER_SCRATCH", worker_scratch)
         // Stack sessions load no tool_search, so every tool they list stays declared.
         .env("ARMETIQ_DEFERRED_TOOLS", "");
     }
-    if workspace_session.is_some() {
+    if workspace_session.is_some() || one_off {
         let ask_tool = scratch.join("ask-tool.js");
         let loop_verdict = scratch.join("loop-verdict.js");
         std::fs::write(&ask_tool, include_str!("ask-tool.js"))
@@ -137,140 +258,69 @@ pub fn build(
             .map_err(|err| format!("Could not prepare conversation tools: {err}"))?;
         let knowledge = scratch.join("pi-knowledge.js");
         std::fs::write(&knowledge, include_str!("pi-knowledge.js"))
-            .map_err(|err| format!("Could not prepare Pi documentation access: {err}"))?;
-        let install = executable
-            .parent()
-            .ok_or("Pi installation directory is unavailable.")?;
-        cmd.arg("-e")
-            .arg(ask_tool)
-            .arg("-e")
-            .arg(loop_verdict)
-            .arg("-e")
-            .arg(knowledge)
-            .env("ARMETIQ_PI_INSTALL", install);
-    }
-    // Stack workers use their own brokered tools on the recorded target.
-    if let Some((cwd, _, _, _)) = workspace_session.filter(|_| stack_manifest.is_none()) {
-        crate::external_mcp::apply(app, cwd, scratch, &mut cmd)?;
-        cmd.args(["--tools", "+codemode,+grep,+find,+ls"]);
-        let token_tools = scratch.join("token-tools.js");
-        let session_reader = scratch.join("session-reading.js");
-        std::fs::write(&token_tools, include_str!("token-tools.js"))
-            .and_then(|()| std::fs::write(&session_reader, include_str!("session-reading.js")))
-            .and_then(|()| {
-                std::fs::write(
-                    scratch.join("session-source.js"),
-                    include_str!("session-source.js"),
-                )
-            })
             .and_then(|()| {
                 std::fs::write(
                     scratch.join("output-excerpts.js"),
                     include_str!("output-excerpts.js"),
                 )
             })
+            .map_err(|err| format!("Could not prepare documentation and output helpers: {err}"))?;
+        cmd.arg("-e")
+            .arg(ask_tool)
+            .arg("-e")
+            .arg(loop_verdict)
+            .arg("-e")
+            .arg(knowledge);
+    }
+    if workspace_session.is_some() {
+        let session_reader = scratch.join("session-reading.js");
+        std::fs::write(&session_reader, include_str!("session-reading.js"))
             .and_then(|()| {
                 std::fs::write(
-                    scratch.join("ripgrep-options.js"),
-                    include_str!("ripgrep-options.js"),
+                    scratch.join("session-source.js"),
+                    include_str!("session-source.js"),
                 )
             })
-            .and_then(|()| {
-                std::fs::write(
-                    scratch.join("code-navigation.js"),
-                    include_str!("code-navigation.js"),
-                )
-            })
-            .and_then(|()| {
-                [
-                    ("code-tool.js", include_str!("code-tool.js")),
-                    ("memory.js", include_str!("memory.js")),
-                    ("memory-store.js", include_str!("memory-store.js")),
-                    ("memory-recall.js", include_str!("memory-recall.js")),
-                    ("tool-declarations.js", include_str!("tool-declarations.js")),
-                    ("codemode-output.js", include_str!("codemode-output.js")),
-                    ("file-tools.js", include_str!("file-tools.js")),
-                    ("read-views.js", include_str!("read-views.js")),
-                    ("enclosing-blocks.js", include_str!("enclosing-blocks.js")),
-                    ("run-output.js", include_str!("run-output.js")),
-                    ("workspace-tools.js", include_str!("workspace-tools.js")),
-                    ("wait-for.js", include_str!("wait-for.js")),
-                    ("process-status.js", include_str!("process-status.js")),
-                    ("lsp-client.js", include_str!("lsp-client.js")),
-                    ("lsp-discovery.js", include_str!("lsp-discovery.js")),
-                    ("lsp-install.js", include_str!("lsp-install.js")),
-                    ("lsp-launchers.js", include_str!("lsp-launchers.js")),
-                    ("lsp-locations.js", include_str!("lsp-locations.js")),
-                    ("lsp-navigation.js", include_str!("lsp-navigation.js")),
-                    ("lsp-owned-tcp.js", include_str!("lsp-owned-tcp.js")),
-                    ("lsp-project.js", include_str!("lsp-project.js")),
-                    ("lsp-roots.js", include_str!("lsp-roots.js")),
-                    ("lsp-servers.js", include_str!("lsp-servers.js")),
-                    ("lsp-tool-paths.js", include_str!("lsp-tool-paths.js")),
-                    ("lsp-unity.js", include_str!("lsp-unity.js")),
-                    ("lsp-vue.js", include_str!("lsp-vue.js")),
-                    ("lsp-wsl.js", include_str!("lsp-wsl.js")),
-                    ("lsp-actions.js", include_str!("lsp-actions.js")),
-                    ("ts-actions.js", include_str!("ts-actions.js")),
-                    ("code-edits.js", include_str!("code-edits.js")),
-                    ("code-actions.js", include_str!("code-actions.js")),
-                    ("code-backends.js", include_str!("code-backends.js")),
-                    ("affected-tests.js", include_str!("affected-tests.js")),
-                    ("structural-search.js", include_str!("structural-search.js")),
-                    ("program-finder.js", include_str!("program-finder.js")),
-                    ("instruction-audit.js", include_str!("instruction-audit.js")),
-                    ("local-contracts.js", include_str!("local-contracts.js")),
-                    ("stack-contracts.js", include_str!("stack-contracts.js")),
-                ]
-                .into_iter()
-                .try_for_each(|(name, source)| std::fs::write(scratch.join(name), source))
-            })
-            .and_then(|()| {
-                std::fs::write(
-                    scratch.join("mutation-check.js"),
-                    include_str!("mutation-check.js"),
-                )
-            })
-            .and_then(|()| {
-                std::fs::write(scratch.join("mcp-output.js"), include_str!("mcp-output.js"))
-            })
-            .and_then(|()| {
-                std::fs::write(scratch.join("web-tools.js"), include_str!("web-tools.js"))?;
-                std::fs::write(
-                    scratch.join("web-html.js"),
-                    include_bytes!(concat!(env!("OUT_DIR"), "/web-html.js")),
-                )
-            })
-            .and_then(|()| {
-                std::fs::write(
-                    scratch.join("name-session.js"),
-                    include_str!("name-session.js"),
-                )
-            })
-            .map_err(|err| format!("Could not prepare coding tools: {err}"))?;
+            .map_err(|err| format!("Could not prepare session reader: {err}"))?;
+        cmd.arg("-e").arg(session_reader);
+    }
+    // Stack workers use their own brokered tools on the recorded target.
+    if let Some((cwd, _, _, _)) = workspace_session.filter(|_| stack_manifest.is_none()) {
+        crate::external_mcp::apply(app, cwd, scratch, &mut cmd)?;
+        cmd.args(["--tools", "+codemode,+grep,+find,+ls"]);
+        write_coding_tools(scratch)?;
+        let token_tools = scratch.join("token-tools.js");
         cmd.arg("-e")
             .arg(token_tools)
-            .arg("-e")
-            .arg(session_reader)
             .arg("-e")
             .arg(skill_reader)
             .arg("-e")
             .arg(scratch.join("memory.js"))
             .env("ARMETIQ_MEMORY_DIR", app_data.join("memory"))
             .arg("-e")
-            .arg(scratch.join("web-tools.js"))
-            .env(
-                "ARMETIQ_WEB_SEARCH_KEYS",
-                crate::web_search_keys::env_value(),
-            )
-            .arg("-e")
             .arg(scratch.join("mcp-output.js"))
             .arg("-e")
-            .arg(scratch.join("name-session.js"))
-            .arg("-e")
-            .arg(scratch.join("tool-exposure.js"))
-            .arg("-e")
-            .arg(scratch.join("subagent.js"));
+            .arg(scratch.join("tool-exposure.js"));
+    }
+    if one_off {
+        // Keep relative file operations out of the engine's extension directory.
+        let cwd = scratch.join("work");
+        std::fs::create_dir(&cwd)
+            .map_err(|err| format!("Could not prepare the one-off working directory: {err}"))?;
+        write_web_tools(scratch)?;
+        // One-off chats have no tool_search, so keep their limited tool set visible.
+        cmd.current_dir(cwd)
+            .args(["--tools", "+bash,+grep,+read,+write"])
+            .env("ARMETIQ_DEFERRED_TOOLS", "");
+    }
+    if one_off || (workspace_session.is_some() && stack_manifest.is_none()) {
+        cmd.arg("-e").arg(scratch.join("web-tools.js")).env(
+            "ARMETIQ_WEB_SEARCH_KEYS",
+            crate::web_search_keys::env_value(),
+        );
+    }
+    if stack_manifest.is_none() {
+        cmd.arg("-e").arg(scratch.join("subagent.js"));
     }
     cmd.arg("-e")
         .arg(extension)
@@ -282,6 +332,9 @@ pub fn build(
         .arg(context_extension)
         .arg("-e")
         .arg(replay_extension)
+        .arg("-e")
+        .arg(scratch.join("provider-usage.js"))
+        .env("ARMETIQ_USAGE_FILE", app_data.join("provider-usage.json"))
         .env(
             "ARMETIQ_CONTEXT_LIMITS",
             crate::context_limits::path(&app_data),
@@ -297,7 +350,14 @@ pub fn build(
         .stdout(Stdio::piped())
         // ARMETIQ keeps a redacted tail to record why the engine stopped.
         .stderr(Stdio::piped());
-    if workspace_session.is_some() && stack_manifest.is_none() {
+    crate::issue_tracker::cli::configure_engine(&mut cmd, &app_data);
+    // With several GitHub accounts, `gh` uses the one that fits this workspace's remotes.
+    if let Some(token) = workspace_session
+        .and_then(|(cwd, ..)| crate::issue_tracker::gh_account::workspace_token(&app_data, cwd))
+    {
+        cmd.env("GH_TOKEN", token);
+    }
+    if stack_manifest.is_none() {
         crate::subagent::configure(&mut cmd, &app_data, scratch)?;
     }
     #[cfg(windows)]

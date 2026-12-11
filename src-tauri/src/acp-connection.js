@@ -32,6 +32,24 @@ export class AcpConnection {
     return this.info;
   }
 
+  async duringStartup(signal, run) {
+    const timeout = AbortSignal.timeout(30_000);
+    const startup = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const abort = () => this.close();
+    startup.addEventListener("abort", abort, { once: true });
+    try {
+      startup.throwIfAborted();
+      const result = await run();
+      startup.throwIfAborted();
+      return result;
+    } catch (error) {
+      if (timeout.aborted && !signal?.aborted) throw new AcpError("The agent timed out while starting.");
+      throw error;
+    } finally {
+      startup.removeEventListener("abort", abort);
+    }
+  }
+
   request(method, params) {
     if (this.closed) return Promise.reject(new AcpError("The agent stopped."));
     const id = this.nextId++;

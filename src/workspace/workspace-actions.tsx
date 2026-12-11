@@ -17,6 +17,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { ExtendingText } from "@/components/ui/extending-text";
+import { RevealLabel } from "@/components/ui/reveal-label";
 import type { RunConsoleTask } from "./console/console-task";
 import { CustomActionDialog } from "./custom-action-dialog";
 import {
@@ -79,11 +81,12 @@ export function WorkspaceActions({
             size="sm"
             variant="ghost"
             aria-label="Actions"
-            title="Actions"
+            className="group/reveal relative hover:z-10 focus-visible:z-10"
           >
-            <Zap aria-hidden="true" />
+            <RevealLabel className="pr-9 @sm:hidden">Actions</RevealLabel>
+            <Zap aria-hidden="true" className="relative" />
             <span className="hidden @sm:inline">Actions</span>
-            <ChevronDown aria-hidden="true" className="size-3" />
+            <ChevronDown aria-hidden="true" className="relative size-3" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent
@@ -102,13 +105,12 @@ export function WorkspaceActions({
               {actions.map(({ id, name, executable, args }) => (
                 <DropdownMenuItem
                   key={id}
-                  title={name}
                   onSelect={() =>
                     onRunTask(cwd, { kind: "command", name, executable, args })
                   }
                 >
                   <Terminal aria-hidden="true" />
-                  <span className="truncate">{name}</span>
+                  <ExtendingText className="min-w-0">{name}</ExtendingText>
                 </DropdownMenuItem>
               ))}
               <DropdownMenuItem onSelect={() => setEditorOpen(true)}>
@@ -147,9 +149,10 @@ export function WorkspaceActions({
                     <DropdownMenuItem
                       key={name}
                       onSelect={() => onRunTask(cwd, { kind: "script", name })}
-                      title={name}
                     >
-                      <span className="truncate font-mono">{name}</span>
+                      <ExtendingText className="min-w-0 font-mono">
+                        {name}
+                      </ExtendingText>
                     </DropdownMenuItem>
                   ))}
               </>

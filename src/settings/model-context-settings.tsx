@@ -10,7 +10,7 @@ import type {
 import { modelKey } from "../models/favorite-models";
 
 type Choice = ModelSettings["models"][number];
-type SaveLimit = (change: ModelSettingsChange) => Promise<void>;
+type SaveLimit = (change: ModelSettingsChange) => Promise<boolean>;
 
 export function ModelContextSettings({
   settings,

@@ -6,11 +6,14 @@
 //! `remote-targets.json` so a restored workspace can reconnect.
 
 use super::connection::Connection;
-use crate::{stack_target::Target, workspace::Workspace};
+use crate::{
+    stack_target::Target,
+    workspace::{MissingRepo, NOT_GIT_REPOSITORY, Workspace},
+};
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Output,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -81,8 +84,18 @@ fn remember(account: String, target: Target) -> Result<(), String> {
     Ok(())
 }
 
+/// The workspace path for a stack's SSH repository, saving its connection for file access.
+pub fn member_root(target: Target, path: &str) -> Result<PathBuf, String> {
+    let account = account(&target).ok_or("This is not an SSH target.")?;
+    let root = ssh_root(&account, path);
+    if targets()?.get(&account) != Some(&target) {
+        remember(account, target)?;
+    }
+    Ok(root)
+}
+
 /// The connection target and Linux path of an SSH workspace path.
-pub(super) fn target_for(root: &Path) -> Result<Option<(Target, String)>, String> {
+pub(crate) fn target_for(root: &Path) -> Result<Option<(Target, String)>, String> {
     let Some((account, path)) = ssh_location(root) else {
         return Ok(None);
     };
@@ -106,10 +119,15 @@ pub fn git(root: &Path, args: &[&str]) -> Result<Output, String> {
 
 const RESOLVE: &str = r#"
 cd -P -- "$1" 2>/dev/null || exit 3
-inside=$(git rev-parse --is-inside-work-tree 2>/dev/null)
+export LC_ALL=C GIT_DISCOVERY_ACROSS_FILESYSTEM=1
 init=0
-if [ "$inside" != true ]; then
-    if [ -n "$inside" ] || [ "$2" != init ]; then exit 4; fi
+if inside=$(git rev-parse --is-inside-work-tree 2>&1); then
+    [ "$inside" = true ] || exit 4
+else
+    case "$inside" in
+        'fatal: not a git repository (or any of the parent directories): .git') [ "$2" = init ] || exit 7 ;;
+        *) printf '%s\n' "$inside" >&2; exit 6 ;;
+    esac
     git init --quiet --template= || exit 5
     init=1
 fi
@@ -119,10 +137,14 @@ git symbolic-ref --quiet HEAD || printf '\n'
 "#;
 
 /// Opens an SSH folder as a workspace, as `workspace::open` does for a local one.
-pub fn resolve(path: &Path, allow_init: bool) -> Result<Workspace, String> {
+pub fn resolve(path: &Path, missing: MissingRepo) -> Result<Workspace, String> {
     let (account, linux) = ssh_location(path).ok_or("This is not an SSH folder.")?;
     let (connection, _) = connect(path)?;
-    let init = if allow_init { "init" } else { "" };
+    let init = if missing == MissingRepo::Init {
+        "init"
+    } else {
+        ""
+    };
     let output = connection.exec("sh", &["-c", RESOLVE, "armetiq", &linux, init], None)?;
     match output.status.code() {
         Some(0) => (),
@@ -131,8 +153,11 @@ pub fn resolve(path: &Path, allow_init: bool) -> Result<Workspace, String> {
                 "Cannot open {linux} on the SSH machine. Check that it exists and you can read it."
             ));
         }
-        Some(4) if allow_init => return Err("Selected folder is not inside a Git worktree.".into()),
-        Some(4) => return Err(format!("Checkout is no longer a Git worktree: {linux}")),
+        Some(4 | 7) if missing == MissingRepo::Reject => {
+            return Err(format!("Checkout is no longer a Git worktree: {linux}"));
+        }
+        Some(4) => return Err("Selected folder is not inside a Git worktree.".into()),
+        Some(7) => return Err(NOT_GIT_REPOSITORY.into()),
         _ => {
             let detail = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
@@ -160,12 +185,32 @@ pub fn resolve(path: &Path, allow_init: bool) -> Result<Workspace, String> {
     }
     let linked = git_dir != common_dir;
     let main_root = if linked {
-        common_dir
-            .strip_suffix("/.git")
-            .filter(|main| !main.is_empty())
-            .ok_or("Could not find the main worktree of this SSH checkout.")?
+        let output = connection.exec(
+            "git",
+            &["worktree", "list", "--porcelain", "-z"],
+            Some(root),
+        )?;
+        if !output.status.success() {
+            return Err(format!(
+                "Git could not list SSH worktrees: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let text = std::str::from_utf8(&output.stdout).map_err(|_| "Git path is not UTF-8.")?;
+        let mut fields = text.split('\0').take_while(|field| !field.is_empty());
+        let main = fields
+            .next()
+            .and_then(|field| field.strip_prefix("worktree "))
+            .filter(|main| main.starts_with('/') && *main != common_dir && *main != root)
+            .ok_or("Could not find the main worktree of this SSH checkout.")?;
+        if fields.any(|field| field == "bare") {
+            return Err(
+                "Linked worktree belongs to a bare repository with no main checkout.".into(),
+            );
+        }
+        main.to_owned()
     } else {
-        root
+        root.to_owned()
     };
     let branch = match head {
         "" => None,
@@ -179,7 +224,7 @@ pub fn resolve(path: &Path, allow_init: bool) -> Result<Workspace, String> {
     Ok(Workspace {
         selected_path: ssh_root(&account, selected),
         root: ssh_root(&account, root),
-        main_root: ssh_root(&account, main_root),
+        main_root: ssh_root(&account, &main_root),
         branch,
         initialized: initialized == "1",
         linked,
@@ -190,16 +235,14 @@ pub fn resolve(path: &Path, allow_init: bool) -> Result<Workspace, String> {
 
 /// A workspace-relative path in Linux form, refusing anything that leaves the folder.
 fn relative(path: &str) -> Result<String, String> {
-    let parts: Vec<_> = Path::new(path)
-        .components()
-        .map(|part| match part {
-            Component::Normal(name) => name.to_str().map(Some),
-            Component::CurDir => Some(None),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or("Only paths inside the workspace can be opened.")?;
-    Ok(parts.into_iter().flatten().collect::<Vec<_>>().join("/"))
+    if path.starts_with('/') || path.contains('\0') || path.split('/').any(|part| part == "..") {
+        return Err("Only paths inside the workspace can be opened.".into());
+    }
+    Ok(path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>()
+        .join("/"))
 }
 
 /// Folder entries in an SSH workspace: (name, is folder).
@@ -238,6 +281,15 @@ pub fn read_file(root: &Path, path: &str, limit: u64) -> Result<Option<(Vec<u8>,
     Ok(Some((data, reply["size"].as_u64().unwrap_or_default())))
 }
 
+pub(crate) fn quote_login_shell(value: &str) -> String {
+    // Escape backslashes outside single quotes, where fish and sh parse them alike.
+    value
+        .split('\\')
+        .map(crate::remote_folders::quote)
+        .collect::<Vec<_>>()
+        .join("\\\\")
+}
+
 /// The `ssh` command for an interactive terminal that runs `command` (a shell command line) in
 /// the SSH folder `root`.
 pub fn ssh_terminal(root: &Path, command: &str) -> Result<portable_pty::CommandBuilder, String> {
@@ -252,7 +304,9 @@ pub fn ssh_terminal(root: &Path, command: &str) -> Result<portable_pty::CommandB
     else {
         return Err("This is not an SSH folder.".into());
     };
-    let remote = format!("cd -- {} && {command}", crate::remote_folders::quote(&path));
+    let script = format!("cd -- {} && {command}", crate::remote_folders::quote(&path));
+    // OpenSSH runs this through the login shell first, which may be fish.
+    let remote = format!("exec /bin/sh -c {}", quote_login_shell(&script));
     // Known hosts are only read, so the lock isn't needed once the command is built.
     let (ssh, _lock) = crate::remote_folders::ssh_stream(
         host,
@@ -321,7 +375,7 @@ mod tests {
             Some(("me@[::1]:2222".into(), "/".into()))
         );
         assert_eq!(ssh_location(Path::new(r"C:\Users")), None);
-        assert_eq!(relative(r"src\main.rs").unwrap(), "src/main.rs");
+        assert_eq!(relative(r"src/a\b").unwrap(), r"src/a\b");
         assert_eq!(relative("").unwrap(), "");
         assert!(relative("../etc").is_err());
         assert!(relative("/etc").is_err());

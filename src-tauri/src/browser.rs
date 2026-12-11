@@ -8,6 +8,56 @@ mod research_proxy;
 #[cfg(windows)]
 mod windows;
 
+#[derive(Clone, Serialize)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct TabInfo {
+    id: u32,
+    title: String,
+    url: String,
+    loading: bool,
+    active: bool,
+    agent: bool,
+    locked: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabAction {
+    New,
+    Switch,
+    Close,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabLockAction {
+    Lock,
+    Release,
+    TakeOver,
+    Clear,
+}
+
+/// Which browser a command acts on: the tab the user sees, the agent's tab, or the research view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum View {
+    User,
+    Agent,
+    Research,
+}
+
+impl View {
+    fn of(research: Option<bool>, agent: Option<bool>) -> Self {
+        if research.unwrap_or_default() {
+            Self::Research
+        } else if agent.unwrap_or_default() {
+            Self::Agent
+        } else {
+            Self::User
+        }
+    }
+}
+
 #[derive(Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserState {
@@ -27,6 +77,15 @@ pub struct Bounds {
     y: f64,
     width: f64,
     height: f64,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct EmulatedViewport {
+    width: u32,
+    height: u32,
+    mobile: bool,
+    scale: f64,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +139,34 @@ pub struct InspectedElement {
     rect: InspectBox,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InteractAction {
+    Click,
+    Type,
+    Press,
+    Scroll,
+    Select,
+    Show,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Interaction {
+    action: InteractAction,
+    target: Option<String>,
+    index: Option<u32>,
+    x: Option<f64>,
+    y: Option<f64>,
+    text: Option<String>,
+    pages: Option<f64>,
+    // For show: the tab to bring into view; the agent's tab when absent.
+    tab: Option<u32>,
+    // Set only by the sign-in prompt after the user approves it; agent input never carries it.
+    #[serde(default)]
+    confirmed: bool,
+}
+
 #[cfg(not(windows))]
 const UNAVAILABLE: &str = "The built-in browser is available on Windows only.";
 
@@ -87,10 +174,11 @@ const UNAVAILABLE: &str = "The built-in browser is available on Windows only.";
 pub async fn browser_status(
     window: WebviewWindow,
     research: Option<bool>,
+    agent: Option<bool>,
 ) -> Result<BrowserState, String> {
     #[cfg(windows)]
     return windows::on_main(window, move |_| {
-        Ok(windows::status(research.unwrap_or_default()))
+        Ok(windows::status(View::of(research, agent)))
     })
     .await;
     #[cfg(not(windows))]
@@ -118,10 +206,13 @@ pub async fn browser_navigate(
     input: String,
     search: Option<bool>,
     research: Option<bool>,
+    new_tab: Option<bool>,
+    agent: Option<bool>,
 ) -> Result<String, String> {
     #[cfg(windows)]
     {
-        let target = destination(&input, search.unwrap_or_default())?;
+        let allow_local = !research.unwrap_or_default() && !agent.unwrap_or_default();
+        let target = destination(&input, search.unwrap_or_default(), allow_local)?;
         let proxy = if research.unwrap_or_default() {
             if target.scheme() != "https" || target.port_or_known_default() != Some(443) {
                 return Err("Rendered research requires an HTTPS address on port 443.".into());
@@ -131,7 +222,13 @@ pub async fn browser_navigate(
             None
         };
         return windows::on_main(window, move |window| {
-            windows::navigate(window, &target, proxy)?;
+            windows::navigate(
+                window,
+                &target,
+                proxy,
+                new_tab.unwrap_or_default(),
+                agent.unwrap_or_default(),
+            )?;
             Ok(target.into())
         })
         .await;
@@ -149,13 +246,89 @@ pub async fn browser_history(window: WebviewWindow, action: History) -> Result<(
 }
 
 #[tauri::command]
+pub async fn browser_emulate(
+    window: WebviewWindow,
+    tab_id: u32,
+    viewport: Option<EmulatedViewport>,
+    user_agent: Option<String>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    return windows::emulation::apply(
+        window,
+        windows::emulation::Target::User(tab_id),
+        viewport,
+        user_agent,
+    )
+    .await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+#[tauri::command]
+pub async fn browser_emulate_agent(
+    window: WebviewWindow,
+    tab_id: u32,
+    url: String,
+    navigation_id: u64,
+    viewport: Option<EmulatedViewport>,
+    user_agent: Option<String>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    return windows::emulation::apply(
+        window,
+        windows::emulation::Target::Agent {
+            tab_id,
+            url,
+            navigation_id,
+        },
+        viewport,
+        user_agent,
+    )
+    .await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+#[tauri::command]
+pub async fn browser_devtools(window: WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    return windows::on_main(window, |_| windows::devtools::open()).await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticsKind {
+    Console,
+    Network,
+    Memory,
+    Sources,
+    Performance,
+}
+
+#[tauri::command]
+pub async fn browser_diagnostics(
+    window: WebviewWindow,
+    url: String,
+    navigation_id: u64,
+    kind: DiagnosticsKind,
+) -> Result<String, String> {
+    #[cfg(windows)]
+    return windows::devtools::read(window, url, navigation_id, kind).await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+#[tauri::command]
 pub async fn browser_page(
     window: WebviewWindow,
     navigation_id: Option<u64>,
     research: Option<bool>,
+    agent: Option<bool>,
 ) -> Result<Page, String> {
     #[cfg(windows)]
-    return windows::page(window, navigation_id, research.unwrap_or_default()).await;
+    return windows::page(window, navigation_id, View::of(research, agent)).await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -164,9 +337,10 @@ pub async fn browser_page(
 pub async fn browser_capture(
     window: WebviewWindow,
     research: bool,
+    agent: Option<bool>,
 ) -> Result<BrowserCapture, String> {
     #[cfg(windows)]
-    return windows::annotate::capture(window, research).await;
+    return windows::annotate::capture(window, View::of(Some(research), agent)).await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -178,7 +352,98 @@ pub async fn browser_inspect(
     boxes: Vec<InspectBox>,
 ) -> Result<Vec<Option<InspectedElement>>, String> {
     #[cfg(windows)]
-    return windows::annotate::inspect(window, research, boxes).await;
+    return windows::annotate::inspect(window, View::of(Some(research), None), boxes).await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+/// Selects the project whose browser profile, sign-ins and open page the Browser tab uses.
+#[tauri::command]
+pub async fn browser_profile(window: WebviewWindow, key: String) -> Result<(), String> {
+    if key.len() > 4096 || key.chars().any(char::is_control) {
+        return Err("The browser profile name is invalid.".into());
+    }
+    #[cfg(windows)]
+    return windows::on_main(window, move |window| {
+        windows::tabs::select_profile(window, key)
+    })
+    .await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+/// Lists the user's Browser tabs for the current project.
+#[tauri::command]
+pub async fn browser_tabs(
+    window: WebviewWindow,
+    agent: Option<bool>,
+) -> Result<Vec<TabInfo>, String> {
+    #[cfg(windows)]
+    return windows::on_main(window, move |_| {
+        Ok(windows::tabs::list(agent.unwrap_or_default()))
+    })
+    .await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+/// Opens a blank tab, or switches or closes a tab by number; returns the tabs afterwards.
+/// The agent switches only the tab it works in, not the one the user sees.
+#[tauri::command]
+pub async fn browser_tab(
+    window: WebviewWindow,
+    action: TabAction,
+    id: Option<u32>,
+    agent: Option<bool>,
+) -> Result<Vec<TabInfo>, String> {
+    #[cfg(windows)]
+    return windows::on_main(window, move |window| {
+        let id = || id.ok_or_else(|| "Name the tab by its number.".to_string());
+        let agent = agent.unwrap_or_default();
+        match action {
+            TabAction::New => windows::tabs::open(window, None, true).map(drop),
+            TabAction::Switch => windows::tabs::switch(window, id()?, agent),
+            TabAction::Close => windows::tabs::close(window, id()?, agent),
+        }?;
+        Ok(windows::tabs::list(agent))
+    })
+    .await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+/// Manages native user input on a dedicated agent tab.
+#[tauri::command]
+pub async fn browser_tab_lock(
+    window: WebviewWindow,
+    action: TabLockAction,
+    owner: Option<String>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    return windows::on_main(window, move |window| {
+        windows::tabs::set_lock(window, action, owner)
+    })
+    .await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+/// Numbers the interactive elements in view so the agent can name them by index.
+#[tauri::command]
+pub async fn browser_elements(window: WebviewWindow) -> Result<String, String> {
+    #[cfg(windows)]
+    return windows::interact::elements(window).await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+#[tauri::command]
+pub async fn browser_interact(
+    window: WebviewWindow,
+    interaction: Interaction,
+) -> Result<String, String> {
+    #[cfg(windows)]
+    return windows::interact::run(window, interaction).await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -195,7 +460,7 @@ pub async fn browser_search_results(
 }
 
 #[cfg(any(windows, test))]
-fn destination(input: &str, search: bool) -> Result<Url, String> {
+fn destination(input: &str, search: bool, allow_local: bool) -> Result<Url, String> {
     let input = input.trim();
     if input.is_empty() || input.len() > 4096 || input.chars().any(char::is_control) {
         return Err("Enter a web address or a search up to 4,096 bytes.".into());
@@ -212,14 +477,22 @@ fn destination(input: &str, search: bool) -> Result<Url, String> {
         };
         return Url::parse(&input)
             .ok()
-            .filter(public_url)
-            .ok_or_else(|| "Only public HTTP and HTTPS addresses can be opened.".into());
+            .filter(|url| public_url(url) || (allow_local && local_url(url)))
+            .ok_or_else(|| address_error(allow_local).into());
+    }
+    if allow_local
+        && !input.chars().any(char::is_whitespace)
+        // aislop-ignore-next-line ai-slop/hardcoded-url -- HTTP is the default scheme for scheme-less local addresses, not a deployment URL.
+        && let Ok(url) = Url::parse(&format!("http://{input}"))
+        && local_url(&url)
+    {
+        return Ok(url);
     }
     let host = input.split(['/', '?', '#', ':']).next().unwrap_or_default();
     if !input.chars().any(char::is_whitespace)
         && (host.contains('.') || host.eq_ignore_ascii_case("localhost"))
     {
-        return destination(&format!("https://{input}"), false);
+        return destination(&format!("https://{input}"), false, allow_local);
     }
     if !host.is_empty()
         && input[host.len()..].starts_with(':')
@@ -227,7 +500,7 @@ fn destination(input: &str, search: bool) -> Result<Url, String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     {
-        return Err("Only public HTTP and HTTPS addresses can be opened.".into());
+        return Err(address_error(allow_local).into());
     }
     Ok(search_url(input))
 }
@@ -242,14 +515,44 @@ fn search_url(query: &str) -> Url {
 
 // This filters destinations, not DNS answers or browser subresources.
 #[cfg(any(windows, test))]
-fn public_url(url: &Url) -> bool {
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
+fn web_host(url: &Url) -> Option<&str> {
+    if matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
     {
-        return false;
+        url.host_str()
+    } else {
+        None
     }
-    let Some(host) = url.host_str() else {
+}
+
+#[cfg(any(windows, test))]
+fn address_error(allow_local: bool) -> &'static str {
+    if allow_local {
+        "Enter an HTTP or HTTPS address without sign-in details."
+    } else {
+        "Only public HTTP and HTTPS addresses can be opened."
+    }
+}
+
+#[cfg(any(windows, test))]
+fn local_url(url: &Url) -> bool {
+    let Some(host) = web_host(url) else {
+        return false;
+    };
+    if host.trim_end_matches('.') == "localhost" {
+        return true;
+    }
+    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+        Err(_) => false,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn public_url(url: &Url) -> bool {
+    let Some(host) = web_host(url) else {
         return false;
     };
     if let Ok(ip) = host.trim_matches(['[', ']']).parse() {
@@ -290,18 +593,43 @@ fn public_ip(ip: std::net::IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::destination;
+    use super::{destination, local_url};
+
+    #[test]
+    fn local_development_and_router_addresses_are_for_manual_tabs_only() {
+        for input in [
+            "localhost:3000",
+            "192.168.178.1",
+            "127.0.0.1:8080",
+            "[::1]:8000",
+        ] {
+            let url = destination(input, false, true).unwrap();
+            assert!(local_url(&url), "{input}");
+            assert_eq!(url.scheme(), "http");
+            assert!(destination(url.as_str(), false, false).is_err(), "{input}");
+        }
+        // Keep link-local metadata and the app's reserved hostname out of both modes.
+        for input in [
+            "http://169.254.169.254",
+            "http://ipc.localhost",
+            "http://user@localhost",
+        ] {
+            assert!(destination(input, false, true).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn address_bar_searches_and_opens_public_addresses_without_leaking_invalid_urls() {
-        let search = destination("Rust & Markdown", false).unwrap();
+        let search = destination("Rust & Markdown", false, false).unwrap();
         assert_eq!(search.host_str(), Some("duckduckgo.com"));
         assert_eq!(search.query_pairs().next().unwrap().1, "Rust & Markdown");
         assert_eq!(
-            destination("example.com/docs", false).unwrap().as_str(),
+            destination("example.com/docs", false, false)
+                .unwrap()
+                .as_str(),
             "https://example.com/docs"
         );
-        let forced = destination("example.com", true).unwrap();
+        let forced = destination("example.com", true, false).unwrap();
         assert_eq!(forced.host_str(), Some("duckduckgo.com"));
         for input in [
             "file:///C:/",
@@ -314,7 +642,7 @@ mod tests {
             "https://agent.dev.local.",
             "http://ipc.localhost",
         ] {
-            assert!(destination(input, false).is_err(), "{input}");
+            assert!(destination(input, false, false).is_err(), "{input}");
         }
     }
 }

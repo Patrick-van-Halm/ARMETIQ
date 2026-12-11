@@ -145,16 +145,20 @@ export async function writePlan(plan, signal) {
       throw new SymbolLookupError(`${label} changed after the preview. Nothing was written; retry.`);
     }
   }
-  const written = [];
+  const attempted = [];
   try {
     for (const entry of plan) {
+      signal?.throwIfAborted();
+      attempted.push(entry);
       await writeFile(entry.file, entry.after, "utf8");
-      written.push(entry);
     }
   } catch (error) {
-    // Restore files already written so a partial write does not leave a half-renamed tree.
-    await Promise.allSettled(written.map(({ file, before }) => writeFile(file, before, "utf8")));
-    throw new SymbolLookupError(`Could not write ${error instanceof Error ? error.message : "the change"}. Written files were restored.`);
+    // The failing write may have already truncated its file.
+    const restored = await Promise.allSettled(attempted.map(({ file, before }) => writeFile(file, before, "utf8")));
+    const unrestored = attempted.filter((_, index) => restored[index].status === "rejected").map(({ label }) => label);
+    const rollback = unrestored.length ? `Could not restore: ${unrestored.map((label) => JSON.stringify(label)).join(", ")}.`
+      : attempted.length ? "Written files were restored." : "Nothing was written.";
+    throw new SymbolLookupError(`Could not write ${error instanceof Error ? error.message : "the change"}. ${rollback}`);
   }
   return plan.map(({ file }) => file);
 }

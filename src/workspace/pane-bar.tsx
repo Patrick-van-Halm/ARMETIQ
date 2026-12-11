@@ -1,10 +1,12 @@
 import {
   FolderTree,
   Globe2,
+  ListTodo,
   type LucideIcon,
   SquareTerminal,
   Waypoints,
 } from "lucide-react";
+import { RevealLabel } from "@/components/ui/reveal-label";
 
 type PaneToggle = {
   label: string;
@@ -23,6 +25,7 @@ export function PaneBar(panes: {
   apiMap: Toggle;
   console: Toggle;
   browser: Toggle;
+  todos: Toggle;
   files: Toggle;
 }) {
   const all: [Toggle, Omit<PaneToggle, "open" | "onToggle">][] = [
@@ -49,6 +52,10 @@ export function PaneBar(panes: {
       { label: "Browser", icon: Globe2, shortcut: "Ctrl+B", keys: "Control+B" },
     ],
     [
+      panes.todos,
+      { label: "Todos", icon: ListTodo, shortcut: "Ctrl+T", keys: "Control+T" },
+    ],
+    [
       panes.files,
       {
         label: "Files",
@@ -71,17 +78,14 @@ export function PaneBar(panes: {
           aria-pressed={open}
           aria-keyshortcuts={keys}
           onClick={onToggle}
-          className="group relative flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:z-10 hover:text-foreground focus-visible:z-10 focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-muted aria-pressed:text-foreground"
+          className="group/reveal relative flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:z-10 hover:text-foreground focus-visible:z-10 focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-muted aria-pressed:text-foreground"
         >
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-2 rounded-md border border-border bg-popover pr-9 pl-2.5 text-xs font-medium whitespace-nowrap text-popover-foreground shadow-sm transition-[clip-path,opacity] duration-150 ease-out [clip-path:inset(0_0_0_100%_round_0.375rem)] opacity-0 group-hover:opacity-100 group-hover:[clip-path:inset(0_round_0.375rem)] group-focus-visible:opacity-100 group-focus-visible:[clip-path:inset(0_round_0.375rem)] motion-reduce:transition-none"
-          >
+          <RevealLabel className="pr-9">
             {label}
             <span className="font-normal text-muted-foreground">
               {shortcut}
             </span>
-          </span>
+          </RevealLabel>
           <Icon aria-hidden="true" className="relative size-4" />
         </button>
       ))}

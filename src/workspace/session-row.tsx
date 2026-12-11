@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ArchiveRestore, Copy, LoaderCircle } from "lucide-react";
-import { type KeyboardEventHandler, useId } from "react";
+import { Archive, Copy, LoaderCircle } from "lucide-react";
+import { type KeyboardEventHandler, useEffect, useId, useRef } from "react";
+import { ExtendingText } from "@/components/ui/extending-text";
+import { HoverCard } from "@/components/ui/hover-card";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -40,6 +42,7 @@ export function SessionRow({
   onKeyDown,
   onClick,
   transcript,
+  position,
 }: {
   active: boolean;
   label: string;
@@ -55,8 +58,16 @@ export function SessionRow({
   onClick: () => void;
   /** Saved session whose transcript path the context menu copies. */
   transcript?: { checkout: string; id: string } | undefined;
+  /** Row index; when the active row moves, the list scrolls to keep it visible. */
+  position?: number;
 }) {
   const gradientId = useId();
+  const rowRef = useRef<HTMLButtonElement>(null);
+  // Runs only when the active row moves, so scrolling the list by hand isn't undone.
+  useEffect(() => {
+    if (active && position !== undefined)
+      rowRef.current?.scrollIntoView({ block: "nearest" });
+  }, [active, position]);
   const toast = useToast();
   const date = timestamp ? new Date(timestamp) : null;
 
@@ -70,7 +81,7 @@ export function SessionRow({
       await navigator.clipboard.writeText(path);
       toast.show({
         id: toastId,
-        tone: "info",
+        tone: "success",
         message: "Copied transcript path.",
       });
     } catch (error) {
@@ -84,10 +95,9 @@ export function SessionRow({
 
   const row = (
     <button
+      ref={rowRef}
       type="button"
       aria-current={active ? "true" : undefined}
-      title={archived ? `Restore ${label}` : label}
-      aria-label={archived ? `Restore ${label}` : undefined}
       aria-keyshortcuts={shortcuts}
       onKeyDown={onKeyDown}
       aria-disabled={disabled || undefined}
@@ -98,26 +108,26 @@ export function SessionRow({
           : "text-muted-foreground hover:bg-accent/60 hover:text-foreground aria-disabled:opacity-50"
       }`}
     >
-      {archived && (
-        <ArchiveRestore aria-hidden="true" className="size-4 shrink-0" />
-      )}
-      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {archived && <Archive aria-hidden="true" className="size-4 shrink-0" />}
+      <ExtendingText className="min-w-0 flex-1">{label}</ExtendingText>
       {date && Number.isFinite(date.getTime()) && (
-        <time
-          className="min-w-0 truncate text-[0.7rem] font-normal text-muted-foreground tabular-nums"
-          dateTime={date.toISOString()}
-          title={date.toLocaleString()}
-        >
-          {messageTime(date, today)}
-        </time>
+        <HoverCard content={date.toLocaleString()} align="end">
+          <time
+            className="min-w-0 truncate text-[0.7rem] font-normal text-muted-foreground tabular-nums"
+            dateTime={date.toISOString()}
+          >
+            {messageTime(date, today)}
+          </time>
+        </HoverCard>
       )}
       {waiting ? (
         <>
-          <span
-            aria-hidden="true"
-            title="Waiting for your answer"
-            className="size-2.5 shrink-0 rounded-full bg-warning"
-          />
+          <HoverCard content="Waiting for your answer" align="end">
+            <span
+              aria-hidden="true"
+              className="size-2.5 shrink-0 rounded-full bg-warning"
+            />
+          </HoverCard>
           <span className="sr-only">Waiting for your answer</span>
         </>
       ) : busy ? (

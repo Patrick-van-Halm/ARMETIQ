@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useMemo } from "react";
 import { toast } from "sonner";
 import { Button } from "./button";
 import { Toaster } from "./sonner";
@@ -7,11 +7,12 @@ export type ToastOptions = {
   id: string;
   message: string;
   detail?: string | undefined;
-  tone?: "error" | "info" | undefined;
+  /** Errors stay until acknowledged; success and info time out. */
+  tone: "error" | "success" | "info";
   action?:
     | { label: string; onClick: () => void; disabled?: boolean | undefined }
     | undefined;
-  /** Stays until resolved or dismissed instead of timing out. */
+  /** Stays until resolved or dismissed instead of timing out. Errors always stay. */
   sticky?: boolean | undefined;
   /** Set false when the toast holds the only way to recover. */
   dismissible?: boolean | undefined;
@@ -27,12 +28,20 @@ let openDialogs = 0;
 function show(options: ToastOptions) {
   const { id, message, detail, tone, action, sticky, dismissible, onClose } =
     options;
-  const isError = tone !== "info";
+  const isError = tone === "error";
   const toasterId = openDialogs > 0 ? modalToaster : undefined;
-  (isError ? toast.error : toast.info)(message, {
+  // Errors need acknowledgement, so only info toasts time out.
+  const duration = sticky || isError ? Number.POSITIVE_INFINITY : 5_000;
+  toast[tone](message, {
     id,
     description: detail,
-    duration: sticky ? Number.POSITIVE_INFINITY : isError ? 10_000 : 5_000,
+    duration,
+    ...(Number.isFinite(duration)
+      ? {
+          className: "toast-timed",
+          style: { "--toast-duration": `${duration}ms` } as CSSProperties,
+        }
+      : {}),
     dismissible: dismissible !== false,
     closeButton: dismissible !== false,
     ...(toasterId ? { toasterId } : {}),

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
+const confirmOneOffCloseKey = "confirm-one-off-close";
 const preferences = new Map<string, string>();
 let pending = Promise.resolve();
 
@@ -9,6 +10,14 @@ export async function loadDesktopPreferences(): Promise<void> {
   );
   for (const [key, value] of Object.entries(values))
     preferences.set(key, value);
+}
+
+export function getConfirmOneOffClose(): boolean {
+  return desktopPreferences.read(confirmOneOffCloseKey) !== "false";
+}
+
+export function setConfirmOneOffClose(value: boolean): void {
+  desktopPreferences.write(confirmOneOffCloseKey, String(value));
 }
 
 export const desktopPreferences = {

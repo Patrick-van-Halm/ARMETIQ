@@ -9,9 +9,15 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { OptionSelect } from "@/components/option-select";
 import { isDialogOpen } from "@/lib/modal";
 import { Button } from "../components/ui/button";
+import { HoverCard } from "../components/ui/hover-card";
 import { InlineError } from "../components/ui/inline-error";
+import { RevealLabel } from "../components/ui/reveal-label";
 import { useToast } from "../components/ui/toast";
-import { type ChatImage, MAX_IMAGES } from "../engine/chat-image";
+import {
+  type ChatImage,
+  IMAGE_ONLY_PROMPT,
+  MAX_IMAGES,
+} from "../engine/chat-image";
 import { firstLoopStep } from "../engine/iterative-prompt";
 import {
   canCompose,
@@ -28,19 +34,37 @@ import {
   useFavoriteModels,
 } from "../models/favorite-models";
 import { ModelPicker } from "../models/model-picker";
+import { UsageMeter } from "../models/usage-meter";
 import { modelHotkeyHint, useModelHotkeys } from "../models/use-model-hotkeys";
 import { useProviderNames } from "../models/use-provider-names";
 import { readProviderDefaults } from "../settings/provider-defaults";
 import { SpeedControl } from "../settings/speed-control";
+import { ChangeSummary, type FileDiff } from "../workspace/files/git-changes";
 import { AskPrompt } from "./ask-prompt";
 import { ComposerScreenshots, useScreenshotPaste } from "./composer-screenshot";
+import { ContextMeter } from "./context-meter";
+import { EngineStatus } from "./engine-status";
 import { IterativePromptPanel, loopStartHint } from "./iterative-prompt-panel";
 import { AgentTimeTotal } from "./message-meta";
 import { PromptInput } from "./prompt-input";
 import { QueuedFollowUps } from "./queued-follow-ups";
+import { SubagentPanel } from "./subagent-panel";
 
 const pickerId = "composer-model-picker";
-const compactTokens = new Intl.NumberFormat(undefined, { notation: "compact" });
+const noSettings: ModelSettings = {
+  skills: null,
+  models: [],
+  active: null,
+  agents: [],
+  activeAgentId: null,
+  activeContextWindow: null,
+  supportsImages: false,
+  efforts: [],
+  effort: "",
+  speed: "default",
+};
+// The last loaded settings stand in, disabled, while the next Pi engine starts.
+let lastSettings = noSettings;
 // The transcript marks finished compactions, so only show in-flight or failed states.
 const compactionMessages = {
   running: "Compacting earlier messages to free up context…",
@@ -61,12 +85,19 @@ function ModelControls({
   nameOf,
   onChange,
 }: {
-  settings: ModelSettings;
+  settings: ModelSettings | null;
   disabled: boolean;
   nameOf: (provider: string) => string;
   onChange: (change: ModelSettingsChange) => void;
 }) {
-  const { models, active, efforts, effort, speed } = settings;
+  const pending = settings === null;
+  useEffect(() => {
+    if (settings) lastSettings = settings;
+  }, [settings]);
+  const { models, active, agents, activeAgentId, efforts, effort, speed } =
+    settings ?? lastSettings;
+  const agentActive = activeAgentId !== null;
+  const locked = disabled || pending;
   const toast = useToast();
   const favorites = useFavoriteModels();
   const selected = models.find(
@@ -91,7 +122,8 @@ function ModelControls({
   }
 
   useModelHotkeys({
-    enabled: !disabled && models.length > 0,
+    enabled: !locked && (models.length > 0 || agents.length > 0),
+    cyclingEnabled: !agentActive && models.length > 0,
     models,
     favorites,
     current,
@@ -108,10 +140,10 @@ function ModelControls({
       }),
   });
 
-  if (!models.length) return null;
+  if (!pending && !models.length && !agents.length) return null;
   return (
     <fieldset
-      disabled={disabled}
+      disabled={locked}
       className="flex min-w-0 flex-wrap items-center gap-0.5"
     >
       <legend className="sr-only">Model settings</legend>
@@ -119,23 +151,32 @@ function ModelControls({
         id={pickerId}
         models={models}
         value={current}
+        agents={{
+          options: agents,
+          activeId: activeAgentId,
+          onSelect: (id) => onChange({ kind: "agent", id }),
+        }}
         nameOf={nameOf}
         shortcut="Ctrl+M"
-        hint={modelHotkeyHint}
-        disabled={disabled}
+        hint={
+          agentActive
+            ? "Choose a model to change effort or speed"
+            : modelHotkeyHint
+        }
+        disabled={locked}
         triggerClassName={`${settingsTriggerClass} max-w-52`}
         onChange={(model) => {
           if (model) select(model);
         }}
       />
-      {efforts.length > 0 && (
+      {!agentActive && (efforts.length > 0 || pending) && (
         <OptionSelect
           label="Reasoning effort"
-          title="Reasoning effort"
           size="sm"
           className={settingsTriggerClass}
           value={efforts.includes(effort) ? effort : ""}
           placeholder="Effort"
+          disabled={locked}
           options={efforts.map((level) => ({
             value: level,
             label: formatEffort(level),
@@ -143,12 +184,12 @@ function ModelControls({
           onValueChange={(level) => onChange({ kind: "effort", level })}
         />
       )}
-      {selected && (
+      {!agentActive && (selected || pending) && (
         <SpeedControl
-          provider={selected.provider}
-          speeds={selected.speeds}
+          provider={selected?.provider ?? ""}
+          speeds={selected?.speeds ?? []}
           value={speed}
-          disabled={disabled}
+          disabled={locked}
           size="sm"
           className={settingsTriggerClass}
           onChange={(next) => onChange({ kind: "speed", speed: next })}
@@ -163,10 +204,17 @@ type ComposerProps = {
   needsProvider: boolean;
   emptyConversation: boolean;
   connectButton: ReactNode;
+  /** Uncommitted Git changes summarized above the input. */
+  changes?: FileDiff[];
+  /** Opens a changed file from the summary list. */
+  onOpenFile?: ((path: string) => void) | undefined;
   /** Adds pane context, such as a graph selection, to the message when it is sent. */
   attach?: {
     text: (draft: string) => string;
     images: ChatImage[];
+    imagePending: boolean;
+    blocked: boolean;
+    summary?: string;
     onSent: () => void;
   };
 };
@@ -181,6 +229,8 @@ function SessionComposer({
   emptyConversation,
   connectButton,
   attach,
+  changes,
+  onOpenFile,
 }: ComposerProps) {
   const { state } = pi;
   const {
@@ -195,17 +245,6 @@ function SessionComposer({
     sessionTokens,
   } = state;
   const contextWindow = modelSettings?.activeContextWindow ?? null;
-  const tokenCount = contextTokens ?? contextWindow ?? sessionTokens;
-  const tokenTooltip = [
-    contextTokens !== null &&
-      `Estimated context: ${contextTokens.toLocaleString()} tokens`,
-    contextWindow !== null &&
-      `Context limit: ${contextWindow.toLocaleString()} tokens`,
-    sessionTokens !== null &&
-      `Session total: ${sessionTokens.toLocaleString()} tokens`,
-  ]
-    .filter(Boolean)
-    .join(" · ");
   const screenshot = useScreenshotPaste(draftImages.length, (images) => {
     if (session)
       pi.setDraftImages(session.processId, (current) =>
@@ -221,30 +260,45 @@ function SessionComposer({
   const active = modelSettings?.active;
   const supportsImages = modelSettings?.supportsImages === true;
   const hasText = Boolean(state.draft.trim());
-  const screenshotHint = !supportsImages
-    ? "Choose a model that supports images or remove the screenshots."
-    : !hasText
-      ? "Add a message to send with your screenshots."
-      : null;
-  const recipient = active
-    ? (modelSettings.models.find(
-        (model) => modelKey(model) === modelKey(active),
-      )?.name ?? active.id)
-    : null;
+  const screenshotHint = supportsImages
+    ? null
+    : "Choose a model that supports images or remove the screenshots.";
+  const agentName = modelSettings?.agents.find(
+    ({ id }) => id === modelSettings.activeAgentId,
+  )?.name;
+  const recipient =
+    agentName ??
+    (active
+      ? (modelSettings.models.find(
+          (model) => modelKey(model) === modelKey(active),
+        )?.name ?? active.id)
+      : null);
   const promptLabel = recipient ? `Message ${recipient}` : "Message";
   const ask = dialogs[0]?.method === "ask" ? dialogs[0] : null;
-  const canMessage = canCompose(state);
+  const canMessage = canCompose(state) && !attach?.blocked;
+  const attachmentHint = supportsImages
+    ? attach?.imagePending
+      ? "Preparing the annotated screenshot…"
+      : attach && attach.images.length + draftImages.length > MAX_IMAGES
+        ? "Remove a pasted screenshot to include the annotated screenshot."
+        : null
+    : attach && (attach.imagePending || attach.images.length)
+      ? "This model can receive your marks as text, but not the screenshot."
+      : null;
+  const attachmentStatus = attachmentHint ?? attach?.summary;
   const canSend =
     canMessage &&
     !loop &&
-    hasText &&
+    (hasText || draftImages.length > 0) &&
     !screenshot.reading &&
+    !(supportsImages && attachmentHint) &&
     (!draftImages.length || supportsImages) &&
     !state.stopping &&
     (isRunning || !state.steeringId);
   const prompt = useRef<HTMLDivElement>(null);
   const [loopOpen, setLoopOpen] = useState(false);
-  const canLoop = canMessage && !isRunning && !state.steeringId;
+  const canLoop =
+    Boolean(state.workspace) && canMessage && !isRunning && !state.steeringId;
   const loopEditing = loopOpen && canLoop;
   const canStartLoop = loopEditing && firstLoopStep(state.loopPlan) !== null;
   function closeLoop() {
@@ -290,15 +344,34 @@ function SessionComposer({
     )
   ) : (
     <footer className="px-4 pt-1 pb-3 sm:px-6">
+      {state.subagents.length > 0 && (
+        <div className="mx-auto max-w-3xl">
+          <SubagentPanel subagents={state.subagents} />
+        </div>
+      )}
       {ask && !providerAuth && (
         <div className="mx-auto max-w-3xl">
           <AskPrompt key={ask.id} request={ask} onAnswer={pi.answerDialog} />
         </div>
       )}
+      {attachmentStatus && (
+        <p
+          role="status"
+          className="mx-auto max-w-3xl pb-1 text-xs text-muted-foreground"
+        >
+          {attachmentStatus}
+        </p>
+      )}
       <form
         className="mx-auto max-w-3xl"
         onSubmit={(event) => {
           event.preventDefault();
+          const current = pi.readState();
+          if (
+            current.session?.processId !== session?.processId ||
+            !canCompose(current)
+          )
+            return;
           if (loopEditing) startLoop();
           else if (canSend) {
             screenshot.clearError();
@@ -309,6 +382,7 @@ function SessionComposer({
                   [...current, ...attach.images].slice(0, MAX_IMAGES),
                 );
             }
+            if (!pi.readState().draft.trim()) pi.setDraft(IMAGE_ONLY_PROMPT);
             pi.sendPrompt();
             attach?.onSent();
           }
@@ -350,6 +424,7 @@ function SessionComposer({
             </p>
           )}
         </div>
+        {changes && <ChangeSummary files={changes} onOpenFile={onOpenFile} />}
         <div className="rounded-lg border border-input bg-card transition-colors focus-within:border-primary/60">
           {loopEditing && (
             <IterativePromptPanel
@@ -359,7 +434,11 @@ function SessionComposer({
               onClose={closeLoop}
             />
           )}
-          <div hidden={loopEditing}>
+          <div hidden={loopEditing} className="relative">
+            <EngineStatus
+              state={state}
+              className="absolute top-2 right-2 z-10"
+            />
             <label htmlFor="prompt" className="sr-only">
               {promptLabel}
             </label>
@@ -384,18 +463,13 @@ function SessionComposer({
             <PromptInput
               id="prompt"
               prompt={prompt}
-              root={
-                state.workspace?.stackName ? undefined : state.workspace?.root
-              }
+              root={state.workspace?.root}
               sessionId={session?.id ?? ""}
               processId={session?.processId ?? ""}
-              stack={Boolean(state.workspace?.stackName)}
               skills={modelSettings?.skills}
               skillsUnavailable={Boolean(modelSettingsError)}
-              sessionCheckouts={
-                state.workspace?.stackName ? null : pi.mentionCheckouts()
-              }
-              className="max-h-48 min-h-12 resize-none border-0 bg-transparent px-3 pt-2.5 pb-1 shadow-none focus-visible:ring-0 focus-visible:outline-none"
+              sessionCheckouts={pi.mentionCheckouts()}
+              className="max-h-48 min-h-12 resize-none border-0 bg-transparent pt-2.5 pr-9 pl-3 pb-1 shadow-none focus-visible:ring-0 focus-visible:outline-none"
               placeholder={
                 ask
                   ? "Answer the question above to continue"
@@ -406,7 +480,9 @@ function SessionComposer({
                         ? "Draft a message for after the loop…"
                         : isRunning
                           ? "Write a follow-up… (Enter to queue)"
-                          : `${promptLabel}… (@ for files or folders, / for skills, # for sessions${supportsImages ? ", or paste a screenshot" : ""})`
+                          : state.workspace
+                            ? `${promptLabel}… (@ for files or folders, / for skills, # for sessions${supportsImages ? ", or paste a screenshot" : ""})`
+                            : `${promptLabel}…`
                     : "Open a session to send a message"
               }
               draft={state.draft}
@@ -428,8 +504,12 @@ function SessionComposer({
             />
           </div>
           <div className="flex flex-wrap items-center gap-1 px-2 pb-2">
-            <div className="min-w-0 flex-[1_1_10rem]">
-              {modelSettings && (
+            <div className="flex min-w-0 flex-[1_1_10rem] items-center gap-0.5">
+              <UsageMeter
+                provider={modelSettings?.active?.provider}
+                providerName={nameOf(modelSettings?.active?.provider ?? "")}
+              />
+              {(modelSettings || !modelSettingsError) && (
                 <ModelControls
                   settings={modelSettings}
                   disabled={!canUseSession(state)}
@@ -443,40 +523,35 @@ function SessionComposer({
                 items={state.items}
                 running={Boolean(state.run)}
               />
-              {tokenCount !== null && (
-                <span
-                  className="px-1 text-muted-foreground text-xs tabular-nums"
-                  title={tokenTooltip}
-                >
-                  {compactTokens.format(tokenCount)}
-                  {contextTokens !== null &&
-                    contextWindow !== null &&
-                    ` / ${compactTokens.format(contextWindow)}`}{" "}
-                  {contextTokens !== null
-                    ? "context tokens"
-                    : contextWindow !== null
-                      ? "context limit"
-                      : "session tokens"}
-                </span>
+              {(contextTokens ?? contextWindow ?? sessionTokens) !== null && (
+                <ContextMeter
+                  contextTokens={contextTokens}
+                  contextWindow={contextWindow}
+                  sessionTokens={sessionTokens}
+                />
               )}
               {contextTokens !== null &&
                 contextTokens > MIN_COMPACT_TOKENS &&
                 !isRunning && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-label="Compact"
-                    title="Summarize earlier messages to free up context"
-                    disabled={!canMessage || Boolean(state.steeringId)}
-                    onClick={() => void pi.summarize()}
+                  <HoverCard
+                    content="Summarize earlier messages to free up context"
+                    side="top"
                   >
-                    <ListCollapse
-                      aria-hidden="true"
-                      className="max-[760px]:hidden"
-                    />
-                    Compact
-                  </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label="Compact"
+                      disabled={!canMessage || Boolean(state.steeringId)}
+                      onClick={() => void pi.summarize()}
+                    >
+                      <ListCollapse
+                        aria-hidden="true"
+                        className="max-[760px]:hidden"
+                      />
+                      Compact
+                    </Button>
+                  </HoverCard>
                 )}
               {!isRunning && (
                 <Button
@@ -485,13 +560,16 @@ function SessionComposer({
                   variant={loopEditing ? "secondary" : "ghost"}
                   aria-label="Loop prompts"
                   aria-pressed={loopEditing}
-                  title={loopEditing ? "Back to message" : "Loop prompts"}
                   disabled={!canLoop}
+                  className="group/reveal relative hover:z-10 focus-visible:z-10"
                   onClick={() =>
                     loopEditing ? closeLoop() : setLoopOpen(true)
                   }
                 >
-                  <Repeat2 aria-hidden="true" />
+                  <RevealLabel className="pr-9">
+                    {loopEditing ? "Back to message" : "Loop prompts"}
+                  </RevealLabel>
+                  <Repeat2 aria-hidden="true" className="relative" />
                 </Button>
               )}
               {isRunning && (
@@ -501,59 +579,91 @@ function SessionComposer({
                   // Stop owns the primary slot unless a follow-up is ready to queue.
                   variant={loop || !hasText ? "default" : "secondary"}
                   size={loop ? "sm" : "icon-sm"}
+                  className={
+                    loop
+                      ? undefined
+                      : "group/reveal relative hover:z-10 focus-visible:z-10"
+                  }
                   aria-label={
                     state.stopping ? "Stopping" : loop ? "Stop loop" : "Stop"
                   }
-                  title={loop ? "Stop the loop" : "Stop the current run"}
                   disabled={state.stopping}
                   onClick={() => void pi.stopRun()}
                 >
+                  {!loop && (
+                    <RevealLabel className="pr-9">
+                      Stop the current run
+                    </RevealLabel>
+                  )}
                   {state.stopping ? (
                     <LoaderCircle
                       aria-hidden="true"
-                      className="motion-safe:animate-spin"
+                      className="relative motion-safe:animate-spin"
                     />
                   ) : (
                     <Square
                       aria-hidden="true"
-                      className="size-2.5 rounded-[2px] fill-current"
+                      className="relative size-2.5 rounded-[2px] fill-current"
                     />
                   )}
                   {loop && (state.stopping ? "Stopping…" : "Stop loop")}
                 </Button>
               )}
               {loopEditing ? (
-                <Button
-                  type="submit"
-                  size="sm"
-                  aria-keyshortcuts="Control+Enter"
-                  title={
+                <HoverCard
+                  content={
                     loopStartHint(state.loopPlan) ?? "Start loop (Ctrl+Enter)"
                   }
-                  disabled={!canStartLoop}
+                  side="top"
+                  align="end"
                 >
-                  <Repeat2 aria-hidden="true" /> Start loop
-                </Button>
+                  <span className="inline-flex">
+                    <Button
+                      type="submit"
+                      size="sm"
+                      aria-keyshortcuts="Control+Enter"
+                      disabled={!canStartLoop}
+                    >
+                      <Repeat2 aria-hidden="true" /> Start loop
+                    </Button>
+                  </span>
+                </HoverCard>
               ) : (
-                (!isRunning || (!loop && hasText)) && (
+                (!isRunning || (!loop && hasText)) &&
+                (isRunning && !loop ? (
+                  <HoverCard
+                    content="Queue follow-up (Enter)"
+                    side="top"
+                    align="end"
+                  >
+                    <Button
+                      type="submit"
+                      size="sm"
+                      aria-label="Queue follow-up"
+                      aria-keyshortcuts="Enter"
+                      disabled={!canSend}
+                    >
+                      Queue
+                    </Button>
+                  </HoverCard>
+                ) : (
                   <Button
                     type="submit"
-                    size={isRunning ? "sm" : "icon-sm"}
-                    aria-label={isRunning && !loop ? "Queue follow-up" : "Send"}
-                    title={
-                      isRunning && !loop
-                        ? "Queue follow-up (Enter)"
-                        : "Send (Enter)"
-                    }
+                    size="icon-sm"
+                    aria-label="Send"
+                    aria-keyshortcuts="Enter"
+                    className="group/reveal relative hover:z-10 focus-visible:z-10"
                     disabled={!canSend}
                   >
-                    {isRunning && !loop ? (
-                      "Queue"
-                    ) : (
-                      <ArrowUp aria-hidden="true" />
-                    )}
+                    <RevealLabel className="pr-9">
+                      Send
+                      <span className="font-normal text-muted-foreground">
+                        Enter
+                      </span>
+                    </RevealLabel>
+                    <ArrowUp aria-hidden="true" className="relative" />
                   </Button>
-                )
+                ))
               )}
             </div>
           </div>

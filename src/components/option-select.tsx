@@ -1,4 +1,5 @@
 import { cn } from "cn";
+import { HoverCard } from "@/components/ui/hover-card";
 import {
   Select,
   SelectContent,
@@ -31,7 +32,7 @@ export function OptionSelect({
   options,
   placeholder,
   disabled,
-  title,
+  hoverNote,
   className,
   size = "default",
   onValueChange,
@@ -44,7 +45,7 @@ export function OptionSelect({
   options: SelectOption[];
   placeholder?: string | undefined;
   disabled?: boolean | undefined;
-  title?: string | undefined;
+  hoverNote?: string | undefined;
   className?: string | undefined;
   size?: "sm" | "default" | undefined;
   onValueChange: (value: string) => void;
@@ -68,16 +69,17 @@ export function OptionSelect({
       disabled={disabled}
       onValueChange={(next) => onValueChange(fromItem(next))}
     >
-      <SelectTrigger
-        id={id}
-        aria-label={label}
-        title={title}
-        size={size}
-        data-initial-focus={rest["data-initial-focus"] ? "" : undefined}
-        className={cn("w-full min-w-0", className)}
-      >
-        <SelectValue placeholder={placeholder} />
-      </SelectTrigger>
+      <HoverCard content={hoverNote}>
+        <SelectTrigger
+          id={id}
+          aria-label={label}
+          size={size}
+          data-initial-focus={rest["data-initial-focus"] ? "" : undefined}
+          className={cn("w-full min-w-0", className)}
+        >
+          <SelectValue placeholder={placeholder} />
+        </SelectTrigger>
+      </HoverCard>
       <SelectContent position="popper">
         {groups.map((group) =>
           group === undefined ? (

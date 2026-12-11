@@ -13,13 +13,38 @@ import {
   type Trace,
   withMeta,
 } from "./run-trace-rows";
-import { identifier, meta, number, usage } from "./run-trace-store";
+import { label, meta, number, usage, uuid } from "./run-trace-store";
+import { interruptWorkers, recordWorker } from "./run-trace-workers";
 
-let engineStartedAt: number | undefined;
+function interruptEngine(
+  trace: Trace,
+  status: "error" | "aborted",
+  now: number,
+) {
+  closeRun(trace, status, now);
+  if (trace.compaction) {
+    finish(trace, trace.compaction, status, now);
+    trace.compaction = undefined;
+  }
+  interruptWorkers(trace, now);
+}
 
-/** Marks the start of a new engine process, to time it until ready. */
-export function markTraceEngineStarting(): void {
-  engineStartedAt = Date.now();
+/** The native ID changes only when the engine changes, not when it replays history. */
+export function observeEngine(trace: Trace, value: unknown, now: number) {
+  const engineId = uuid(value);
+  if (!engineId || engineId === trace.engineId) return;
+  if (trace.engineId) interruptEngine(trace, "aborted", now);
+  trace.engineId = engineId;
+  if (trace.run && !trace.run.engineId) replace(trace, trace.run, { engineId });
+}
+
+function recordVisibleText(trace: Trace, now: number) {
+  for (const row of [
+    trace.run,
+    trace.attemptStartKnown ? trace.attempt : undefined,
+  ])
+    if (row && row.firstVisibleTextMs === undefined)
+      replace(trace, row, { firstVisibleTextMs: elapsed(row.startedAt, now) });
 }
 
 function recordStream(
@@ -29,25 +54,21 @@ function recordStream(
 ) {
   const run = trace.run;
   if (!run) return;
-  if (run.meta?.firstTokenMs === undefined)
-    withMeta(trace, run, { firstTokenMs: elapsed(run.startedAt, now) });
-  const attempt = trace.attempt ?? startModel(trace, undefined, now);
-  if (attempt.meta?.firstTokenMs === undefined)
-    withMeta(trace, attempt, {
-      firstTokenMs: elapsed(attempt.startedAt, now),
-    });
+  const attempt = trace.attempt ?? startModel(trace, undefined, now, true);
+  if (
+    (update.type === "text_delta" ||
+      update.type === "thinking_delta" ||
+      update.type === "toolcall_delta") &&
+    typeof update.delta === "string" &&
+    update.delta.length
+  ) {
+    for (const row of [run, trace.attemptStartKnown ? attempt : undefined])
+      if (row && row.meta?.firstStreamUpdateMs === undefined)
+        withMeta(trace, row, {
+          firstStreamUpdateMs: elapsed(row.startedAt, now),
+        });
+  }
   switch (update.type) {
-    case "text_delta":
-      if (typeof update.delta !== "string" || !update.delta) return;
-      if (trace.run?.firstTextMs === undefined && trace.run)
-        replace(trace, trace.run, {
-          firstTextMs: elapsed(trace.run.startedAt, now),
-        });
-      if (trace.attempt && trace.attempt.firstTextMs === undefined)
-        replace(trace, trace.attempt, {
-          firstTextMs: elapsed(trace.attempt.startedAt, now),
-        });
-      return;
     case "thinking_start":
       trace.thinkingStartedAt = now;
       return;
@@ -86,11 +107,13 @@ function recordMessage(
   trace: Trace,
   event: Record<string, unknown>,
   now: number,
+  visibleText: boolean,
 ) {
-  if (!trace.run) return;
+  if (!trace.run || event.replayed === true) return;
   if (event.type === "message_update") {
     const update = record(event.assistantMessageEvent);
     if (update) recordStream(trace, update, now);
+    if (visibleText) recordVisibleText(trace, now);
     return;
   }
   const message = record(event.message);
@@ -100,8 +123,11 @@ function recordMessage(
     startModel(trace, message, now);
     return;
   }
-  const attempt = trace.attempt ?? startModel(trace, message, now);
-  const model = identifier(message.model) ?? attempt.model;
+  if (!trace.attempt) startModel(trace, message, now, true);
+  if (visibleText) recordVisibleText(trace, now);
+  const attempt = trace.attempt;
+  if (!attempt) return;
+  const model = label(message.model, true) ?? attempt.model;
   const status =
     message.stopReason === "error"
       ? "error"
@@ -111,14 +137,12 @@ function recordMessage(
   const row = finish(trace, attempt, status, now, {
     name: model ?? attempt.name,
     model,
-    provider: identifier(message.provider) ?? attempt.provider,
+    provider: label(message.provider) ?? attempt.provider,
     usage: usage(message.usage),
   });
   withMeta(trace, row, {
     stopReason: message.stopReason,
-    rawStopReason: message.rawStopReason,
     responseModel: message.responseModel,
-    api: message.api,
     thinkingLevel: message.thinkingLevel,
     providerThinkingLevel: message.providerThinkingLevel,
     errorCategory: errorCategory(message.errorMessage),
@@ -141,7 +165,7 @@ function recordTool(trace: Trace, event: Record<string, unknown>, now: number) {
       id,
       add(trace, {
         kind: "tool",
-        name: identifier(event.toolName) ?? "Tool",
+        name: label(event.toolName) ?? "Tool",
         startedAt: now,
         status: "running",
       }),
@@ -169,7 +193,7 @@ function recordTool(trace: Trace, event: Record<string, unknown>, now: number) {
   } else {
     add(trace, {
       kind: "tool",
-      name: identifier(event.toolName) ?? "Tool",
+      name: label(event.toolName) ?? "Tool",
       startedAt: now,
       status,
       durationMs,
@@ -217,18 +241,23 @@ function recordCompaction(
 function recordHost(trace: Trace, event: Record<string, unknown>, now: number) {
   switch (event.type) {
     case "host_ready": {
-      const startup =
-        engineStartedAt === undefined
-          ? undefined
-          : elapsed(engineStartedAt, now);
-      engineStartedAt = undefined;
-      point(trace, "Engine ready", now, "completed", {}, startup);
+      const startup = number(event.startupMs);
+      point(
+        trace,
+        "Engine ready",
+        now - (startup ?? 0),
+        "completed",
+        undefined,
+        startup,
+      );
       return;
     }
-    case "host_engine_restarted":
-      closeRun(trace, "aborted", now);
-      point(trace, "Engine restarted", now);
+    case "host_engine_restarted": {
+      interruptEngine(trace, "aborted", now);
+      const row = point(trace, "Engine restarted", now);
+      replace(trace, row, { previousEngineId: uuid(event.previousEngineId) });
       return;
+    }
     case "host_token_usage":
       if (trace.run)
         withMeta(trace, trace.run, {
@@ -238,8 +267,9 @@ function recordHost(trace: Trace, event: Record<string, unknown>, now: number) {
       return;
   }
   const status =
-    trace.run || event.type === "host_error" ? "error" : "completed";
-  closeRun(trace, status, now);
+    trace.run || trace.compaction || event.type === "host_error"
+      ? "error"
+      : "completed";
   point(
     trace,
     event.type === "host_error" ? "Engine error" : "Engine disconnected",
@@ -247,6 +277,7 @@ function recordHost(trace: Trace, event: Record<string, unknown>, now: number) {
     status,
     { errorCategory: errorCategory(event.message ?? event.error) },
   );
+  interruptEngine(trace, "error", now);
 }
 
 const retryNames: Record<string, string> = {
@@ -266,8 +297,6 @@ function recordRetry(
     attempt: event.attempt,
     maxAttempts: event.maxAttempts,
     delayMs: event.delayMs,
-    source: event.source,
-    reason: event.reason,
     errorCategory: errorCategory(event.errorMessage ?? event.finalError),
   };
   const failed = event.success === false;
@@ -288,29 +317,30 @@ function recordResponse(
   trace: Trace,
   event: Record<string, unknown>,
   now: number,
+  handledPromptStatus: "error" | "completed" | undefined,
 ) {
   if (event.command === "prompt" && trace.run) {
-    if (event.success === false) {
-      closeRun(trace, "error", now);
+    const handled =
+      event.success === true && record(event.data)?.disposition === "handled";
+    if (
+      event.success === false ||
+      (handled && handledPromptStatus === "error")
+    ) {
       point(trace, "Prompt rejected", now, "error", {
         errorCategory: errorCategory(event.error),
       });
-    } else if (
-      event.success === true &&
-      record(event.data)?.disposition === "handled"
-    )
+      closeRun(trace, "error", now);
+    } else if (handled && handledPromptStatus === "completed")
       closeRun(trace, "completed", now);
     return;
   }
-  if (event.success === false)
+  if (event.success === false) {
+    if (event.command === "abort") trace.stopRequestedAt = undefined;
     point(trace, "Command failed", now, "error", {
       command: event.command,
       errorCategory: errorCategory(event.error),
     });
-}
-
-function basename(value: unknown) {
-  return typeof value === "string" ? value.split(/[\\/]/).pop() : undefined;
+  }
 }
 
 /** Applies one Pi event to a session trace. */
@@ -318,6 +348,8 @@ export function applyTraceEvent(
   trace: Trace,
   event: Record<string, unknown>,
   now: number,
+  visibleText = false,
+  handledPromptStatus?: "error" | "completed",
 ): void {
   switch (event.type) {
     case "agent_start":
@@ -353,7 +385,7 @@ export function applyTraceEvent(
     case "message_start":
     case "message_update":
     case "message_end":
-      recordMessage(trace, event, now);
+      recordMessage(trace, event, now, visibleText);
       break;
     case "tool_execution_start":
     case "tool_execution_update":
@@ -393,19 +425,18 @@ export function applyTraceEvent(
       point(trace, "Session renamed", now);
       break;
     case "entry_appended":
-      point(trace, "Extension entry added", now, "completed", {
-        entryType: record(event.entry)?.type,
-      });
+      point(trace, "Extension entry added", now);
       break;
     case "extension_error":
       point(trace, "Extension error", now, "error", {
-        extension: basename(event.extensionPath),
-        hook: event.event,
         errorCategory: errorCategory(event.error),
       });
       break;
+    case "extension_ui_request":
+      recordWorker(trace, event, now);
+      break;
     case "response":
-      recordResponse(trace, event, now);
+      recordResponse(trace, event, now, handledPromptStatus);
       break;
   }
 }

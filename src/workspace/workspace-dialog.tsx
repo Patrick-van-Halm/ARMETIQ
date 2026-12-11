@@ -24,7 +24,7 @@ export function WorkspaceDialog({
   open: boolean;
   onClose: () => void;
   /** Opens a folder as the workspace and returns an error message on failure. */
-  onOpenFolder: (folder: string) => Promise<string | null>;
+  onOpenFolder: (folder: string, initGit?: boolean) => Promise<string | null>;
 }) {
   const [chosen, setChosen] = useState<Source | null>(null);
   const [distros, setDistros] = useState<string[] | null>(null);
@@ -78,8 +78,8 @@ export function WorkspaceDialog({
       setDraft={setSshDraft}
       selection={sshSelection}
       setSelection={setSshSelection}
-      onOpenFolder={async (folder) => {
-        const failure = await onOpenFolder(folder);
+      onOpenFolder={async (folder, initGit) => {
+        const failure = await onOpenFolder(folder, initGit);
         if (!failure) onClose();
         return failure;
       }}

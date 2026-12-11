@@ -1,5 +1,7 @@
 import { desktopPreferences } from "../settings/desktop-preferences";
-import { applyTraceEvent } from "./run-trace-events";
+import { record } from "./pi-events";
+import type { SessionView } from "./pi-workspace-state";
+import { applyTraceEvent, observeEngine } from "./run-trace-events";
 import {
   closeRun,
   elapsed,
@@ -11,14 +13,13 @@ import {
 import {
   appendTrace,
   clearTraces,
-  identifier,
   loadTraces,
   meta,
   type StoredTrace,
   type TraceEvent,
+  uuid,
 } from "./run-trace-store";
 
-export { markTraceEngineStarting } from "./run-trace-events";
 export type { TraceEvent } from "./run-trace-store";
 
 const preferenceKey = "armetiq.run-trace.enabled";
@@ -45,7 +46,7 @@ let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
 let loaded = false;
 
-let loadGeneration = 0;
+let traceGeneration = 0;
 
 function notify() {
   sessionIds = [...traces.keys()].reverse();
@@ -57,24 +58,30 @@ function save() {
   saveTimer = undefined;
   if (!loaded || !dirty.size) return;
   const ids = [...dirty];
+  const generation = traceGeneration;
   dirty.clear();
-  // One write at a time, so a row snapshot is never appended twice.
-  saving = saving.then(() => flush(ids));
+  // Serialize appends with each other and with clearing on opt-out.
+  saving = saving.then(() => flush(ids, generation));
 }
 
-async function flush(ids: readonly string[]) {
+async function flush(ids: readonly string[], generation: number) {
   for (const id of ids) {
+    if (generation !== traceGeneration) return;
     const rows = traces.get(id)?.rows.filter((row) => !saved.has(row));
-    if (!enabled || !rows?.length) continue;
+    if (!rows?.length) continue;
     const written = await appendTrace(id, rows).catch(() => false);
-    // Pi writes the session log after the first reply; keep rows until then.
+    if (generation !== traceGeneration) return;
     if (written) for (const row of rows) saved.add(row);
-    else if (enabled && traces.has(id)) dirty.add(id);
+    else {
+      // Pi may create the session log without emitting another renderer event.
+      dirty.add(id);
+      scheduleSave(5_000);
+    }
   }
 }
 
-function scheduleSave() {
-  saveTimer ??= setTimeout(save, 250);
+function scheduleSave(delay = 250) {
+  saveTimer ??= setTimeout(save, delay);
 }
 
 /** Adds saved history ahead of anything recorded while it loaded. */
@@ -102,12 +109,12 @@ function merge(stored: readonly StoredTrace[]) {
 }
 
 function startLoading() {
-  const generation = ++loadGeneration;
+  const generation = ++traceGeneration;
   loaded = false;
   void loadTraces()
     .catch(() => [])
     .then((stored) => {
-      if (generation === loadGeneration && enabled) merge(stored);
+      if (generation === traceGeneration && enabled) merge(stored);
     });
 }
 
@@ -129,21 +136,25 @@ export function getTraceEnabled(): boolean {
   return enabled;
 }
 
-export function setTraceEnabled(next: boolean): void {
-  if (enabled === next) return;
+export async function setTraceEnabled(next: boolean): Promise<void> {
+  if (enabled === next && next) return;
   enabled = next;
+  let cleared: Promise<void> | undefined;
   if (!next) {
     clearTimeout(saveTimer);
     saveTimer = undefined;
-    loadGeneration++;
+    traceGeneration++;
     loaded = true;
     traces.clear();
     dirty.clear();
     queuedAt.clear();
-    void clearTraces().catch(() => undefined);
+    cleared = saving.then(clearTraces);
+    // Report failure to the settings action without poisoning the write queue.
+    saving = cleared.catch(() => undefined);
   }
   desktopPreferences.write(preferenceKey, String(next));
   notify();
+  await cleared;
 }
 
 export function subscribeTrace(listener: () => void): () => void {
@@ -155,9 +166,12 @@ export function getTrace(sessionId: string): readonly TraceEvent[] {
   return traces.get(sessionId)?.rows ?? empty;
 }
 
-function updateTrace(sessionId: string, update: (trace: Trace) => void) {
-  if (!enabled || !identifier(sessionId)) return;
-  const now = Date.now();
+function updateTrace(
+  sessionId: string,
+  update: (trace: Trace) => void,
+  now = Date.now(),
+) {
+  if (!enabled || !uuid(sessionId)) return;
   const trace = traces.get(sessionId) ?? newTrace(empty, now);
   const before = trace.rows;
   update(trace);
@@ -181,18 +195,32 @@ type PromptDetails = {
 
 function promptMeta({ source, queuedId, images, chars }: PromptDetails) {
   const enqueued = queuedId ? queuedAt.get(queuedId) : undefined;
-  if (queuedId) queuedAt.delete(queuedId);
   return {
     source,
     images,
     promptChars: chars,
-    ...(enqueued !== undefined && { queuedMs: elapsed(enqueued, Date.now()) }),
+    ...(enqueued !== undefined && {
+      clientQueueMs: elapsed(enqueued, performance.now()),
+    }),
   };
 }
 
 /** Notes when a prompt joins the queue, to measure how long it waits. */
 export function markTraceQueued(queuedId: string): void {
-  if (enabled) queuedAt.set(queuedId, Date.now());
+  if (enabled) queuedAt.set(queuedId, performance.now());
+}
+
+export function forgetTraceQueued(queuedId: string): void {
+  queuedAt.delete(queuedId);
+}
+
+/** Restored and recalled items begin a new stay in the local queue. */
+export function syncTraceQueue(before: SessionView, after: SessionView): void {
+  if (!enabled || before.queue === after.queue) return;
+  const previous = new Set(before.queue.map(({ id }) => id));
+  const current = new Set(after.queue.map(({ id }) => id));
+  for (const id of previous) if (!current.has(id)) forgetTraceQueued(id);
+  for (const id of current) if (!previous.has(id)) markTraceQueued(id);
 }
 
 export function markTracePrompt(
@@ -203,6 +231,7 @@ export function markTracePrompt(
     const now = Date.now();
     if (trace.run) closeRun(trace, "aborted", now);
     startRun(trace, now, meta(promptMeta(details)));
+    if (details.queuedId) forgetTraceQueued(details.queuedId);
   });
 }
 
@@ -211,9 +240,13 @@ export function markTraceSteer(
   details: PromptDetails,
 ): void {
   updateTrace(sessionId, (trace) => {
-    point(trace, "Steering message sent", Date.now(), "completed", {
-      ...promptMeta(details),
-    });
+    point(
+      trace,
+      "Steering dispatch requested",
+      Date.now(),
+      "completed",
+      promptMeta(details),
+    );
   });
 }
 
@@ -231,4 +264,53 @@ export function recordTraceEvent(
   event: Record<string, unknown>,
 ): void {
   updateTrace(sessionId, (trace) => applyTraceEvent(trace, event, Date.now()));
+}
+
+function hasVisibleText(
+  before: SessionView,
+  after: SessionView,
+  event: Record<string, unknown>,
+) {
+  if (event.type === "message_update" && before.blocks !== after.blocks) {
+    const delta = record(event.assistantMessageEvent)?.delta;
+    return typeof delta === "string" && Boolean(delta.trim());
+  }
+  if (event.type !== "message_end" || before.items.length >= after.items.length)
+    return false;
+  const item = after.items.at(-1);
+  return (
+    item?.kind === "message" &&
+    item.role === "assistant" &&
+    Boolean(item.text.trim())
+  );
+}
+
+/** Timestamp the event's arrival, counting only text accepted by the transcript reducer. */
+export function recordTraceViewEvent(
+  before: SessionView,
+  after: SessionView,
+  event: Record<string, unknown>,
+  engineId: unknown,
+  receivedAt: number,
+): void {
+  if (!before.session) return;
+  syncTraceQueue(before, after);
+  updateTrace(
+    before.session.id,
+    (trace) => {
+      observeEngine(trace, engineId, receivedAt);
+      applyTraceEvent(
+        trace,
+        event,
+        receivedAt,
+        hasVisibleText(before, after, event),
+        before.run && !after.run
+          ? before.run.images?.length
+            ? "error"
+            : "completed"
+          : undefined,
+      );
+    },
+    receivedAt,
+  );
 }

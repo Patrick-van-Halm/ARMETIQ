@@ -1,5 +1,6 @@
 import { Globe, Terminal } from "lucide-react";
 import { OptionSelect } from "@/components/option-select";
+import { ExtendingText } from "@/components/ui/extending-text";
 import { Switch } from "../components/ui/switch";
 import {
   serverRunsOn,
@@ -38,14 +39,11 @@ export function McpServerList({
               className="size-4 shrink-0 text-muted-foreground"
             />
             <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-medium" title={name}>
-                {name}
+              <p className="text-sm font-medium">
+                <ExtendingText>{name}</ExtendingText>
               </p>
-              <p
-                className="truncate font-mono text-xs text-muted-foreground"
-                title={summary}
-              >
-                {summary}
+              <p className="font-mono text-xs text-muted-foreground">
+                <ExtendingText>{summary}</ExtendingText>
               </p>
             </div>
             {!isUrl && (
@@ -53,7 +51,7 @@ export function McpServerList({
                 size="sm"
                 className="w-36 shrink-0"
                 label={`Where ${name} runs for WSL sessions`}
-                title="Where this server runs for WSL sessions. Local sessions always run it on this PC."
+                hoverNote="Where this server runs for WSL sessions. Local sessions always run it on this PC."
                 value={serverRunsOn(server)}
                 options={runsOnOptions}
                 disabled={mcp.busy}

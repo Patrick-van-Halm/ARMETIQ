@@ -1,23 +1,26 @@
 import { Check, Copy } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { HoverCard } from "@/components/ui/hover-card";
+import { RevealLabel } from "@/components/ui/reveal-label";
+import { displayPath } from "../../display-path";
 import type { Contract, ContractStatus, Site } from "./api-map-model";
 
-export const statusTone: Record<ContractStatus, string> = {
+const statusTone: Record<ContractStatus, string> = {
   linked: "bg-success",
   ambiguous: "bg-warning",
   "no-provider": "bg-warning",
   "no-consumer": "bg-muted-foreground",
 };
 
-export const statusLabel: Record<ContractStatus, string> = {
+const statusLabel: Record<ContractStatus, string> = {
   linked: "Linked",
   ambiguous: "Multiple providers",
   "no-provider": "No provider found",
   "no-consumer": "No consumer found",
 };
 
-export function ContractBadge({ contract }: { contract: Contract }) {
+function ContractBadge({ contract }: { contract: Contract }) {
   return (
     <span className="w-14 shrink-0 rounded border border-border px-1 py-0.5 text-center font-mono text-[0.65rem] text-muted-foreground uppercase">
       {contract.kind === "tauri" ? "Tauri" : contract.method}
@@ -45,7 +48,7 @@ function statusDetail(contract: Contract, scope: string, incomplete: boolean) {
 }
 
 function location(site: Site) {
-  const root = site.repo.path.replace(/[\\/]+$/, "");
+  const root = displayPath(site.repo.path).replace(/[\\/]+$/, "");
   return `${root}/${site.file}:${site.line}`;
 }
 
@@ -61,9 +64,11 @@ function SiteRow({ site }: { site: Site }) {
           {repo.stale && " · last known"}
           {site.origin && ` · calls ${site.origin}`}
         </p>
-        <p className="truncate font-mono text-xs" title={location(site)}>
-          {site.file}:{site.line}
-        </p>
+        <HoverCard content={location(site)}>
+          <p className="truncate font-mono text-xs">
+            {site.file}:{site.line}
+          </p>
+        </HoverCard>
         <code className="block truncate font-mono text-[0.7rem] text-muted-foreground">
           {site.text.trim()}
         </code>
@@ -72,7 +77,6 @@ function SiteRow({ site }: { site: Site }) {
         variant="ghost"
         size="icon-sm"
         aria-label={`Copy location ${site.file}:${site.line}`}
-        title="Copy location"
         onClick={() => {
           navigator.clipboard.writeText(location(site)).then(
             () => setCopied(true),
@@ -80,8 +84,14 @@ function SiteRow({ site }: { site: Site }) {
           );
         }}
         onBlur={() => setCopied(false)}
+        className="group/reveal relative hover:z-10 focus-visible:z-10"
       >
-        {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+        <RevealLabel className="pr-9">Copy location</RevealLabel>
+        {copied ? (
+          <Check aria-hidden="true" className="relative" />
+        ) : (
+          <Copy aria-hidden="true" className="relative" />
+        )}
       </Button>
     </li>
   );

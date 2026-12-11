@@ -1,5 +1,5 @@
 use crate::{
-    remote_folders::{TARGET_TIMEOUT, command_output, posix_exit_status, program, quote, run_ssh},
+    remote_folders::{TARGET_TIMEOUT, command_output, posix_exit_status, quote, run_ssh, wsl_command},
     stack_git::GitTarget,
 };
 use serde::{Deserialize, Serialize};
@@ -147,10 +147,8 @@ impl Runner<'_> {
                 {
                     return Err("Choose an installed WSL distribution.".into());
                 }
-                let mut command = program("wsl.exe")?;
-                command
-                    .args(["--distribution", distro, "--exec"])
-                    .args(argv);
+                let mut command = wsl_command(distro)?;
+                command.args(argv);
                 command_output(command, timeout)?
             }
             Target::Ssh {

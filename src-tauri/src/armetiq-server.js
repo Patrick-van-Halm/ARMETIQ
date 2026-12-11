@@ -7,7 +7,7 @@
 /* global rest -- the loader in remote_server/connection.rs passes the remaining input */
 const { spawn } = require("node:child_process");
 const { randomBytes, timingSafeEqual } = require("node:crypto");
-const { chmodSync, closeSync, fstatSync, lstatSync, openSync, readSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } = require("node:fs");
+const { chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } = require("node:fs");
 const net = require("node:net");
 const { homedir } = require("node:os");
 const { dirname, join } = require("node:path");
@@ -334,9 +334,13 @@ const methods = {
       if (error.code === "ENOENT") return null;
       throw error;
     }
-    const fd = openSync(file, "r");
+    const notFile = "Only regular files can be opened.";
+    if (!statSync(file).isFile()) throw new Error(notFile);
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
-      const size = fstatSync(fd).size;
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) throw new Error(notFile);
+      const { size } = stat;
       const data = Buffer.alloc(Math.min(size, limit));
       const read = readSync(fd, data, 0, data.length, 0);
       return { size, data: data.subarray(0, read).toString("base64") };

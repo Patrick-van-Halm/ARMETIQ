@@ -1,5 +1,7 @@
 import { Archive, Trash2 } from "lucide-react";
 import { type KeyboardEvent, useState } from "react";
+import { HoverCard } from "@/components/ui/hover-card";
+import { RevealLabel } from "@/components/ui/reveal-label";
 import { Button } from "../components/ui/button";
 import { InlineError } from "../components/ui/inline-error";
 import { Modal } from "../components/ui/modal";
@@ -43,18 +45,33 @@ export function visibleSessions(
         !view?.items.length &&
         !view?.queue.length;
       if (!archived && blank && !active) return [];
-      // Only user sends reorder; selecting a session or agent progress must not.
+      // Order by my last send (including queues and steers), my last composer
+      // edit, or the agent's last finished reply; selecting a session or progress
+      // during a run must not reorder.
       const sentAt = Math.max(
         item.lastUserMessageAt ?? 0,
         view?.lastUserMessageAt ?? 0,
+      );
+      const changedAt = Math.max(
+        sentAt,
+        view?.draftedAt ?? 0,
+        view?.run ? 0 : (view?.lastMessageAt ?? 0),
+        view?.run ? 0 : (item.lastMessageAt ?? 0),
       );
       return [
         {
           item,
           view,
           blank,
-          priority: blank ? 0 : 1,
-          changedAt: sentAt || item.updatedAt,
+          // New session, drafts, needs attention (working, waiting or unread), read.
+          priority: blank
+            ? 0
+            : view?.draft.trim() || view?.draftImages.length
+              ? 1
+              : view?.run || view?.dialogs.length || view?.unread
+                ? 2
+                : 3,
+          changedAt: changedAt || item.updatedAt,
         },
       ];
     })
@@ -107,7 +124,7 @@ export function CheckoutSessionList({
     onRowRemoved();
     toast.show({
       id: `session-history:${id}`,
-      tone: "info",
+      tone: "success",
       message: `${action === "archive" ? "Archived" : "Restored"} “${label}”.`,
       action: {
         label: "Undo",
@@ -142,7 +159,7 @@ export function CheckoutSessionList({
       {error && <InlineError compact className="mt-1" message={error} />}
       {sessions.length > 0 && (
         <ul className="mt-1 ml-[0.9rem] space-y-0.5 border-l border-border pl-1.5">
-          {sessions.map(({ item, view, blank }) => {
+          {sessions.map(({ item, view, blank, changedAt }, position) => {
             const active = session?.id === item.id;
             const label = blank
               ? "New session"
@@ -180,11 +197,15 @@ export function CheckoutSessionList({
               ? `Delete ${label}`
               : `Archive ${label}`;
             // Same opacity mechanism for both icons so Shift swaps never animate a flash.
-            const actionVisibility = disabled
-              ? "invisible"
-              : active
-                ? ""
-                : `opacity-0 group-hover/session:opacity-100 focus-visible:opacity-100 ${showDelete ? "group-has-[:focus-visible]/session:opacity-100" : ""}`;
+            // Locked icons stay at opacity 0 so lock and unlock never fade through disabled:opacity-50.
+            // The active row's icon has no hover fade, so it shows and hides instantly.
+            const actionVisibility = `${active ? "transition-colors" : ""} ${
+              disabled
+                ? "invisible disabled:opacity-0"
+                : active
+                  ? ""
+                  : `opacity-0 group-hover/session:opacity-100 focus-visible:opacity-100 ${showDelete ? "group-has-[:focus-visible]/session:opacity-100" : ""}`
+            }`;
             return (
               <li
                 key={item.id}
@@ -194,15 +215,16 @@ export function CheckoutSessionList({
                   active={active}
                   archived={archived}
                   label={label}
-                  timestamp={view?.lastMessageAt ?? item.lastMessageAt}
+                  // Show the sort key so displayed times always match the row order.
+                  timestamp={
+                    item.lastMessageAt || view?.lastMessageAt ? changedAt : null
+                  }
                   today={today}
+                  position={position}
                   waiting={!archived && Boolean(view?.dialogs.length)}
                   busy={!archived && Boolean(view?.run)}
                   unread={!archived && Boolean(view?.unread)}
-                  disabled={
-                    !canSwitch ||
-                    (archived ? disabled : active && session?.connected)
-                  }
+                  disabled={!canSwitch || (active && session?.connected)}
                   shortcuts={disabled ? undefined : shortcuts}
                   onKeyDown={onKeyDown}
                   transcript={
@@ -210,38 +232,48 @@ export function CheckoutSessionList({
                       ? undefined
                       : { checkout: checkout.root, id: item.id }
                   }
-                  onClick={() =>
-                    archived
-                      ? void change(item.id, "restore", label)
-                      : void pi.startSession(item.id, checkout.root)
-                  }
+                  // Archived sessions open as-is; typing a draft restores them.
+                  onClick={() => void pi.startSession(item.id, checkout.root)}
                 />
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={actionLabel}
-                  aria-keyshortcuts={shortcuts}
-                  title={
-                    archived
-                      ? `${actionLabel} (Shift+Delete)`
-                      : shiftHeld
-                        ? `${actionLabel} (Shift-click or Shift+Delete)`
-                        : `${actionLabel} (Delete)\nPermanently delete: Shift-click or Shift+Delete`
+                <HoverCard
+                  content={
+                    showDelete
+                      ? undefined
+                      : `${actionLabel} (Delete)\nPermanently delete: Shift-click or Shift+Delete`
                   }
-                  disabled={disabled}
-                  onKeyDown={onKeyDown}
-                  onClick={(event) => {
-                    if (archived || event.shiftKey) requestDelete();
-                    else void change(item.id, "archive", label);
-                  }}
-                  className={`size-6 focus-visible:ring-inset focus-visible:ring-offset-0 [&_svg]:size-3.5 ${showDelete ? "hover:text-destructive" : ""} ${actionVisibility}`}
+                  side="left"
+                  align="center"
                 >
-                  {showDelete ? (
-                    <Trash2 aria-hidden="true" />
-                  ) : (
-                    <Archive aria-hidden="true" />
-                  )}
-                </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={actionLabel}
+                    aria-keyshortcuts={shortcuts}
+                    disabled={disabled}
+                    onKeyDown={onKeyDown}
+                    onClick={(event) => {
+                      if (archived || event.shiftKey) requestDelete();
+                      else void change(item.id, "archive", label);
+                    }}
+                    className={`group/reveal relative hover:z-10 focus-visible:z-10 size-6 focus-visible:ring-inset focus-visible:ring-offset-0 [&_svg]:size-3.5 ${showDelete ? "hover:text-destructive" : ""} ${actionVisibility}`}
+                  >
+                    {showDelete && (
+                      <RevealLabel className="pr-9">
+                        Delete{" "}
+                        <span className="font-normal text-muted-foreground">
+                          {archived
+                            ? "Shift+Delete"
+                            : "Shift-click or Shift+Delete"}
+                        </span>
+                      </RevealLabel>
+                    )}
+                    {showDelete ? (
+                      <Trash2 aria-hidden="true" className="relative" />
+                    ) : (
+                      <Archive aria-hidden="true" className="relative" />
+                    )}
+                  </Button>
+                </HoverCard>
               </li>
             );
           })}

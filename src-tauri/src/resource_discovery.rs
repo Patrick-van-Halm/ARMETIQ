@@ -25,6 +25,9 @@ struct Entry {
     source: &'static str,
     path: PathBuf,
     workspace: Option<String>,
+    /// The stack repo the entry came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
     approval: Option<crate::external_mcp::Approval>,
 }
 
@@ -55,6 +58,8 @@ impl Format {
     }
 }
 
+const CONFIG_LIMIT: u64 = 8 * 1024 * 1024;
+
 fn config(path: &Path, format: Format) -> Result<Option<Value>, &'static str> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => metadata,
@@ -62,15 +67,43 @@ fn config(path: &Path, format: Format) -> Result<Option<Value>, &'static str> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("could not access the file"),
     };
-    const LIMIT: u64 = 8 * 1024 * 1024;
-    if metadata.len() > LIMIT {
+    if metadata.len() > CONFIG_LIMIT {
         return Err("file exceeds 8 MiB");
     }
     let mut text = String::new();
     File::open(path)
-        .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut text))
+        .and_then(|file| file.take(CONFIG_LIMIT + 1).read_to_string(&mut text))
         .map_err(|_| "could not read the file as UTF-8")?;
-    if text.len() as u64 > LIMIT {
+    parse(&text, format).map(Some)
+}
+
+/// A config file in an SSH checkout, read through the ARMETIQ server.
+/// The outer error means the machine is unreachable; the inner one is about this file.
+fn ssh_config(
+    root: &Path,
+    file: &str,
+    format: Format,
+) -> Result<Result<Option<Value>, String>, String> {
+    let read = match crate::remote_server::ssh_read_file(root, file, CONFIG_LIMIT + 1) {
+        Ok(read) => read,
+        Err(error) if error.starts_with("Could not open this file") => return Ok(Err(error)),
+        Err(error) => return Err(error),
+    };
+    let Some((bytes, size)) = read else {
+        return Ok(Ok(None));
+    };
+    if size > CONFIG_LIMIT {
+        return Ok(Err("file exceeds 8 MiB".into()));
+    }
+    Ok(String::from_utf8(bytes)
+        .map_err(|_| "could not read the file as UTF-8")
+        .and_then(|text| parse(&text, format))
+        .map(Some)
+        .map_err(str::to_owned))
+}
+
+fn parse(text: &str, format: Format) -> Result<Value, &'static str> {
+    if text.len() as u64 > CONFIG_LIMIT {
         return Err("file exceeds 8 MiB");
     }
     let text = text.trim_start_matches('\u{feff}');
@@ -82,7 +115,7 @@ fn config(path: &Path, format: Format) -> Result<Option<Value>, &'static str> {
         _ => serde_json::from_str(text).map_err(|_| "invalid JSON")?,
     };
     if value.is_object() {
-        Ok(Some(value))
+        Ok(value)
     } else {
         Err("expected a configuration object")
     }
@@ -111,6 +144,7 @@ impl Discovery {
                 source: format.source(),
                 path: path.into(),
                 workspace: workspace.map(str::to_owned),
+                repo: None,
                 approval: approvals.and_then(|directory| {
                     crate::external_mcp::Approval::for_entry(
                         directory, path, workspace, format, name, config,
@@ -182,6 +216,36 @@ fn workspace_skills(
     }
 }
 
+const PROJECT_MCP: [(&str, Format); 8] = [
+    (".mcp.json", Format::Claude),
+    (".claude/.mcp.json", Format::Claude),
+    (".claude/mcp.json", Format::Claude),
+    (".claude/settings.json", Format::Claude),
+    (".claude/settings.local.json", Format::Claude),
+    (".codex/config.toml", Format::Codex),
+    (".zed/settings.json", Format::Zed),
+    (".pi/mcp.json", Format::Pi),
+];
+
+/// Project MCP configs in an SSH checkout. The server keeps reads inside the checkout.
+fn scan_ssh(discovery: &mut Discovery, label: &str, root: &Path) {
+    for (file, format) in PROJECT_MCP {
+        let path = root.join(file.replace('/', "\\"));
+        match ssh_config(root, file, format) {
+            Ok(Ok(Some(config))) => discovery.servers(&path, format, &config, Some(label)),
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => discovery.notes.push(format!("{label}: {file}: {error}.")),
+            // An unreachable machine fails every file the same way; report it once.
+            Err(error) => {
+                discovery
+                    .notes
+                    .push(format!("{label}: could not reach the SSH machine: {error}"));
+                return;
+            }
+        }
+    }
+}
+
 fn scan_workspaces(
     discovery: &mut Discovery,
     workspaces: Vec<(String, Option<PathBuf>)>,
@@ -200,6 +264,10 @@ fn scan_workspaces(
                 .push(format!("{label}: remote workspace not scanned."));
             continue;
         };
+        if !skills && crate::remote_server::ssh_location(&path).is_some() {
+            scan_ssh(discovery, &label, &path);
+            continue;
+        }
         let Some(root) = local_root(&path) else {
             discovery
                 .notes
@@ -244,20 +312,12 @@ fn scan_workspaces(
                         source,
                         path: file.strip_prefix(&root).unwrap_or(&file).into(),
                         workspace: Some(label.clone()),
+                        repo: None,
                         approval: None,
                     }));
             }
         } else {
-            for (file, format) in [
-                (".mcp.json", Format::Claude),
-                (".claude/.mcp.json", Format::Claude),
-                (".claude/mcp.json", Format::Claude),
-                (".claude/settings.json", Format::Claude),
-                (".claude/settings.local.json", Format::Claude),
-                (".codex/config.toml", Format::Codex),
-                (".zed/settings.json", Format::Zed),
-                (".pi/mcp.json", Format::Pi),
-            ] {
+            for (file, format) in PROJECT_MCP {
                 let file = root.join(file);
                 if contained(&root, &file) {
                     discovery.scan_config(&file, format, Some(&label));
@@ -354,9 +414,9 @@ impl Discovery {
     }
 }
 
-pub(crate) fn external_mcp(app: &AppHandle, cwd: &Path) -> crate::external_mcp::Imports {
+pub(crate) fn external_mcp(app: &AppHandle, cwd: Option<&Path>) -> crate::external_mcp::Imports {
     let mut imports = crate::external_mcp::Imports::default();
-    for entry in Discovery::scan_checkout(app, Some(cwd)).entries {
+    for entry in Discovery::scan_checkout(app, cwd).entries {
         if let Some(approval) = entry.approval.filter(|a| a.allowed) {
             imports.add(entry.name, approval.config, entry.workspace.is_some());
         }
@@ -385,14 +445,25 @@ pub async fn discover_resources(
         let mut discovery = if skills {
             Discovery::default()
         } else {
-            Discovery::mcp(
-                &app,
-                workspace.as_ref().is_some_and(|w| w.stack_name.is_none()),
-            )
+            Discovery::mcp(&app, workspace.is_some())
         };
+        let mut repos = std::collections::BTreeMap::new();
         let workspaces = match workspace {
-            Some(workspace) if workspace.stack_name.is_some() => {
+            Some(workspace) if workspace.stack_name.is_some() && skills => {
                 crate::stack::discovery_workspaces(&workspace)?
+            }
+            // Scan the same folders stack workers load MCP settings from, so approvals match.
+            Some(workspace) if workspace.stack_name.is_some() => {
+                crate::stack::mcp_members(&workspace, &crate::external_mcp::trust_dir(&app)?)?
+                    .into_iter()
+                    .map(|(repo, root)| {
+                        let label = root
+                            .as_ref()
+                            .map_or_else(|| repo.clone(), |root| root.display().to_string());
+                        repos.insert(label.clone(), repo);
+                        (label, root)
+                    })
+                    .collect()
             }
             Some(workspace) => vec![(workspace.root.display().to_string(), Some(workspace.root))],
             None => Vec::new(),
@@ -401,6 +472,9 @@ pub async fn discover_resources(
             scan_workspaces(&mut discovery, workspaces, true, None);
         } else {
             scan_mcp(&mut discovery, &app, workspaces);
+        }
+        for entry in &mut discovery.entries {
+            entry.repo = entry.workspace.as_ref().and_then(|w| repos.get(w).cloned());
         }
         discovery.entries.sort_by(|a, b| {
             (&a.workspace, &a.name, &a.path).cmp(&(&b.workspace, &b.name, &b.path))

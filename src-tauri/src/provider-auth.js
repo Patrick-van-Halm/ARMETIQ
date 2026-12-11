@@ -10,7 +10,7 @@ class VaultError extends Error {
   }
 }
 
-function callVault(exe, request) {
+export function callVault(exe, request) {
   return new Promise((resolve, reject) => {
     const fail = () => reject(new VaultError());
     const child = spawn(exe, ["--armetiq-credential-vault"], {

@@ -4,6 +4,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { ExtendingText } from "@/components/ui/extending-text";
 import { displayPath } from "../display-path";
 import type { ToolActivity } from "../engine/pi-events";
 import { SubagentRow } from "./subagent-group";
@@ -62,15 +63,12 @@ function ToolCall({ item }: { item: ToolActivity }) {
     <Collapsible className="group/tool min-w-0">
       <CollapsibleTrigger className={summaryClass}>
         <StatusIcon status={status} />
-        <span className="max-w-[50%] truncate font-medium" title={name}>
+        <ExtendingText className="max-w-[50%] font-medium">
           {name}
-        </span>
-        <span
-          className="min-w-0 flex-1 truncate font-mono text-muted-foreground"
-          title={target}
-        >
+        </ExtendingText>
+        <ExtendingText className="flex-1 font-mono text-muted-foreground">
           {target}
-        </span>
+        </ExtendingText>
         <span
           className={`shrink-0 ${status === "Failed" ? "text-destructive" : "text-muted-foreground"}`}
         >
@@ -134,9 +132,17 @@ function ToolEntry({ item }: { item: ToolActivity }) {
   );
 }
 
+/** Returns the most recent running call, preferring the deepest nested one. */
+function activeCall(items: ToolActivity[]): ToolActivity | undefined {
+  const item = [...items].reverse().find(({ status }) => status === "Running");
+  return item && (activeCall(item.children ?? []) ?? item);
+}
+
 export function ToolGroup({ items }: { items: ToolActivity[] }) {
   if (items.length === 0) return null;
   const running = items.filter(({ status }) => status === "Running").length;
+  const active = activeCall(items);
+  const activeTarget = active && toolTarget(active);
   const failed = items.filter(({ status }) => status === "Failed").length;
   const interrupted = items.filter(
     ({ status }) => status === "Interrupted",
@@ -148,10 +154,26 @@ export function ToolGroup({ items }: { items: ToolActivity[] }) {
           aria-hidden="true"
           className="size-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/batch:rotate-90 motion-reduce:transition-none"
         />
-        <span className="flex-1 font-medium">
+        <span className="shrink-0 font-medium">
           {items.length} {items.length === 1 ? "tool call" : "tool calls"}
         </span>
-        {running > 0 && (
+        <span
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-muted-foreground"
+          aria-live="polite"
+        >
+          {active && (
+            <>
+              <StatusIcon status="Running" />
+              <span className="shrink-0">{active.name}</span>
+              {activeTarget && (
+                <ExtendingText className="font-mono">
+                  {activeTarget}
+                </ExtendingText>
+              )}
+            </>
+          )}
+        </span>
+        {running > 1 && (
           <span className="text-muted-foreground">{running} running</span>
         )}
         {failed > 0 && (

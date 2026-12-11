@@ -12,6 +12,11 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "stack_worker.rs"]
+mod worker;
+
+pub(crate) use worker::prepare_worker;
+
 const INSTRUCTION_LIMIT: usize = 64_000;
 const STACK: &str = "stack.json";
 const GROUP: &str = "group.json";
@@ -28,7 +33,7 @@ pub struct Member {
 
 #[derive(Deserialize, Serialize)]
 pub struct Stack {
-    id: String,
+    pub(crate) id: String,
     name: String,
     members: Vec<Member>,
 }
@@ -312,8 +317,34 @@ pub fn checkout(root: &Path, main: &Path) -> Result<Workspace, String> {
 /// Label, target, and path of each repository in the selected stack checkout.
 pub fn repos(workspace: &Workspace) -> Result<Vec<(String, Target, String)>, String> {
     let (stack, group) = snapshot(&workspace.root, &workspace.main_root)?;
-    let members = group.map_or(stack.members, |group| group.members);
-    Ok(members
+    Ok(member_repos(
+        group.map_or(stack.members, |group| group.members),
+    ))
+}
+
+/// Read the same checkout manifest the stack coordinator uses for this session.
+pub(crate) fn manifest_repos(
+    checkout: &Path,
+    manifest: &Path,
+) -> Result<Vec<(String, Target, String)>, String> {
+    let main = if manifest == checkout.join(STACK) {
+        checkout
+    } else if manifest == checkout.join(GROUP) {
+        checkout
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("Invalid stack worktree checkout.")?
+    } else {
+        return Err("The stack manifest does not belong to this session checkout.".into());
+    };
+    let (stack, group) = snapshot(checkout, main)?;
+    Ok(member_repos(
+        group.map_or(stack.members, |group| group.members),
+    ))
+}
+
+fn member_repos(members: Vec<Member>) -> Vec<(String, Target, String)> {
+    members
         .into_iter()
         .map(|member| {
             let label = if member.label.is_empty() {
@@ -326,7 +357,37 @@ pub fn repos(workspace: &Workspace) -> Result<Vec<(String, Target, String)>, Str
             };
             (label, member.target, member.path)
         })
-        .collect())
+        .collect()
+}
+
+/// Each repository's unique folder name in the file tree and the root the file tools read.
+pub fn member_roots(workspace: &Workspace) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut seen = std::collections::HashSet::new();
+    repos(workspace)?
+        .into_iter()
+        .map(|(label, target, path)| {
+            let root = match target {
+                Target::Local => PathBuf::from(&path),
+                Target::Wsl { distro } => PathBuf::from(format!(
+                    r"\\wsl.localhost\{distro}{}",
+                    path.replace('/', "\\")
+                )),
+                target @ Target::Ssh { .. } => {
+                    crate::remote_server::ssh_member_root(target, &path)?
+                }
+            };
+            // Paths split on `/`, and two repositories can share a folder name.
+            let label = label.replace(['/', '\\'], "-");
+            let mut name = label.clone();
+            for n in 2.. {
+                if seen.insert(name.clone()) {
+                    break;
+                }
+                name = format!("{label} ({n})");
+            }
+            Ok((name, root))
+        })
+        .collect()
 }
 
 pub fn checkouts(workspace: &Workspace) -> Result<Vec<(PathBuf, Option<String>)>, String> {
@@ -496,6 +557,50 @@ pub fn discovery_workspaces(
         .collect())
 }
 
+/// The folder scanned for a member's MCP configs. Approvals bind to this path, so a stack
+/// worker's config, the settings list and a single workspace on the checkout all agree.
+fn mcp_root(member: &Member, trust: &Path) -> Option<PathBuf> {
+    match &member.target {
+        Target::Local => fs::canonicalize(resolve(member, trust).ok()?.path).ok(),
+        Target::Wsl { distro } => fs::canonicalize(format!(
+            r"\\wsl.localhost\{distro}{}",
+            member.path.replace('/', "\\")
+        ))
+        .ok(),
+        // The same path a single SSH workspace on this checkout uses.
+        Target::Ssh { .. } => {
+            crate::remote_server::ssh_member_root(member.target.clone(), &member.path).ok()
+        }
+    }
+}
+
+/// Each member's repo name and the folder to scan for its MCP configs.
+pub fn mcp_members(
+    workspace: &Workspace,
+    trust: &Path,
+) -> Result<Vec<(String, Option<PathBuf>)>, String> {
+    let (stack, group) = snapshot(&workspace.root, &workspace.main_root)?;
+    let members = group.map_or(stack.members, |group| group.members);
+    Ok(members
+        .iter()
+        .map(|member| {
+            let name = if member.label.is_empty() {
+                member
+                    .path
+                    .rsplit(['/', '\\'])
+                    .find(|p| !p.is_empty())
+                    .unwrap_or(&member.path)
+            } else {
+                &member.label
+            };
+            (
+                format!("{name} ({})", target_label(&member.target)),
+                mcp_root(member, trust),
+            )
+        })
+        .collect())
+}
+
 pub fn skill_scopes(data: &Path) -> Result<Vec<crate::tool_settings::Scope>, String> {
     Ok(list(data)?
         .into_iter()
@@ -547,7 +652,7 @@ pub fn manifest(workspace: &Workspace) -> PathBuf {
 #[serde(rename_all = "lowercase")]
 enum Action {
     Instructions,
-    Shell,
+    Checkout,
     Search,
 }
 
@@ -555,7 +660,6 @@ enum Action {
 struct ToolRequest {
     member: Member,
     action: Action,
-    command: Option<String>,
     patterns: Option<Vec<String>>,
 }
 
@@ -600,19 +704,6 @@ fn instructions(member: &Member, runner: &Runner<'_>) -> Result<String, String> 
     String::from_utf8(contents).map_err(|_| "Root AGENTS.md must be UTF-8.".into())
 }
 
-fn append_output(text: &mut String, output: &[u8], budget: usize) {
-    let decoded = String::from_utf8_lossy(output);
-    let mut units = 0;
-    for ch in decoded.chars() {
-        units += ch.len_utf16();
-        if units > budget {
-            text.push_str("\n[Output truncated]");
-            break;
-        }
-        text.push(ch);
-    }
-}
-
 fn tool(request: ToolRequest, trust: &Path) -> Result<(String, bool), String> {
     let member = resolve(&request.member, trust)?;
     let runner = Runner {
@@ -622,45 +713,25 @@ fn tool(request: ToolRequest, trust: &Path) -> Result<(String, bool), String> {
     match request.action {
         Action::Instructions => Ok((instructions(&member, &runner)?, false)),
         Action::Search => crate::stack_search::search(&runner, &member.path, request.patterns),
-        Action::Shell => {
-            let command = request
-                .command
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("Enter a repository command.")?;
-            let output = if cfg!(windows) && matches!(member.target, Target::Local) {
-                runner.run(
-                    Some(&member.path),
-                    &[
-                        "powershell.exe",
-                        "-NoLogo",
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        &command,
-                    ],
-                )?
-            } else {
-                runner.run(Some(&member.path), &["sh", "-c", &command])?
-            };
-            // Pi's display limit is measured in UTF-16. Leave room for the exit status.
-            let mut text = String::new();
-            append_output(&mut text, &output.stdout, 11_000);
-            if !output.stderr.is_empty() {
-                text.push('\n');
-                append_output(&mut text, &output.stderr, 800);
-            }
-            if !output.status.success() {
-                text.push_str(&format!("\nCommand exited with {}.", output.status));
-            }
-            if text.trim().is_empty() {
-                text = "Command completed without output.".into();
-            }
-            Ok((text, !output.status.success()))
-        }
+        Action::Checkout if matches!(member.target, Target::Local) => Ok((member.path, false)),
+        Action::Checkout => Err("Choose a local stack checkout.".into()),
     }
 }
 
-pub fn run_helper() {
+pub fn dispatch_helper() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    let Some(flag) = args.next().filter(|_| args.next().is_none()) else {
+        return false;
+    };
+    match flag.to_str() {
+        Some("--stack-tool") => run_helper(),
+        Some("--stack-worker") => worker::run_worker(),
+        _ => return false,
+    }
+    true
+}
+
+fn run_helper() {
     let response = (|| {
         let trust = std::env::var_os("ARMETIQ_STACK_TRUST_DIR")
             .map(PathBuf::from)

@@ -1,10 +1,71 @@
 use std::{
     ffi::OsStr,
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
 const OUTSIDE_WORKSPACE: &str = "Only paths inside the workspace can be changed.";
+/// The frontend matches this text to offer overwriting.
+const CHANGED_ON_DISK: &str = "This file changed on disk after you opened it.";
+
+fn local_root(root: &Path) -> Result<PathBuf, String> {
+    if crate::remote_server::ssh_location(root).is_some() {
+        return Err("File changes are not supported in SSH workspaces.".into());
+    }
+    if !root.is_absolute() {
+        return Err("The workspace folder must be an absolute path.".into());
+    }
+    root.canonicalize()
+        .map_err(|err| format!("Could not open the workspace folder: {err}"))
+}
+
+/// Saves `text` over an existing file. With `base`, refuses when the file no
+/// longer holds that text, so edits made by an agent are not overwritten.
+pub(super) fn write_file(
+    root: &Path,
+    path: &str,
+    text: &str,
+    base: Option<&str>,
+) -> Result<(), String> {
+    let (file, _) = save_target(root, path)?;
+    let parent = file.parent().ok_or(OUTSIDE_WORKSPACE)?;
+    let save_error = |err: io::Error| format!("Could not save the file: {err}");
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(save_error)?;
+    staged.write_all(text.as_bytes()).map_err(save_error)?;
+
+    // Revalidate after staging to keep the check-to-replace window small.
+    let (target, metadata) = save_target(root, path)?;
+    if target != file {
+        return Err(CHANGED_ON_DISK.into());
+    }
+    staged
+        .as_file()
+        .set_permissions(metadata.permissions())
+        .map_err(save_error)?;
+    if let Some(base) = base {
+        let (current, _) = super::open_regular_file(&file)?;
+        let mut bytes = Vec::new();
+        current
+            .take(base.len() as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("Could not read the file: {err}"))?;
+        if bytes != base.as_bytes() {
+            return Err(CHANGED_ON_DISK.into());
+        }
+    }
+    staged.persist(&file).map_err(|err| save_error(err.error))?;
+    Ok(())
+}
+
+pub(super) fn save_target(root: &Path, path: &str) -> Result<(PathBuf, fs::Metadata), String> {
+    let file = resolve_entry(&local_root(root)?, path)?;
+    let metadata = entry_metadata(&file)?;
+    if !metadata.is_file() {
+        return Err("Only files can be saved.".into());
+    }
+    Ok((file, metadata))
+}
 
 pub(super) fn mutate(
     root: &Path,
@@ -12,19 +73,20 @@ pub(super) fn mutate(
     action: &str,
     destination: Option<&str>,
 ) -> Result<(), String> {
-    if crate::remote_server::ssh_location(root).is_some() {
-        return Err("File changes are not supported in SSH workspaces.".into());
-    }
-    if !matches!(action, "copy" | "move" | "delete") {
+    if !matches!(
+        action,
+        "copy" | "move" | "delete" | "rename" | "new-file" | "new-folder"
+    ) {
         return Err("Unknown file action.".into());
     }
-    if !root.is_absolute() {
-        return Err("The workspace folder must be an absolute path.".into());
-    }
-    let root = root
-        .canonicalize()
-        .map_err(|err| format!("Could not open the workspace folder: {err}"))?;
+    let root = local_root(root)?;
     let source = resolve_entry(&root, path)?;
+    if action == "new-file" || action == "new-folder" {
+        if !entry_metadata(&source)?.is_dir() {
+            return Err("New entries can only be created in a folder.".into());
+        }
+        return create_entry(&source.join(new_name(destination)?), action == "new-folder");
+    }
     let name = source
         .strip_prefix(&root)
         .ok()
@@ -38,6 +100,10 @@ pub(super) fn mutate(
             fs::remove_file(&source)
         }
         .map_err(|err| format!("Could not delete the entry: {err}"));
+    }
+    if action == "rename" {
+        let parent = source.parent().ok_or(OUTSIDE_WORKSPACE)?;
+        return publish(&source, &parent.join(new_name(destination)?), action);
     }
 
     let parent = resolve_entry(&root, destination.ok_or("Choose a destination folder.")?)?;
@@ -93,6 +159,35 @@ fn entry_name(name: &OsStr) -> Result<&OsStr, String> {
         return Err(OUTSIDE_WORKSPACE.into());
     }
     Ok(name)
+}
+
+/// A single file or folder name typed by the user.
+fn new_name(name: Option<&str>) -> Result<&OsStr, String> {
+    let name = name.unwrap_or_default();
+    let mut parts = Path::new(name).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(part)), None) if !name.contains(['/', '\\']) => entry_name(part),
+        _ => Err("Enter a name without slashes, other than . or ..".into()),
+    }
+}
+
+fn create_entry(target: &Path, dir: bool) -> Result<(), String> {
+    let created = if dir {
+        fs::create_dir(target)
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map(drop)
+    };
+    created.map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            "An entry with that name already exists here.".into()
+        } else {
+            format!("Could not create the entry: {err}")
+        }
+    })
 }
 
 fn entry_metadata(path: &Path) -> Result<fs::Metadata, String> {
@@ -226,6 +321,29 @@ fn mutations_keep_workspace_entries_and_destinations_safe() {
     mutate(root, "src/nested/data", "move", Some("")).unwrap();
     assert!(!root.join("src/nested/data").exists());
     assert_eq!(fs::read_to_string(root.join("data")).unwrap(), "data");
+
+    mutate(root, "src", "new-folder", Some("made")).unwrap();
+    mutate(root, "src/made", "new-file", Some("a.txt")).unwrap();
+    assert!(mutate(root, "src/made", "new-file", Some("a.txt")).is_err());
+    assert!(mutate(root, "src", "new-file", Some("../escape")).is_err());
+    assert!(mutate(root, "src", "new-file", Some("..")).is_err());
+    assert!(mutate(root, "data", "new-file", Some("x")).is_err());
+    mutate(root, "src/made/a.txt", "rename", Some("b.txt")).unwrap();
+    assert!(root.join("src/made/b.txt").is_file());
+    assert!(mutate(root, "data", "rename", Some("src")).is_err());
+    assert!(mutate(root, "data", "rename", Some("src/data")).is_err());
+
+    write_file(root, "data", "new", Some("data")).unwrap();
+    assert_eq!(fs::read_to_string(root.join("data")).unwrap(), "new");
+    assert_eq!(
+        write_file(root, "data", "lost", Some("data")).unwrap_err(),
+        CHANGED_ON_DISK
+    );
+    assert_eq!(fs::read_to_string(root.join("data")).unwrap(), "new");
+    write_file(root, "data", "forced", None).unwrap();
+    assert_eq!(fs::read_to_string(root.join("data")).unwrap(), "forced");
+    assert!(write_file(root, "src", "x", None).is_err());
+    assert!(write_file(root, "missing", "x", None).is_err());
 }
 
 #[cfg(all(test, unix))]
@@ -240,6 +358,9 @@ fn mutations_refuse_links_without_leaving_partial_copies() {
     fs::write(root.join("target/data"), "data").unwrap();
     symlink(root.join("target"), root.join("src/link")).unwrap();
 
+    let preview = super::preview(root, "src/link/data").unwrap();
+    assert_eq!(preview.text.as_deref(), Some("data"));
+    assert!(!preview.editable);
     assert!(mutate(root, "src/link/data", "delete", None).is_err());
     assert!(mutate(root, "src/link", "delete", None).is_err());
     assert!(mutate(root, "target/data", "copy", Some("src/link")).is_err());

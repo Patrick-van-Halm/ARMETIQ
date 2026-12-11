@@ -1,5 +1,5 @@
 import {
-  identifier,
+  label,
   meta,
   type TraceEvent,
   type TraceMeta,
@@ -9,14 +9,17 @@ export type Finished = Exclude<TraceEvent["status"], "running">;
 
 export type Trace = {
   rows: readonly TraceEvent[];
+  engineId?: string | undefined;
   run?: TraceEvent | undefined;
   attempt?: TraceEvent | undefined;
+  attemptStartKnown?: boolean | undefined;
   compaction?: TraceEvent | undefined;
   turnStartedAt?: number | undefined;
   thinkingStartedAt?: number | undefined;
   toolCallStartedAt?: number | undefined;
   stopRequestedAt?: number | undefined;
   lastModelStatus?: Finished | undefined;
+  workers: Map<string, TraceEvent>;
   tools: Map<string, TraceEvent>;
   toolUpdates: Map<string, number>;
   updatedAt: number;
@@ -47,11 +50,22 @@ export function newTrace(
   rows: readonly TraceEvent[],
   updatedAt: number,
 ): Trace {
-  return { rows, tools: new Map(), toolUpdates: new Map(), updatedAt };
+  return {
+    rows,
+    workers: new Map(),
+    tools: new Map(),
+    toolUpdates: new Map(),
+    updatedAt,
+  };
 }
 
 export function add(trace: Trace, fields: Omit<TraceEvent, "id">): TraceEvent {
-  const row = { ...fields, id: crypto.randomUUID() };
+  const row = {
+    engineId: trace.engineId,
+    runId: trace.run?.id,
+    ...fields,
+    id: crypto.randomUUID(),
+  };
   trace.rows = [...trace.rows, row];
   return row;
 }
@@ -125,6 +139,7 @@ export function closeRun(trace: Trace, status: Finished, now: number) {
   }
   trace.run = undefined;
   trace.attempt = undefined;
+  trace.attemptStartKnown = undefined;
   trace.turnStartedAt = undefined;
   trace.thinkingStartedAt = undefined;
   trace.toolCallStartedAt = undefined;
@@ -166,17 +181,19 @@ export function startModel(
   trace: Trace,
   message: Record<string, unknown> | undefined,
   now: number,
+  missedStart = false,
 ): TraceEvent {
-  const model = identifier(message?.model);
+  const model = label(message?.model, true);
   const attempt = add(trace, {
     kind: "model",
     name: model ?? "Model",
     startedAt: trace.turnStartedAt ?? now,
     status: "running",
-    provider: identifier(message?.provider),
+    provider: label(message?.provider),
     model,
   });
   trace.attempt = attempt;
+  trace.attemptStartKnown = !missedStart || trace.turnStartedAt !== undefined;
   trace.turnStartedAt = undefined;
   trace.thinkingStartedAt = undefined;
   trace.toolCallStartedAt = undefined;

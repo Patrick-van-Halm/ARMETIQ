@@ -6,7 +6,7 @@ const MAX_BODY = 64 * 1024 * 1024;
 // call's request after the previous one is answered, so parallel lookups reach Pi one turn at a time.
 // `code` is left out: it can apply renames and fixes.
 const readOnly = new Set(["read", "grep", "find", "ls", "read_skill", "read_session", "mcp_output", "pi_docs",
-  "web_fetch", "web_search", "instructions_audit", "api_contracts", "project_info", "git"]);
+  "web_fetch", "web_search", "instructions_audit", "code_graph", "project_info", "git"]);
 
 // Serves Pi's tools to ACP agents as a local MCP server (streamable HTTP, JSON responses only).
 // Each ACP session gets its own route, and every request must carry this server's secret.

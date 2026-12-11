@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { formatDiscussContext } from "../conversation/discuss-composer";
 import { type ChatImage, MAX_IMAGE_DATA } from "../engine/chat-image";
 import type { GraphContextItem } from "../workspace/code-graph/graph-context";
+import { drawingPath, type MarkDrawing } from "./annotation-drawing";
 import {
   type BrowserCapture,
   captureBrowser,
@@ -11,7 +19,7 @@ import {
 
 export type Annotation = {
   id: number;
-  box: InspectBox;
+  drawing: MarkDrawing;
   note: string;
   /** `undefined` while the element under the mark is being looked up. */
   element: InspectedElement | null | undefined;
@@ -24,10 +32,11 @@ const round = (box: InspectBox) =>
   [box.x, box.y, box.width, box.height].map(Math.round);
 
 function describe(annotation: Annotation, index: number): GraphContextItem {
-  const { box, note, element } = annotation;
-  const [x, y, width, height] = round(box);
+  const { drawing, note, element } = annotation;
+  const [x, y, width, height] = round(drawing.box);
   const lines = [
     `Note: ${note.trim() || "(no note)"}`,
+    `Mark: ${drawing.kind}`,
     `Marked area: x ${x}, y ${y}, ${width}×${height} CSS px`,
   ];
   if (element) {
@@ -39,7 +48,7 @@ function describe(annotation: Annotation, index: number): GraphContextItem {
     if (styles) lines.push(`Styles: ${styles}`);
     if (element.html) lines.push(`HTML: ${element.html}`);
   }
-  const summary = note.trim() || (element ? `<${element.tag}>` : "area");
+  const summary = note.trim() || (element ? `<${element.tag}>` : drawing.kind);
   return {
     id: `mark:${annotation.id}`,
     label: `#${index + 1} ${summary.length > 40 ? `${summary.slice(0, 40)}…` : summary}`,
@@ -48,21 +57,17 @@ function describe(annotation: Annotation, index: number): GraphContextItem {
 }
 
 /** The page and its marks, described for the agent. */
-export function annotationContext(
-  page: { url: string; title: string } | null,
+function annotationContext(
   shot: BrowserCapture | null,
   annotations: Annotation[],
 ): GraphContextItem[] {
-  const shown = shot ?? page;
-  if (!shown?.url) return [];
-  const viewport = shot
-    ? `\nViewport: ${Math.round(shot.width)}×${Math.round(shot.height)} CSS px. The attached screenshot shows numbered boxes matching the marks below.`
-    : "";
+  if (!shot?.url) return [];
+  const viewport = `\nViewport: ${Math.round(shot.width)}×${Math.round(shot.height)} CSS px.`;
   return [
     {
       id: "page",
-      label: shown.title || shown.url,
-      detail: `URL: ${shown.url}${viewport}`,
+      label: shot.title || shot.url,
+      detail: `URL: ${shot.url}${viewport}`,
     },
     ...annotations.map(describe),
   ];
@@ -77,32 +82,36 @@ function loadImage(source: string) {
 /** Draws the numbered marks onto the screenshot. */
 async function annotatedImage(
   shot: BrowserCapture,
-  boxes: InspectBox[],
+  drawings: MarkDrawing[],
 ): Promise<ChatImage> {
   const image = await loadImage(shot.image);
-  const scale = image.naturalWidth / shot.width;
   const canvas = document.createElement("canvas");
   canvas.width = image.naturalWidth;
   canvas.height = image.naturalHeight;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("Could not draw the annotated screenshot.");
   context.drawImage(image, 0, 0);
-  context.lineWidth = 3 * scale;
-  context.font = `600 ${13 * scale}px system-ui, sans-serif`;
+  context.scale(
+    image.naturalWidth / shot.width,
+    image.naturalHeight / shot.height,
+  );
+  context.lineWidth = 3;
+  context.lineCap = "round";
+  context.lineJoin = "round";
+  context.strokeStyle = MARK_COLOR;
+  context.font = "600 13px system-ui, sans-serif";
   context.textBaseline = "middle";
-  boxes.forEach((box, index) => {
-    const [x, y, width, height] = [box.x, box.y, box.width, box.height].map(
-      (value) => value * scale,
-    ) as [number, number, number, number];
-    context.strokeStyle = MARK_COLOR;
-    context.strokeRect(x, y, width, height);
+  drawings.forEach((drawing, index) => {
+    context.stroke(new Path2D(drawingPath(drawing)));
     const label = String(index + 1);
-    const size = 20 * scale;
-    const badge = Math.max(size, context.measureText(label).width + 10 * scale);
+    const size = 20;
+    const badge = Math.max(size, context.measureText(label).width + 10);
+    const x = Math.max(0, Math.min(drawing.box.x, shot.width - badge));
+    const y = Math.max(0, drawing.box.y - size);
     context.fillStyle = MARK_COLOR;
-    context.fillRect(x, Math.max(0, y - size), badge, size);
+    context.fillRect(x, y, badge, size);
     context.fillStyle = "#fff";
-    context.fillText(label, x + 5 * scale, Math.max(0, y - size) + size / 2);
+    context.fillText(label, x + 5, y + size / 2);
   });
   for (const [mimeType, quality] of [
     ["image/png", undefined],
@@ -110,46 +119,70 @@ async function annotatedImage(
     ["image/jpeg", 0.6],
   ] as const) {
     const data = canvas.toDataURL(mimeType, quality).split(",")[1] ?? "";
-    if (data.length <= MAX_IMAGE_DATA) return { data, mimeType };
+    if (data && data.length <= MAX_IMAGE_DATA) return { data, mimeType };
   }
   throw new Error("The annotated screenshot is too large to send.");
 }
 
 /** Freezes the page as a screenshot and keeps numbered marks drawn on it. */
-export function usePageAnnotations(research: boolean) {
+export function usePageAnnotations(scope: string | null) {
   const [shot, setShot] = useState<BrowserCapture | null>(null);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [capturing, setCapturing] = useState(false);
   const [error, setError] = useState("");
-  const [images, setImages] = useState<ChatImage[]>([]);
+  const [prepared, setPrepared] = useState<{
+    shot: BrowserCapture;
+    drawingKey: string;
+    image: ChatImage | null;
+  }>();
+  const capture = useRef(0);
 
   const stop = useCallback(() => {
+    capture.current++;
+    setCapturing(false);
     setShot(null);
     setAnnotations([]);
-    setImages([]);
+    setPrepared(undefined);
+    setError("");
   }, []);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Closing the browser or switching projects or sessions invalidates outstanding captures.
+  useLayoutEffect(() => {
+    // aislop-ignore-next-line react/set-state-in-effect -- a change of annotation scope clears the old capture
+    stop();
+    return () => {
+      // aislop-ignore-next-line react-hooks/exhaustive-deps -- the counter is a mutable token, not a captured value
+      capture.current++;
+    };
+  }, [scope, stop]);
+
   async function start() {
+    const request = ++capture.current;
     setError("");
     setCapturing(true);
     try {
-      setShot(await captureBrowser(research));
+      const screenshot = await captureBrowser(false);
+      if (request === capture.current) setShot(screenshot);
     } catch (cause) {
-      setError(
-        typeof cause === "string" ? cause : "Could not capture this page.",
-      );
+      if (request === capture.current)
+        setError(
+          typeof cause === "string" ? cause : "Could not capture this page.",
+        );
     } finally {
-      setCapturing(false);
+      if (request === capture.current) setCapturing(false);
     }
   }
 
-  function add(box: InspectBox) {
+  function add(drawing: MarkDrawing) {
     const id = Date.now() + Math.random();
     setAnnotations((current) => [
       ...current,
-      { id, box, note: "", element: undefined },
+      { id, drawing, note: "", element: undefined },
     ]);
-    inspectBrowser([box], research).then(
+    const region = drawing.target
+      ? { ...drawing.target, width: 0, height: 0 }
+      : drawing.box;
+    inspectBrowser([region]).then(
       ([element]) => update(id, { element: element ?? null }),
       () => update(id, { element: null }),
     );
@@ -165,29 +198,35 @@ export function usePageAnnotations(research: boolean) {
   const remove = (id: number) =>
     setAnnotations((current) => current.filter((item) => item.id !== id));
 
-  // Notes change on every keystroke; only the boxes change the image.
-  const boxes = JSON.stringify(annotations.map(({ box }) => box));
+  // Notes change on every keystroke; only the drawings change the image.
+  const drawingKey = JSON.stringify(annotations.map(({ drawing }) => drawing));
   useEffect(() => {
-    const list: InspectBox[] = JSON.parse(boxes);
+    const list: MarkDrawing[] = JSON.parse(drawingKey);
     if (!shot || !list.length) return;
     let cancelled = false;
     annotatedImage(shot, list).then(
       (image) => {
-        if (!cancelled) setImages([image]);
+        if (!cancelled) setPrepared({ shot, drawingKey, image });
       },
       () => {
-        if (!cancelled) setImages([]);
+        if (!cancelled) setPrepared({ shot, drawingKey, image: null });
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [shot, boxes]);
+  }, [shot, drawingKey]);
 
+  const currentImage =
+    prepared?.shot === shot && prepared.drawingKey === drawingKey
+      ? prepared
+      : undefined;
   return {
     shot,
     annotations,
-    images: shot && annotations.length ? images : [],
+    images: currentImage?.image ? [currentImage.image] : [],
+    imagePending: Boolean(shot && annotations.length && !currentImage),
+    imageFailed: currentImage?.image === null,
     capturing,
     error,
     dismissError: () => setError(""),
@@ -200,3 +239,20 @@ export function usePageAnnotations(research: boolean) {
 }
 
 export type PageAnnotations = ReturnType<typeof usePageAnnotations>;
+
+export function browserAnnotationAttachment(marks: PageAnnotations) {
+  const count = marks.annotations.length;
+  if (!marks.shot || count === 0) return undefined;
+  return {
+    text: (draft: string) =>
+      formatDiscussContext(draft, {
+        source: "the browser",
+        items: annotationContext(marks.shot, marks.annotations),
+      }),
+    images: marks.images,
+    imagePending: marks.imagePending,
+    blocked: false,
+    summary: `${count} browser ${count === 1 ? "mark" : "marks"} will be sent with this message.`,
+    onSent: marks.stop,
+  };
+}

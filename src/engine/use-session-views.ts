@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import { type RefObject, useCallback, useEffect, useRef } from "react";
+import { type RefObject, useCallback, useLayoutEffect, useRef } from "react";
 import {
   firstLoopStep,
   type LoopPlan,
   type LoopStep,
 } from "./iterative-prompt";
+import { rememberRemoteCheckouts } from "./other-workspace-sessions";
 import { type CheckoutSessions, errorText, type Workspace } from "./pi-events";
 import { failPrompt, failSteer, sessionTarget } from "./pi-session-events";
 import {
@@ -17,11 +18,16 @@ import {
   sessionView,
 } from "./pi-workspace-state";
 import {
+  forgetTraceQueued,
   markTracePrompt,
   markTraceQueued,
   markTraceSteer,
   recordTraceEvent,
+  syncTraceQueue,
 } from "./run-trace";
+import { steerParts } from "./steer-recall";
+
+const recallId = () => `armetiq-recall-${crypto.randomUUID()}`;
 
 const imageModelError =
   "Choose a model that supports images or remove the screenshot.";
@@ -50,11 +56,20 @@ export function useSessionViews(
         const checkouts = await invoke<CheckoutSessions[]>("list_sessions", {
           workspaceRoot: workspace.root,
         });
-        if (request !== listRequest.current) return;
+        if (
+          request !== listRequest.current ||
+          current.current.workspace?.mainRoot !== workspace.mainRoot
+        )
+          return;
         checkoutLists.current.set(workspace.mainRoot, checkouts);
+        rememberRemoteCheckouts(workspace, checkouts);
         update((s) => ({ ...s, listing: false, listError: null, checkouts }));
       } catch (error) {
-        if (request !== listRequest.current) return;
+        if (
+          request !== listRequest.current ||
+          current.current.workspace?.mainRoot !== workspace.mainRoot
+        )
+          return;
         update((s) => ({
           ...s,
           listing: false,
@@ -65,7 +80,7 @@ export function useSessionViews(
     [current, update],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const syncFocus = () => {
       viewing.current =
         conversationVisible &&
@@ -116,7 +131,7 @@ export function useSessionViews(
     async (
       view: SessionView,
       source: "queue" | "draft" | "continue" | LoopStep,
-    ) => {
+    ): Promise<boolean> => {
       const queued = source === "queue" ? view.queue[0] : undefined;
       // Don't send a follow-up from under the user while they edit it.
       if (queued && view.queueEdit?.id === queued.id && view.session) {
@@ -125,7 +140,7 @@ export function useSessionViews(
             ? { ...s, queueEdit: { id: queued.id, held: true } }
             : s,
         );
-        return;
+        return false;
       }
       const loop = typeof source === "object" ? source : undefined;
       const validation =
@@ -147,7 +162,7 @@ export function useSessionViews(
         view.dialogs.length ||
         !message?.trim()
       )
-        return;
+        return false;
       const target = sessionTarget(view.session);
       const images =
         source === "draft" ? view.draftImages : (queued?.images ?? []);
@@ -156,7 +171,7 @@ export function useSessionViews(
           ...s,
           error: imageModelError,
         }));
-        return;
+        return false;
       }
       const run = {
         prompt: message,
@@ -194,6 +209,7 @@ export function useSessionViews(
           images,
           validation: validation ? (loop.retry ? "retry" : "check") : null,
         });
+        return true;
       } catch (error) {
         updateSession(target.processId, (s) => {
           if (s.run !== run) return s;
@@ -202,8 +218,11 @@ export function useSessionViews(
             command: "prompt",
             success: false,
           });
-          return failPrompt(s, error);
+          const next = failPrompt(s, error);
+          syncTraceQueue(s, next);
+          return next;
         });
+        return false;
       }
     },
     [updateSession],
@@ -235,6 +254,8 @@ export function useSessionViews(
         draft: "",
         draftImages: [],
         queue: [...view.queue, item],
+        // Queuing counts as a send for the session list order.
+        lastUserMessageAt: Date.now(),
       }));
       markTraceQueued(item.id);
     }
@@ -255,38 +276,107 @@ export function useSessionViews(
       !canCompose(s) ||
       s.stopping ||
       s.steeringId ||
+      s.recall ||
+      s.sendNow ||
       !item
     )
       return;
-    const target = sessionTarget(s.session);
     if (item.images.length && !s.modelSettings?.supportsImages) {
       update((view) => ({ ...view, error: imageModelError }));
       return;
     }
-    update((view) => ({ ...view, steeringId: id, error: null }));
-    markTraceSteer(target.sessionId, {
-      source: "steer",
-      queuedId: id,
-      images: item.images.length,
-      chars: item.text.length,
-    });
+    // Pending steers are pulled back first so everything reaches the model as one message.
+    const recall = s.steered.length ? { id: recallId() } : null;
+    update((view) => ({
+      ...view,
+      steeringId: id,
+      recall,
+      error: null,
+      lastUserMessageAt: Date.now(),
+    }));
+    if (recall) await recallSteers(current.current, recall);
+    else await sendSteer(current.current);
+  }
+
+  /** Sends the queued item named by `steeringId` as a steer. */
+  const sendSteer = useCallback(
+    async (view: SessionView) => {
+      const item = view.queue.find(({ id }) => id === view.steeringId);
+      if (!view.session || !item) return;
+      const target = sessionTarget(view.session);
+      markTraceSteer(target.sessionId, {
+        source: "steer",
+        queuedId: item.id,
+        images: item.images.length,
+        chars: item.text.length,
+      });
+      try {
+        await invoke("send_prompt", {
+          ...target,
+          message: item.text,
+          images: item.images,
+          steerId: item.id,
+        });
+      } catch (error) {
+        recordTraceEvent(target.sessionId, {
+          type: "response",
+          command: "steer",
+          success: false,
+        });
+        updateSession(target.processId, (s) => {
+          if (s.steeringId !== item.id) return s;
+          const next = failSteer(s, error);
+          syncTraceQueue(s, next);
+          return next;
+        });
+      }
+    },
+    [updateSession],
+  );
+
+  async function recallSteers(
+    view: SessionView,
+    recall: NonNullable<SessionView["recall"]>,
+  ) {
+    if (!view.session) return;
+    const target = sessionTarget(view.session);
     try {
-      await invoke("send_prompt", {
-        ...target,
-        message: item.text,
-        images: item.images,
-        steerId: id,
-      });
+      await invoke("recall_steers", { ...target, requestId: recall.id });
     } catch (error) {
-      recordTraceEvent(target.sessionId, {
-        type: "response",
-        command: "steer",
-        success: false,
+      let failed: SessionView | undefined;
+      updateSession(target.processId, (s) => {
+        if (s.recall?.id !== recall.id) return s;
+        failed = {
+          ...s,
+          recall: null,
+          error: recall.edit
+            ? `Could not edit the steer: ${errorText(error, "It’s still queued.")}`
+            : s.error,
+        };
+        return failed;
       });
-      updateSession(target.processId, (view) =>
-        view.steeringId === id ? failSteer(view, error) : view,
-      );
+      // Pi still holds the earlier steers, so send the new one on its own.
+      if (failed && !recall.edit) await sendSteer(failed);
     }
+  }
+
+  /** Takes a pending steer back out of Pi and reopens it for editing in the queue. */
+  function editSteer(id: string) {
+    const s = current.current;
+    if (
+      !s.steered.some((item) =>
+        steerParts(item).some((part) => part.id === id),
+      ) ||
+      s.recall ||
+      s.steeringId ||
+      s.sendNow ||
+      s.stopping ||
+      s.queueEdit
+    )
+      return;
+    const recall = { id: recallId(), edit: id };
+    update((view) => ({ ...view, recall, error: null }));
+    void recallSteers(current.current, recall);
   }
 
   function moveQueued(id: string, to: number) {
@@ -301,15 +391,13 @@ export function useSessionViews(
   }
 
   function removeQueued(id: string) {
-    update((s) =>
-      s.steeringId === id
-        ? s
-        : {
-            ...s,
-            queue: s.queue.filter((item) => item.id !== id),
-            queueEdit: s.queueEdit?.id === id ? null : s.queueEdit,
-          },
-    );
+    if (current.current.steeringId === id) return;
+    forgetTraceQueued(id);
+    update((s) => ({
+      ...s,
+      queue: s.queue.filter((item) => item.id !== id),
+      queueEdit: s.queueEdit?.id === id ? null : s.queueEdit,
+    }));
   }
 
   function startQueueEdit(id: string) {
@@ -453,6 +541,8 @@ export function useSessionViews(
     sendPrompt,
     continueAfterLimit,
     steerPrompt,
+    sendSteer,
+    editSteer,
     moveQueued,
     removeQueued,
     startQueueEdit,

@@ -1,6 +1,11 @@
 import { type ComponentType, lazy, Suspense } from "react";
+import type { MentionContext } from "./mention-editor";
 
-type MarkdownProps = { text: string; className?: string };
+type MarkdownProps = {
+  text: string;
+  className?: string;
+  mentions?: MentionContext | undefined;
+};
 
 function PlainText({ text, className = "text-sm leading-6" }: MarkdownProps) {
   return (

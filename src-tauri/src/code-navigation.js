@@ -60,6 +60,7 @@ export class TsServer {
     this.child.on("close", () => this.close());
     this.child.stdin.on("error", () => this.close());
     this.child.stdout.on("data", (chunk) => this.receive(chunk));
+    this.send("configure", { preferences: { providePrefixAndSuffixTextForRename: true } });
   }
 
   receive(chunk) {

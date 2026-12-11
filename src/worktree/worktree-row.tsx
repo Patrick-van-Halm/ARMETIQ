@@ -7,6 +7,8 @@ import {
   Trash2,
   TriangleAlert,
 } from "lucide-react";
+import { HoverCard } from "@/components/ui/hover-card";
+import { RevealLabel } from "@/components/ui/reveal-label";
 import { Button } from "../components/ui/button";
 import {
   ContextMenu,
@@ -24,7 +26,7 @@ import type { CheckoutSessions } from "../engine/pi-events";
 import type { WorktreeEdit, WorktreeRemoval } from "./pi-worktrees";
 
 const revealClass =
-  "opacity-0 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 focus-visible:opacity-100";
+  "group/reveal relative hover:z-10 focus-visible:z-10 opacity-0 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 focus-visible:opacity-100";
 
 export function WorktreeRow({
   checkout,
@@ -71,30 +73,29 @@ export function WorktreeRow({
 
   if (missing)
     return (
-      <div
-        title={`Folder missing: ${path}`}
-        className="flex h-8 min-w-0 items-center gap-2 rounded-md px-2 text-xs text-muted-foreground"
-      >
-        <TriangleAlert
-          aria-hidden="true"
-          className="size-3.5 shrink-0 text-warning"
-        />
-        <span className="min-w-0 flex-1 truncate">
-          {label}
-          <span className="sr-only"> (folder missing)</span>
-        </span>
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-haspopup="dialog"
-          aria-label={`Clean up missing worktree ${label}`}
-          disabled={!canSwitch}
-          onClick={remove}
-          className="h-6 px-2"
-        >
-          Clean up
-        </Button>
-      </div>
+      <HoverCard content={`Folder missing: ${path}`}>
+        <div className="flex h-8 min-w-0 items-center gap-2 rounded-md px-2 text-xs text-muted-foreground">
+          <TriangleAlert
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-warning"
+          />
+          <span className="min-w-0 flex-1 truncate">
+            {label}
+            <span className="sr-only"> (folder missing)</span>
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-haspopup="dialog"
+            aria-label={`Clean up missing worktree ${label}`}
+            disabled={!canSwitch}
+            onClick={remove}
+            className="h-6 px-2"
+          >
+            Clean up
+          </Button>
+        </div>
+      </HoverCard>
     );
 
   const removeLabel = `Delete worktree ${label}`;
@@ -125,29 +126,32 @@ export function WorktreeRow({
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <div className="group/row relative flex min-w-0 items-center rounded-md transition-colors hover:bg-accent/60">
-          <button
-            type="button"
-            title={`New session in ${label}${current ? " (Ctrl+N)" : ""}\nNext worktree: Ctrl+Tab\nBranch: ${branch ?? "none"}\n${path}`}
-            aria-label={`New session in ${label}`}
-            disabled={!canSwitch}
-            onClick={onNewSession}
-            aria-keyshortcuts={current ? "Control+N Shift+F10" : "Shift+F10"}
-            className={`group/checkout flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs font-medium transition-colors group-hover/row:text-foreground focus-visible:-outline-offset-2 disabled:cursor-default disabled:opacity-60 ${current ? "text-foreground" : "text-muted-foreground"}`}
+          <HoverCard
+            content={`New session in ${label}${current ? " (Ctrl+N)" : ""}\nNext worktree: Ctrl+Tab\nBranch: ${branch ?? "none"}\n${path}`}
           >
-            <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">{label}</span>
-            {actions > 0 && (
-              // Reserves room for the overlaid actions so the label truncates before them.
-              <span
+            <button
+              type="button"
+              aria-label={`New session in ${label}`}
+              disabled={!canSwitch}
+              onClick={onNewSession}
+              aria-keyshortcuts={current ? "Control+N Shift+F10" : "Shift+F10"}
+              className={`group/checkout flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs font-medium transition-colors group-hover/row:text-foreground focus-visible:-outline-offset-2 disabled:cursor-default disabled:opacity-60 ${current ? "text-foreground" : "text-muted-foreground"}`}
+            >
+              <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{label}</span>
+              {actions > 0 && (
+                // Reserves room for the overlaid actions so the label truncates before them.
+                <span
+                  aria-hidden="true"
+                  className={`hidden shrink-0 group-hover/row:block group-has-[:focus-visible]/row:block ${actions === 2 ? "w-12" : "w-6"}`}
+                />
+              )}
+              <Plus
                 aria-hidden="true"
-                className={`hidden shrink-0 group-hover/row:block group-has-[:focus-visible]/row:block ${actions === 2 ? "w-12" : "w-6"}`}
+                className="size-3.5 shrink-0 text-muted-foreground opacity-50 transition-opacity group-hover/row:opacity-100 group-focus-visible/checkout:opacity-100"
               />
-            )}
-            <Plus
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-muted-foreground opacity-50 transition-opacity group-hover/row:opacity-100 group-focus-visible/checkout:opacity-100"
-            />
-          </button>
+            </button>
+          </HoverCard>
           {actions > 0 && (
             // Keeps the + aligned with rows that have no actions, such as Main.
             <div className="absolute top-1/2 right-14 flex -translate-y-1/2">
@@ -156,8 +160,7 @@ export function WorktreeRow({
                   variant="ghost"
                   size="icon-sm"
                   className={`size-6 focus-visible:ring-inset focus-visible:ring-offset-0 disabled:hidden [&_svg]:size-3.5 ${revealClass}`}
-                  title={`${removal ? "Rename or delete" : "Rename"} worktree ${label}`}
-                  aria-label={`Edit worktree ${label}`}
+                  aria-label={`${removal ? "Rename or delete" : "Rename"} worktree ${label}`}
                   aria-haspopup="dialog"
                   disabled={!canSwitch}
                   onClick={() =>
@@ -170,7 +173,10 @@ export function WorktreeRow({
                     })
                   }
                 >
-                  <Pencil aria-hidden="true" />
+                  <RevealLabel className="pr-8">
+                    {removal ? "Rename or delete" : "Rename"}
+                  </RevealLabel>
+                  <Pencil aria-hidden="true" className="relative" />
                 </Button>
               )}
               {removable && (
@@ -178,13 +184,13 @@ export function WorktreeRow({
                   variant="ghost"
                   size="icon-sm"
                   className={`size-6 hover:text-destructive focus-visible:ring-inset focus-visible:ring-offset-0 disabled:hidden [&_svg]:size-3.5 ${revealClass}`}
-                  title={removeLabel}
                   aria-label={removeLabel}
                   aria-haspopup="dialog"
                   disabled={!canSwitch}
                   onClick={remove}
                 >
-                  <Trash2 aria-hidden="true" />
+                  <RevealLabel className="pr-8">Delete worktree</RevealLabel>
+                  <Trash2 aria-hidden="true" className="relative" />
                 </Button>
               )}
             </div>
@@ -195,10 +201,10 @@ export function WorktreeRow({
                 variant="ghost"
                 size="icon-sm"
                 aria-label={`More actions for ${label}`}
-                title={`More actions for ${label}`}
-                className="shrink-0 [&_svg]:size-3.5"
+                className="group/reveal relative shrink-0 hover:z-10 focus-visible:z-10 [&_svg]:size-3.5"
               >
-                <Ellipsis aria-hidden="true" />
+                <RevealLabel className="pr-9">More actions</RevealLabel>
+                <Ellipsis aria-hidden="true" className="relative" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="w-48">

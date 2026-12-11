@@ -2,6 +2,7 @@ import { X } from "lucide-react";
 import { Tooltip } from "radix-ui";
 import { type ClipboardEvent, useLayoutEffect, useRef, useState } from "react";
 import { InlineError } from "../components/ui/inline-error";
+import { RevealLabel } from "../components/ui/reveal-label";
 import {
   type ChatImage,
   imageSource,
@@ -160,12 +161,12 @@ function Thumbnail({
       </Tooltip.Root>
       <button
         type="button"
-        title={`Remove ${label.toLowerCase()}`}
         aria-label={`Remove ${label.toLowerCase()}`}
         onClick={onRemove}
-        className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-sm transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+        className="absolute group/reveal hover:z-10 focus-visible:z-10 -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-sm transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
       >
-        <X aria-hidden="true" className="size-3" />
+        <RevealLabel className="pr-7">{`Remove ${label.toLowerCase()}`}</RevealLabel>
+        <X aria-hidden="true" className="relative size-3" />
       </button>
     </li>
   );

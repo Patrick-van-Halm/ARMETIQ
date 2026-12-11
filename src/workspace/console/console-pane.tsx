@@ -9,6 +9,8 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { HoverCard } from "@/components/ui/hover-card";
+import { RevealLabel } from "@/components/ui/reveal-label";
 import { isSshFolder } from "@/display-path";
 import { displayPath } from "../workspace-sidebar";
 import { ConsoleTabItem } from "./console-tab-item";
@@ -186,14 +188,15 @@ export default function ConsolePane({
               variant="ghost"
               disabled={!canAddTab}
               aria-label="New terminal tab"
-              title={
-                remoteShell(cwd)
-                  ? `New ${remoteShell(cwd)} terminal tab`
-                  : "New terminal tab with the default shell"
-              }
               onClick={() => addTab()}
+              className="group/reveal relative hover:z-10 focus-visible:z-10"
             >
-              <Plus aria-hidden="true" />
+              <RevealLabel className="pr-9">
+                {remoteShell(cwd)
+                  ? `New ${remoteShell(cwd)} terminal tab`
+                  : "New terminal tab with the default shell"}
+              </RevealLabel>
+              <Plus aria-hidden="true" className="relative" />
             </Button>
             {!remoteShell(cwd) && (
               <DropdownMenu>
@@ -203,9 +206,12 @@ export default function ConsolePane({
                     variant="ghost"
                     disabled={!canAddTab}
                     aria-label="Choose a shell"
-                    title="Choose a shell for a new tab"
+                    className="group/reveal relative hover:z-10 focus-visible:z-10"
                   >
-                    <ChevronDown aria-hidden="true" />
+                    <RevealLabel className="pr-9">
+                      Choose a shell for a new tab
+                    </RevealLabel>
+                    <ChevronDown aria-hidden="true" className="relative" />
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent
@@ -239,26 +245,36 @@ export default function ConsolePane({
           </div>
           <div className="flex-1" />
           {active && (
-            <Button
-              size="xs"
-              variant="ghost"
-              className="font-mono tabular-nums text-muted-foreground"
-              aria-label="Reset terminal zoom"
-              aria-keyshortcuts="Control+0"
-              title="Terminal zoom: Ctrl++ / Ctrl+- or Ctrl+scroll. Click or press Ctrl+0 to reset."
-              onClick={resetZoom}
+            <HoverCard
+              content="Terminal zoom: Ctrl++ / Ctrl+- or Ctrl+scroll. Click or press Ctrl+0 to reset."
+              side="top"
+              align="end"
             >
-              {zoomPercent}%
-            </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="font-mono tabular-nums text-muted-foreground"
+                aria-label="Reset terminal zoom"
+                aria-keyshortcuts="Control+0"
+                onClick={resetZoom}
+              >
+                {zoomPercent}%
+              </Button>
+            </HoverCard>
           )}
           <Button
             size="icon-xs"
             variant="ghost"
             aria-label="Hide terminal"
-            title="Hide terminal (Ctrl+`)"
+            aria-keyshortcuts="Control+`"
             onClick={onHide}
+            className="group/reveal relative hover:z-10 focus-visible:z-10"
           >
-            <Minus aria-hidden="true" />
+            <RevealLabel className="pr-9">
+              Hide terminal{" "}
+              <span className="font-normal text-muted-foreground">Ctrl+`</span>
+            </RevealLabel>
+            <Minus aria-hidden="true" className="relative" />
           </Button>
         </div>
         {limitReached && (

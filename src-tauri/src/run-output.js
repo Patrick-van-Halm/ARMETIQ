@@ -2,17 +2,20 @@
 // only what changed or failed.
 export const list = (items, max = 12) => items.length > max ? `${items.slice(0, max).join(", ")}, +${items.length - max} more` : items.join(", ");
 
-const kinds = { M: "modified", A: "added", D: "deleted", R: "renamed", C: "copied", U: "conflict", T: "type changed" };
+const kinds = { M: "modified", A: "added", D: "deleted", R: "renamed", C: "copied", T: "type changed" };
+const conflicts = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
+export const diffHeader = /^diff --(git|cc|combined) (.+)$/m;
 
 export function cleanStatus(porcelain) {
   const rows = porcelain.split("\n").filter(Boolean);
   const branchLine = rows[0]?.startsWith("## ") ? rows.shift().slice(3) : "";
   const branch = branchLine.replace(/^No commits yet on (\S+)/, "$1 (no commits yet)")
-    .replace(/\.\.\.\S+/, "").replace(/\[(.*)\]/, "($1)");
+    .replace(/\.\.\.(\S+)/, " (tracks $1)").replace(/\[(.*)\]/, "($1)");
   const groups = new Map();
   for (const row of rows) {
     const [x, y, path] = [row[0], row[1], row.slice(3).replace(/^"|"$/g, "")];
-    const key = x === "?" ? "Untracked" : `${kinds[y !== " " ? y : x] ?? "changed"}${x !== " " && x !== "?" ? (y === " " ? " (staged)" : " (partly staged)") : ""}`;
+    const key = conflicts.has(x + y) ? "conflict" : x === "?" ? "Untracked"
+      : `${kinds[y !== " " ? y : x] ?? "changed"}${x !== " " ? (y === " " ? " (staged)" : " (partly staged)") : ""}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(path);
   }
@@ -25,21 +28,27 @@ export function cleanDiff(diff, maxChars = 8_000) {
   let added = 0;
   let removed = 0;
   let files = 0;
+  let columns = 0;
   for (const line of diff.split("\n")) {
-    if (line.startsWith("diff --git ")) {
+    const header = diffHeader.exec(line);
+    if (header) {
       files++;
-      const [, a, b] = /^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/.exec(line) ?? [];
-      out.push("", `== ${a && b && a !== b ? `${a} → ${b}` : b ?? line.slice(11)} ==`);
-    } else if (/^(index |--- |\+\+\+ |similarity index|rename (from|to) |old mode|new mode|\\ No newline)/.test(line)) continue;
+      columns = 0;
+      const [, kind, paths] = header;
+      const [, a, b] = kind === "git" ? /^"?a\/(.+?)"? "?b\/(.+?)"?$/.exec(paths) ?? [] : [];
+      out.push("", `== ${a && b && a !== b ? `${a} → ${b}` : b ?? paths.replace(/^"|"$/g, "")} ==`);
+    } else if (line.startsWith("\\ No newline") || (!columns && /^(index |--- |\+\+\+ |similarity index|rename (from|to) |old mode|new mode)/.test(line))) continue;
     else if (line.startsWith("new file mode")) out.push("(new file)");
     else if (line.startsWith("deleted file mode")) out.push("(deleted)");
     else if (line.startsWith("Binary files")) out.push("(binary)");
     else if (line.startsWith("@@")) {
-      const [, start, context] = /^@@ -\S+ \+(\d+)(?:,\d+)? @@ ?(.*)$/.exec(line) ?? [];
+      const [, markers, start, context] = /^(@{2,}) (?:-\S+ )+\+(\d+)(?:,\d+)? \1 ?(.*)$/.exec(line) ?? [];
+      if (markers) columns = markers.length - 1;
       out.push(`@@ line ${start ?? "?"}${context ? ` · ${context.trim()}` : ""}`);
     } else {
-      if (line.startsWith("+")) added++;
-      else if (line.startsWith("-")) removed++;
+      const prefix = line.slice(0, columns);
+      if (prefix.includes("+")) added++;
+      if (prefix.includes("-")) removed++;
       out.push(line);
     }
   }
@@ -57,24 +66,32 @@ export function summarizeRun(output, maxChars = 3_000) {
   const clean = stripAnsi(output).replace(/\r\n?/g, "\n").trimEnd();
   if (clean.length <= maxChars) return { body: clean, clipped: false };
   const lines = clean.split("\n");
-  const keep = new Set();
+  const diagnostics = new Set();
+  const totals = new Set();
   lines.forEach((line, index) => {
-    if (summaryLine.test(line) || /^(?:OK|FAILED)\b/.test(line)) keep.add(index);
-    else if (failureLine.test(line)) for (let i = index; i <= Math.min(lines.length - 1, index + 2); i++) keep.add(i);
-  });
-  for (let i = Math.max(0, lines.length - 6); i < lines.length; i++) keep.add(i);
-  const out = [];
-  let size = 0;
-  let previous = -1;
-  for (const index of [...keep].sort((a, b) => a - b)) {
-    const line = lines[index].slice(0, 300);
-    if (size + line.length > maxChars) {
-      out.push("…");
-      break;
+    if (summaryLine.test(line)) totals.add(index);
+    else if (failureLine.test(line) || /^(?:OK|FAILED)\b/.test(line)) {
+      for (let i = index; i <= Math.min(lines.length - 1, index + 2); i++) diagnostics.add(i);
     }
+  });
+  const selected = new Map();
+  let budget = maxChars;
+  const retain = (index) => {
+    if (selected.has(index)) return;
+    const line = lines[index].slice(0, 300);
+    // Allow room for the line break and an omission marker.
+    if (line.length + 3 > budget) return;
+    selected.set(index, line);
+    budget -= line.length + 3;
+  };
+  for (const index of [...totals].reverse()) retain(index);
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 6); i--) retain(i);
+  for (const index of diagnostics) retain(index);
+  const out = [];
+  let previous = -1;
+  for (const [index, line] of [...selected].sort(([a], [b]) => a - b)) {
     if (index > previous + 1) out.push("…");
     out.push(line);
-    size += line.length + 1;
     previous = index;
   }
   return { body: out.join("\n"), clipped: true };

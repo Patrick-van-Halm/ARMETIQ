@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { TimelineItem } from "../engine/pi-events";
+import type { TimelineItem, ToolActivity } from "../engine/pi-events";
 
 /** Current time, refreshed each second while `running`; otherwise undefined. */
 export function useRunClock(running: boolean): number | undefined {
@@ -14,12 +14,45 @@ export function useRunClock(running: boolean): number | undefined {
 
 /** Latest known time an item was active, in ms. */
 export function activityEnd(item: TimelineItem): number | undefined {
-  if (item.kind === "message") return item.sentAt;
+  if (item.kind === "message" || item.kind === "subagent-report")
+    return item.sentAt;
   if (item.kind !== "tool") return undefined;
   if (item.endedAt !== undefined) return item.endedAt;
   return item.startedAt !== undefined && item.durationMs !== undefined
     ? item.startedAt + item.durationMs
     : item.startedAt;
+}
+
+/** When a tool call began, in ms; saved history only records its end and duration. */
+export function toolStart(item: ToolActivity): number | undefined {
+  if (item.startedAt !== undefined) return item.startedAt;
+  return item.endedAt !== undefined && item.durationMs !== undefined
+    ? item.endedAt - item.durationMs
+    : undefined;
+}
+
+/** A pause before a tool call that counts as thinking; shorter pauses keep calls grouped. */
+export const THOUGHT_GRACE_MS = 10_000;
+
+/**
+ * When the agent became idle after `item`, given when it was idle before.
+ * A prompt starts the idle time and a finished tool moves it to its end;
+ * a running tool makes it Infinity so nothing counts as thinking meanwhile.
+ */
+export function idleAfter(
+  since: number | undefined,
+  item: TimelineItem,
+): number | undefined {
+  if (item.kind === "message")
+    return item.role === "user" ? item.sentAt : since;
+  // A report wakes the orchestrator, like a prompt.
+  if (item.kind === "subagent-report") return item.sentAt ?? since;
+  if (item.kind !== "tool") return undefined;
+  if (item.status === "Running") return Number.POSITIVE_INFINITY;
+  const end = activityEnd(item);
+  return end === undefined || since === undefined
+    ? (end ?? since)
+    : Math.max(since, end);
 }
 
 /**

@@ -17,8 +17,8 @@ export class PiWorker {
   #failed = true;
   error = null;
 
-  constructor({ executable, args, cwd, env, onRecord }) {
-    this.#child = spawn(executable, ["--mode", "rpc", ...args], { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  constructor({ executable, args, cwd, env, launch, onRecord }) {
+    this.#child = spawn(executable, launch ? args : ["--mode", "rpc", ...args], { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
     this.#child.on("error", () => this.close("Could not start the Pi worker."));
     this.#child.on("close", () => this.close("The Pi worker disconnected before completing its task."));
     this.#child.stdin.on("error", () => this.close("Could not communicate with the Pi worker."));
@@ -41,9 +41,14 @@ export class PiWorker {
       }
       if (this.#buffer.length > rpcLimit) this.close("The Pi worker exceeded its response limit.");
     });
+    if (launch) this.send(launch);
   }
 
   #receive(record, onRecord) {
+    if (record?.type === "armetiq_worker_start_error" && typeof record.message === "string") {
+      this.close(record.message);
+      return;
+    }
     const waiter = record?.type === "response" && this.#pending.get(record.id);
     if (waiter) {
       this.#pending.delete(record.id);
@@ -87,10 +92,11 @@ export class PiWorker {
     return this.#answer;
   }
 
-  async prompt(message) {
+  async prompt(message, onReady) {
     const settled = this.settled();
     const data = await this.request({ type: "prompt", message });
     if (data?.disposition === "handled") throw new Error("The Pi worker did not start its assignment.");
+    onReady?.((message) => this.request({ type: "steer", message }));
     await settled;
     return this.answer();
   }
@@ -110,10 +116,11 @@ export class PiWorker {
 
 // Runs one task in a fresh worker. Each step is `{ command, check? }`; `check(data)` returns an
 // error message to stop. The last step is the task prompt.
-export async function runPiWorker({ executable, args, steps, signal, cwd }) {
+export async function runPiWorker({ executable, args, steps, signal, cwd, env, launch, onRecord, onReady, onStart }) {
   if (signal.aborted) throw new Error("Worker cancelled before launch.");
-  const worker = new PiWorker({ executable, args, cwd });
-  const cancel = () => worker.close("Worker cancelled or timed out. Any running command may have changed the checkout.");
+  const worker = new PiWorker({ executable, args, cwd, env, launch, onRecord });
+  onStart?.(worker);
+  const cancel = () => worker.close("The worker was stopped. Any running command may have changed the checkout.");
   signal.addEventListener("abort", cancel, { once: true });
   try {
     for (const { command, check } of steps.slice(0, -1)) {
@@ -121,7 +128,7 @@ export async function runPiWorker({ executable, args, steps, signal, cwd }) {
       const error = check?.(response);
       if (error) throw new Error(error);
     }
-    return await worker.prompt(steps.at(-1).command.message);
+    return await worker.prompt(steps.at(-1).command.message, onReady);
   } finally {
     signal.removeEventListener("abort", cancel);
     worker.close();

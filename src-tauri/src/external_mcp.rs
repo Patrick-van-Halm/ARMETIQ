@@ -30,6 +30,17 @@ impl Imports {
         };
         target.insert(name.replace('-', "_"), (name, config));
     }
+
+    pub(crate) fn write_local(&self, config: &Path) -> Result<bool, String> {
+        if self.user.is_empty() && self.workspace.is_empty() {
+            return Ok(false);
+        }
+        let json =
+            serde_json::to_vec(self).map_err(|_| "Could not encode external MCP settings.")?;
+        fs::write(config, json)
+            .map_err(|error| format!("Could not prepare external MCP settings: {error}"))?;
+        Ok(true)
+    }
 }
 
 #[derive(Serialize)]
@@ -187,6 +198,14 @@ pub(crate) fn approval_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data.join("external-mcp-server-approvals"))
 }
 
+pub(crate) fn trust_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let data = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    Ok(data.join("ssh"))
+}
+
 #[tauri::command]
 pub(crate) async fn set_external_mcp_approval(
     app: AppHandle,
@@ -206,21 +225,23 @@ fn set_approval(
     workspace: bool,
     allowed: bool,
 ) -> Result<(), String> {
-    let mut state = host.lock()?;
-    let cwd = if workspace {
-        Some(
-            state
-                .workspace
-                .as_ref()
-                .filter(|w| w.stack_name.is_none())
-                .ok_or("Open a single workspace first.")?
-                .root
-                .as_path(),
-        )
-    } else {
-        None
+    let current = host.lock()?.workspace.clone();
+    // In a stack, the entry may come from any member checkout.
+    let cwds = match (workspace, current) {
+        (false, _) => vec![None],
+        (true, None) => return Err("Open a workspace first.".into()),
+        (true, Some(current)) if current.stack_name.is_some() => {
+            crate::stack::mcp_members(&current, &trust_dir(&app)?)?
+                .into_iter()
+                .filter_map(|(_, root)| root.map(Some))
+                .collect()
+        }
+        (true, Some(current)) => vec![Some(current.root)],
     };
-    if !crate::resource_discovery::has_mcp_entry(&app, cwd, id) {
+    if !cwds
+        .iter()
+        .any(|cwd| crate::resource_discovery::has_mcp_entry(&app, cwd.as_deref(), id))
+    {
         return Err("The MCP entry changed or is no longer available. Scan again.".into());
     }
     let directory = approval_dir(&app)?;
@@ -235,8 +256,7 @@ fn set_approval(
     }
     .map_err(|error| format!("Could not update MCP approval: {error}"))?;
     // Do not let a new session claim a process launched under the old approval.
-    let stale = state.spare.take();
-    drop(state);
+    let stale = host.lock()?.spare.take();
     tauri::async_runtime::spawn_blocking(move || {
         crate::session_pool::discard(stale);
         crate::session_pool::refill(&app);
@@ -250,35 +270,35 @@ pub(crate) fn apply(
     scratch: &Path,
     cmd: &mut Command,
 ) -> Result<(), String> {
-    let imports = crate::resource_discovery::external_mcp(app, cwd);
+    let imports = crate::resource_discovery::external_mcp(app, Some(cwd));
     if crate::remote_server::is_remote(cwd) {
-        return apply_remote(app, imports, scratch, cmd);
+        let config = scratch.join("remote-mcp.json");
+        write_remote(app, imports, &config)?;
+        cmd.env(crate::remote_server::MCP_SERVERS_ENV, config);
+    } else {
+        let config = scratch.join("external-mcp.json");
+        if !imports.write_local(&config)? {
+            return Ok(());
+        }
+        cmd.env("ARMETIQ_EXTERNAL_MCP", config);
     }
-    if imports.user.is_empty() && imports.workspace.is_empty() {
-        return Ok(());
-    }
-    let config = scratch.join("external-mcp.json");
-    let extension = scratch.join("external-mcp.js");
-    let json =
-        serde_json::to_vec(&imports).map_err(|_| "Could not encode external MCP settings.")?;
-    fs::write(&config, json)
-        .and_then(|()| fs::write(&extension, include_str!("external-mcp.js")))
-        .map_err(|error| format!("Could not prepare external MCP settings: {error}"))?;
-    cmd.arg("-e")
-        .arg(extension)
-        .env("ARMETIQ_EXTERNAL_MCP", config);
+    write_extension(scratch)?;
+    cmd.arg("-e").arg(scratch.join("external-mcp.js"));
     Ok(())
+}
+
+pub(crate) fn write_extension(scratch: &Path) -> Result<(), String> {
+    fs::write(
+        scratch.join("external-mcp.js"),
+        include_str!("external-mcp.js"),
+    )
+    .map_err(|error| format!("Could not prepare external MCP extension: {error}"))
 }
 
 /// A remote engine doesn't read ARMETIQ's `mcp.json`, so it gets every server through the
 /// extension. ARMETIQ's servers run on this PC unless marked remote; imports from tools on this
 /// PC run here too, while a project's own servers run with the project on the remote machine.
-fn apply_remote(
-    app: &AppHandle,
-    imports: Imports,
-    scratch: &Path,
-    cmd: &mut Command,
-) -> Result<(), String> {
+pub(crate) fn write_remote(app: &AppHandle, imports: Imports, config: &Path) -> Result<(), String> {
     use crate::remote_server::{MCP_RUNS_ON, RemoteMcp};
     let own = crate::tool_settings::user_mcp_servers(app)?;
     let taken: std::collections::BTreeSet<_> =
@@ -306,14 +326,6 @@ fn apply_remote(
                 }),
         )
         .collect();
-    let config = scratch.join("remote-mcp.json");
-    let extension = scratch.join("external-mcp.js");
     let json = serde_json::to_vec(&servers).map_err(|_| "Could not encode MCP settings.")?;
-    fs::write(&config, json)
-        .and_then(|()| fs::write(&extension, include_str!("external-mcp.js")))
-        .map_err(|error| format!("Could not prepare MCP settings: {error}"))?;
-    cmd.arg("-e")
-        .arg(extension)
-        .env(crate::remote_server::MCP_SERVERS_ENV, config);
-    Ok(())
+    fs::write(config, json).map_err(|error| format!("Could not prepare MCP settings: {error}"))
 }

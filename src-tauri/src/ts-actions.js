@@ -80,8 +80,10 @@ export async function tsCodeActions(nav, path, signal) {
     nav.server.request("semanticDiagnosticsSync", args, signal),
   ]);
   const found = new Map();
-  const add = (title, kind, edits) => {
-    if (title && !found.has(title)) found.set(title, { title, kind, edits });
+  const add = (title, kind, identity, edits) => {
+    if (!title) return;
+    const key = JSON.stringify([title, kind, identity]);
+    if (!found.has(key)) found.set(key, { title, kind, edits });
   };
   for (const diagnostic of [...(syntax ?? []), ...(semantic ?? [])].slice(0, maxDiagnosticRequests)) {
     if (!diagnostic.start || !diagnostic.end || typeof diagnostic.code !== "number") continue;
@@ -90,9 +92,9 @@ export async function tsCodeActions(nav, path, signal) {
       endLine: diagnostic.end.line, endOffset: diagnostic.end.offset, errorCodes: [diagnostic.code],
     }, signal).catch(() => []);
     for (const fix of fixes ?? []) {
-      add(fix.description, "quickfix", async () => editsFromTsChanges(fix.changes));
+      add(fix.description, "quickfix", fix.changes, async () => editsFromTsChanges(fix.changes));
       if (fix.fixId && fix.fixAllDescription) {
-        add(fix.fixAllDescription, "source.fixAll", async () => {
+        add(fix.fixAllDescription, "source.fixAll", fix.fixId, async () => {
           const combined = await nav.server.request("getCombinedCodeFix", { scope: { type: "file", args: { file } }, fixId: fix.fixId }, signal);
           return editsFromTsChanges(combined?.changes);
         });
@@ -101,7 +103,7 @@ export async function tsCodeActions(nav, path, signal) {
   }
   const imports = await nav.server.request("organizeImports", { scope: { type: "file", args: { file } } }, signal).catch(() => []);
   if ((imports ?? []).some(({ textChanges }) => textChanges?.length)) {
-    add("Organize imports", "source.organizeImports", async () => editsFromTsChanges(imports));
+    add("Organize imports", "source.organizeImports", null, async () => editsFromTsChanges(imports));
   }
   return [...found.values()];
 }

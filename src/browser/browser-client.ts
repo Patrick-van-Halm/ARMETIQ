@@ -8,6 +8,18 @@ type BrowserBounds = {
   height: number;
 };
 
+export type BrowserPreview = {
+  tabId: number;
+  viewport: { width: number; height: number; mobile: boolean } | undefined;
+  userAgent: string | null;
+};
+
+type BrowserEmulation = Omit<BrowserPreview, "viewport"> & {
+  viewport:
+    | (NonNullable<BrowserPreview["viewport"]> & { scale: number })
+    | null;
+};
+
 export type BrowserState = {
   url: string;
   title: string;
@@ -45,15 +57,21 @@ export type InspectedElement = {
   rect: InspectBox;
 };
 
-export const getBrowserStatus = (research = false) =>
-  invoke<BrowserState>("browser_status", { research });
+/** `agent` targets the tab the agent works in, which may differ from the one shown. */
+export const getBrowserStatus = (research = false, agent = false) =>
+  invoke<BrowserState>("browser_status", { research, agent });
 
 export const listenToBrowserState = (
   onState: (state: BrowserState) => void,
   research: boolean,
+  agent = false,
 ) =>
   listen<BrowserState>(
-    research ? "research-browser-state" : "browser-state",
+    research
+      ? "research-browser-state"
+      : agent
+        ? "agent-browser-state"
+        : "browser-state",
     ({ payload }) => onState(payload),
   );
 
@@ -61,19 +79,108 @@ export const navigateBrowser = (
   input: string,
   search = false,
   research = false,
-) => invoke<string>("browser_navigate", { input, search, research });
+  newTab = false,
+  agent = false,
+) =>
+  invoke<string>("browser_navigate", {
+    input,
+    search,
+    research,
+    newTab,
+    agent,
+  });
+
+export type BrowserTab = {
+  id: number;
+  title: string;
+  url: string;
+  loading: boolean;
+  active: boolean;
+  /** The tab the agent chose to work in. */
+  agent: boolean;
+  locked: boolean;
+};
+
+export const listBrowserTabs = (agent = false) =>
+  invoke<BrowserTab[]>("browser_tabs", { agent });
+
+/** Opens a blank tab, or shows or closes a tab; resolves to the tabs afterwards. */
+export const changeBrowserTab = (
+  action: "new" | "switch" | "close",
+  id?: number,
+  agent = false,
+) => invoke<BrowserTab[]>("browser_tab", { action, id, agent });
+
+export const setBrowserTabLock = (
+  action: "lock" | "release" | "take_over" | "clear",
+  owner?: string,
+) => invoke<void>("browser_tab_lock", { action, owner });
+
+/** Reports the whole list when tabs open, close or switch, and single tabs as their pages change. */
+export async function listenToBrowserTabs(
+  onTabs: (tabs: BrowserTab[]) => void,
+  onTab: (tab: BrowserTab) => void,
+) {
+  const unlisten = await Promise.all([
+    listen<BrowserTab[]>("browser-tabs", ({ payload }) => onTabs(payload)),
+    listen<BrowserTab>("browser-tab", ({ payload }) => onTab(payload)),
+  ]);
+  return () => {
+    for (const stop of unlisten) stop();
+  };
+}
 
 export const browserHistory = (action: "back" | "forward" | "reload") =>
   invoke<void>("browser_history", { action });
 
-export const getBrowserPage = (navigationId?: number, research = false) =>
-  invoke<BrowserPage>("browser_page", { navigationId, research });
+export const openBrowserDevTools = () => invoke<void>("browser_devtools");
 
-export const captureBrowser = (research = false) =>
-  invoke<BrowserCapture>("browser_capture", { research });
+export type BrowserDiagnostic =
+  | "console"
+  | "network"
+  | "memory"
+  | "sources"
+  | "performance";
+
+export const readBrowserDiagnostics = (
+  url: string,
+  navigationId: number,
+  kind: BrowserDiagnostic,
+) => invoke<string>("browser_diagnostics", { url, navigationId, kind });
+
+export const getBrowserPage = (
+  navigationId?: number,
+  research = false,
+  agent = false,
+) => invoke<BrowserPage>("browser_page", { navigationId, research, agent });
+
+/** The agent's tab is captured even when hidden; the browser paints it outside the window. */
+export const captureBrowser = (research = false, agent = false) =>
+  invoke<BrowserCapture>("browser_capture", { research, agent });
 
 export const inspectBrowser = (boxes: InspectBox[], research = false) =>
   invoke<(InspectedElement | null)[]>("browser_inspect", { boxes, research });
+
+export type BrowserInteraction = {
+  action: "click" | "type" | "press" | "scroll" | "select" | "show";
+  /** For show: the tab to bring into view. */
+  tab?: number;
+  target?: string;
+  index?: number;
+  pages?: number;
+  confirmed?: boolean;
+  x?: number;
+  y?: number;
+  text?: string;
+};
+
+export const setBrowserProfile = (key: string) =>
+  invoke<void>("browser_profile", { key });
+
+export const listBrowserElements = () => invoke<string>("browser_elements");
+
+export const interactBrowser = (interaction: BrowserInteraction) =>
+  invoke<string>("browser_interact", { interaction });
 
 export const getBrowserSearchResults = (navigationId: number) =>
   invoke<{ titleHtml: string; url: string; snippetHtml: string }[]>(
@@ -83,17 +190,53 @@ export const getBrowserSearchResults = (navigationId: number) =>
 
 let layout = Promise.resolve();
 let latestLayout = 0;
+let appliedEmulation: string | undefined;
 
 // Hide/show calls share a queue across mounts so the old pane can't cover the new layout.
 export function setBrowserBounds(
   bounds: BrowserBounds | null,
   research: boolean,
+  emulation?: BrowserEmulation,
 ) {
   const request = ++latestLayout;
-  const next = layout.then(() => {
-    if (request !== latestLayout) return undefined;
-    return invoke<void>("browser_layout", { bounds, research });
+  const next = layout.then(async () => {
+    if (request !== latestLayout) return;
+    if (emulation) {
+      const key = JSON.stringify(emulation);
+      if (key !== appliedEmulation) {
+        try {
+          await invoke<void>("browser_emulate", emulation);
+          appliedEmulation = key;
+        } catch (error) {
+          if (request === latestLayout) throw error;
+          return;
+        }
+      }
+    }
+    if (request === latestLayout)
+      await invoke<void>("browser_layout", { bounds, research });
   });
   layout = next.catch(() => undefined);
   return next;
+}
+
+export function emulateAgentBrowser(
+  emulation: BrowserEmulation & { url: string; navigationId: number },
+) {
+  const next = layout.then(async () => {
+    await invoke<void>("browser_emulate_agent", emulation);
+    appliedEmulation = undefined;
+  });
+  layout = next.catch(() => undefined);
+  return next;
+}
+
+export function captureApprovedBrowser() {
+  // Queued with layout changes, which would otherwise hide a tab painted for capture.
+  const capture = layout.then(() => captureBrowser(false, true));
+  layout = capture.then(
+    () => undefined,
+    () => undefined,
+  );
+  return capture;
 }

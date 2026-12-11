@@ -23,7 +23,14 @@ mod trust;
 
 pub(crate) const TARGET_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OUTPUT: usize = 1024 * 1024;
-const LIST: &str = r#"set -eu; cd -P -- "${1:-$HOME}"; printf '%s\0' "$PWD"; find -L . -mindepth 1 -maxdepth 1 -type d -printf '%f\0'"#;
+const LIST: &str = r#"set -eu; cd -P -- "${1:-$HOME}"
+if [ -n "${2:-}" ]; then
+    mkdir -- "$2"
+    cd -P -- "./$2"
+fi
+printf '%s\0' "$PWD"
+find -L . -mindepth 1 -maxdepth 1 -type d -printf '%f\0'"#;
+const CREATE_ERROR: &str = "Could not create the remote folder. Check that the name is available and you can write to the parent folder.";
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -64,6 +71,26 @@ pub(crate) fn program(name: &str) -> Result<Command, String> {
     }
     #[cfg(not(windows))]
     Ok(Command::new(name))
+}
+
+/// WSL resets Windows' HOME even when it is listed in WSLENV. Set an explicitly requested
+/// Linux home after --exec so checkout operations, Pi setup and the server agree.
+pub(crate) fn wsl_command(distro: &str) -> Result<Command, String> {
+    let mut command = program("wsl.exe")?;
+    command.args(["--distribution", distro, "--exec"]);
+    if let Some(home) = std::env::var_os("ARMETIQ_WSL_HOME") {
+        let home = home
+            .to_str()
+            .filter(|home| {
+                home.starts_with('/')
+                    && !home.trim_matches('/').is_empty()
+                    && !home.split('/').any(|part| matches!(part, "." | ".."))
+                    && !home.chars().any(char::is_control)
+            })
+            .ok_or("ARMETIQ_WSL_HOME must be an absolute Linux directory path.")?;
+        command.args(["env", &format!("HOME={home}")]);
+    }
+    Ok(command)
 }
 
 pub(crate) fn command_output(mut command: Command, timeout: Duration) -> Result<Output, String> {
@@ -149,7 +176,25 @@ pub async fn browse_remote_folders(
     path: String,
 ) -> Result<Folders, String> {
     let trust_dir = crate::app_data(&app)?.join("ssh");
-    crate::run_blocking(move || list(target, path, &trust_dir)).await
+    crate::run_blocking(move || list(target, path, "", &trust_dir)).await
+}
+
+#[tauri::command]
+pub async fn create_remote_folder(
+    app: tauri::AppHandle,
+    target: Remote,
+    path: String,
+    name: String,
+) -> Result<Folders, String> {
+    let name = name.trim().to_owned();
+    if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains(['/', '\\', '\0']) {
+        return Err("Enter a folder name without slashes.".into());
+    }
+    if path.is_empty() {
+        return Err("Choose a parent folder first.".into());
+    }
+    let trust_dir = crate::app_data(&app)?.join("ssh");
+    crate::run_blocking(move || list(target, path, &name, &trust_dir)).await
 }
 
 pub fn distros() -> Vec<String> {
@@ -188,7 +233,7 @@ pub(crate) fn quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-pub fn list(remote: Remote, path: String, trust_dir: &Path) -> Result<Folders, String> {
+fn list(remote: Remote, path: String, name: &str, trust_dir: &Path) -> Result<Folders, String> {
     if path.len() > 4096 || path.contains('\0') || (!path.is_empty() && !path.starts_with('/')) {
         return Err("Enter an absolute remote path, such as /home/user.".into());
     }
@@ -197,20 +242,15 @@ pub fn list(remote: Remote, path: String, trust_dir: &Path) -> Result<Folders, S
             if !distros().contains(&distro) {
                 return Err("Choose an installed WSL distribution.".into());
             }
-            let mut command = program("wsl.exe")?;
-            command.args([
-                "--distribution",
-                &distro,
-                "--exec",
-                "sh",
-                "-c",
-                LIST,
-                "armetiq",
-                &path,
-            ]);
+            let mut command = wsl_command(&distro)?;
+            command.args(["sh", "-c", LIST, "armetiq", &path, name]);
             (
                 command,
-                "Could not list this WSL folder. Check the path and permissions.",
+                if name.is_empty() {
+                    "Could not list this WSL folder. Check the path and permissions."
+                } else {
+                    CREATE_ERROR
+                },
             )
         }
         Remote::Ssh {
@@ -225,7 +265,12 @@ pub fn list(remote: Remote, path: String, trust_dir: &Path) -> Result<Folders, S
         } => {
             validate_ssh(&host, port, &user)?;
             let trust = trust::Trust::open(trust_dir, trust_new_host)?;
-            let remote_command = format!("sh -c {} armetiq {}", quote(LIST), quote(&path));
+            let remote_command = format!(
+                "sh -c {} armetiq {} {}",
+                quote(LIST),
+                quote(&path),
+                quote(name)
+            );
             if password.is_some() || stored_password {
                 if key.is_some() || (stored_password && password.is_some()) {
                     return Err("Choose one SSH sign-in method.".into());
@@ -243,6 +288,11 @@ pub fn list(remote: Remote, path: String, trust_dir: &Path) -> Result<Folders, S
                     &password,
                     &remote_command,
                     trust,
+                    if name.is_empty() {
+                        "Could not list this SSH folder. Check the path and permissions."
+                    } else {
+                        CREATE_ERROR
+                    },
                 )?)?;
                 if let Some(remember) = remember_password {
                     credentials::update(&account, remember.then_some(password.as_str()))?;
@@ -261,7 +311,11 @@ pub fn list(remote: Remote, path: String, trust_dir: &Path) -> Result<Folders, S
             )?;
             return parse_folders(output(
                 command,
-                "Could not open this SSH folder. Check the path, authentication, and whether the server’s host key has changed.",
+                if name.is_empty() {
+                    "Could not open this SSH folder. Check the path, authentication, and whether the server’s host key has changed."
+                } else {
+                    CREATE_ERROR
+                },
             )?);
         }
     };

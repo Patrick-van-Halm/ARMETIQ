@@ -6,6 +6,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { ExtendingText } from "@/components/ui/extending-text";
 import { Button } from "../components/ui/button";
 import { InlineError } from "../components/ui/inline-error";
 import { displayPath } from "../display-path";
@@ -17,6 +18,7 @@ type Discovery = {
     source: string;
     path: string;
     workspace: string | null;
+    repo?: string;
     approval: { id: string; allowed: boolean } | null;
   }[];
   notes: string[];
@@ -133,46 +135,47 @@ export function ResourceDiscovery({
         <>
           {entries.length ? (
             <ul className="divide-y divide-border border-y border-border">
-              {entries.map(({ name, source, path, workspace, approval }) => (
-                <li
-                  key={JSON.stringify([workspace, path, name])}
-                  className="flex items-center justify-between gap-3 py-2 text-sm"
-                >
-                  <div className="min-w-0">
-                    <p className="flex min-w-0 items-baseline gap-2">
-                      <span
-                        className="min-w-0 truncate font-medium"
-                        title={name}
+              {entries.map(
+                ({ name, source, path, workspace, repo, approval }) => (
+                  <li
+                    key={JSON.stringify([workspace, path, name])}
+                    className="flex items-center justify-between gap-3 py-2 text-sm"
+                  >
+                    <div className="min-w-0">
+                      <p className="flex min-w-0 items-baseline gap-2">
+                        <ExtendingText className="font-medium">
+                          {name}
+                        </ExtendingText>
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {source}
+                        </span>
+                      </p>
+                      {repo && (
+                        <p className="text-xs text-muted-foreground">
+                          <ExtendingText>From {repo}</ExtendingText>
+                        </p>
+                      )}
+                      <p className="font-mono text-xs text-muted-foreground">
+                        <ExtendingText>{displayPath(path)}</ExtendingText>
+                      </p>
+                    </div>
+                    {approval && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="shrink-0"
+                        aria-label={`${approval.allowed ? "Block" : "Allow"} ${name}`}
+                        disabled={saving}
+                        onClick={() =>
+                          void toggleApproval(approval.id, !approval.allowed)
+                        }
                       >
-                        {name}
-                      </span>
-                      <span className="shrink-0 text-xs text-muted-foreground">
-                        {source}
-                      </span>
-                    </p>
-                    <p
-                      className="truncate font-mono text-xs text-muted-foreground"
-                      title={displayPath(path)}
-                    >
-                      {displayPath(path)}
-                    </p>
-                  </div>
-                  {approval && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="shrink-0"
-                      aria-label={`${approval.allowed ? "Block" : "Allow"} ${name}`}
-                      disabled={saving}
-                      onClick={() =>
-                        void toggleApproval(approval.id, !approval.allowed)
-                      }
-                    >
-                      {approval.allowed ? "Block" : "Allow"}
-                    </Button>
-                  )}
-                </li>
-              ))}
+                        {approval.allowed ? "Block" : "Allow"}
+                      </Button>
+                    )}
+                  </li>
+                ),
+              )}
             </ul>
           ) : (
             <p role="status" className="text-sm text-muted-foreground">

@@ -1,15 +1,15 @@
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, mkdtempSync, openSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
-const devUrl = "http://127.0.0.1:1420";
-const appOrigins = new Set([devUrl, "http://tauri.localhost", "https://tauri.localhost"]);
+const devUrl = (devPort) => `http://127.0.0.1:${devPort}`;
+const appOrigins = (devPort) => new Set([devUrl(devPort), "http://tauri.localhost", "https://tauri.localhost"]);
 const ATTACH_MS = 4_000;
 
 function integer(value, option, max) {
@@ -98,8 +98,11 @@ export async function inspectNativeUi({ targetUrl, targetWebSocket }, signal) {
 }
 
 async function checkWithDiagnostics(runCheck, connection, signal) {
+  signal.throwIfAborted();
   try {
-    return await runCheck(connection, signal);
+    const result = await runCheck(connection, signal);
+    signal.throwIfAborted();
+    return result;
   } catch (error) {
     if (error?.name === "TimeoutError" && !signal.aborted) {
       try {
@@ -113,7 +116,7 @@ async function checkWithDiagnostics(runCheck, connection, signal) {
   }
 }
 
-async function probe(endpoint, signal) {
+async function probe(endpoint, origins, signal) {
   let version;
   try {
     version = await discover(endpoint, "/json/version", signal);
@@ -126,7 +129,7 @@ async function probe(endpoint, signal) {
   const matches = [];
   for (const target of targets) {
     if (target.type !== "page" || target.title !== "ARMETIQ" ||
-      !appOrigins.has(URL.parse(target.url)?.origin)) continue;
+      !origins.has(URL.parse(target.url)?.origin)) continue;
     const targetWebSocket = socketUrl(endpoint, target.webSocketDebuggerUrl, "page");
     if (await isNativeWindow(targetWebSocket, signal)) matches.push({ target, targetWebSocket });
   }
@@ -137,7 +140,7 @@ async function probe(endpoint, signal) {
   return { endpoint, browser: version.Browser, browserWebSocket, targetUrl: target.url, targetWebSocket };
 }
 
-async function waitForEndpoint(endpoint, timeout, signal, processError) {
+async function waitForEndpoint(endpoint, origins, timeout, signal, processError) {
   const deadline = AbortSignal.timeout(timeout);
   const waitSignal = AbortSignal.any([signal, deadline]);
   let detail = "No listener";
@@ -145,7 +148,7 @@ async function waitForEndpoint(endpoint, timeout, signal, processError) {
     signal.throwIfAborted();
     if (processError?.()) throw new Error(processError());
     try {
-      const result = await probe(endpoint, AbortSignal.any([waitSignal, AbortSignal.timeout(1_000)]));
+      const result = await probe(endpoint, origins, AbortSignal.any([waitSignal, AbortSignal.timeout(1_000)]));
       if (result || !processError) return result;
       detail = "No listener";
     } catch (error) {
@@ -159,29 +162,45 @@ async function waitForEndpoint(endpoint, timeout, signal, processError) {
   throw new Error(`${endpoint} did not expose one ARMETIQ native window within ${timeout} ms: ${detail}. Close or reconfigure an unrelated listener, or choose another --port.`);
 }
 
-function launch(port) {
+const RELAY = `const { spawn } = require("node:child_process");
+const [log, command, ...args] = process.argv.slice(1);
+const fd = require("node:fs").openSync(log, "w");
+spawn(command, args, { stdio: ["ignore", fd, fd] }).on("error", () => process.exit(1)).on("exit", (code) => process.exit(code ?? 1));`;
+
+function isRunning(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function launch(port, devPort) {
   const cli = fileURLToPath(import.meta.resolve("@tauri-apps/cli/tauri.js"));
   const scratch = mkdtempSync(join(tmpdir(), "armetiq-native-ui-"));
   const log = join(scratch, "dev.log");
   const profile = join(scratch, "webview2");
-  const output = openSync(log, "w");
-  let child;
-  try {
-    // aislop-ignore-next-line security/shell-injection -- Executes this Node binary without a shell; argv uses the installed Tauri CLI and fixed flags.
-    child = spawn(process.execPath, [cli, "dev", "--no-watch"], {
-      cwd: repo,
-      detached: true,
-      windowsHide: true,
-      stdio: ["ignore", output, output],
-      env: {
-        ...process.env,
-        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`,
-        WEBVIEW2_USER_DATA_FOLDER: profile,
-      },
-    });
-  } finally {
-    closeSync(output);
-  }
+  const tauri = [process.execPath, cli, "dev", "--no-watch", "--config", JSON.stringify({ build: { devUrl: devUrl(devPort) } })];
+  // A process without a console makes every console child (npm, cargo, Vite) open its own visible window.
+  // A headless conhost gives the whole tree one invisible console; the relay writes the tree's output to the log.
+  // aislop-ignore-next-line security/shell-injection -- Runs the Windows console host without a shell; argv is this Node binary, a fixed relay and the installed Tauri CLI.
+  const child = spawn("conhost.exe", ["--headless", process.execPath, "-e", RELAY, log, ...tauri], {
+    cwd: repo,
+    windowsHide: true,
+    // conhost ends the session when its input closes, so keep stdin open until stop().
+    stdio: ["pipe", "ignore", "ignore"],
+    env: {
+      ...process.env,
+      ARMETIQ_DEV_PORT: String(devPort),
+      // A running instance locks target/debug/armetiq.exe, so parallel launches build elsewhere.
+      ...(devPort !== 1420 && { CARGO_TARGET_DIR: join(repo, "src-tauri", "target", `dev-port-${devPort}`) }),
+      // Keep rendering while the window sits minimized behind the user's work.
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port} --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion`,
+      ARMETIQ_BACKGROUND_WINDOW: "1",
+      WEBVIEW2_USER_DATA_FOLDER: profile,
+    },
+  });
   let failure;
   const exited = new Promise((resolve) => {
     child.once("error", (error) => {
@@ -200,11 +219,12 @@ function launch(port) {
     async stop() {
       if (!failure && child.pid) {
         const result = spawnSync("taskkill.exe", ["/pid", String(child.pid), "/t", "/f"], {
-          timeout: 5_000,
+          timeout: 30_000,
           windowsHide: true,
           encoding: "utf8",
         });
-        if (result.status !== 0 && result.error?.code !== "ESRCH") {
+        // A child that exits mid-kill makes taskkill fail even though the tree is gone.
+        if (result.status !== 0 && result.error?.code !== "ESRCH" && isRunning(child.pid)) {
           throw new Error(`Could not stop the dev process tree (PID ${child.pid}). Check it before retrying: ${result.error?.message ?? result.stderr.trim()}`);
         }
       }
@@ -217,27 +237,29 @@ function launch(port) {
   };
 }
 
-export async function withNativeUi(runCheck, { port: requestedPort = 9222, startupMs = 120_000, attachOnly = false } = {}) {
+export async function withNativeUi(runCheck, { port: requestedPort = 9222, devPort: requestedDevPort = "1420", startupMs = 120_000, attachOnly = false } = {}) {
   if (process.platform !== "win32") throw new Error("Run this helper in Windows with Node.js 24 and WebView2.");
   const port = integer(requestedPort, "--port", 65_535);
   const startup = integer(startupMs, "--startup-ms", 600_000);
-  if (port === 1420) throw new Error("Choose a CDP port other than 1420, which serves the dev frontend.");
+  const devPort = integer(requestedDevPort, "--dev-port", 65_535);
+  if (port === devPort) throw new Error(`Choose a CDP port other than ${devPort}, which serves the dev frontend.`);
+  const origins = appOrigins(devPort);
   const endpoint = `http://127.0.0.1:${port}`;
   const stop = new AbortController();
-  const cancel = () => stop.abort(new Error("Cancelled."));
+  const cancel = () => stop.abort();
   process.on("SIGINT", cancel);
   process.on("SIGTERM", cancel);
   try {
-    const existing = await waitForEndpoint(endpoint, ATTACH_MS, stop.signal);
+    const existing = await waitForEndpoint(endpoint, origins, ATTACH_MS, stop.signal);
+    stop.signal.throwIfAborted();
     if (existing) return await checkWithDiagnostics(runCheck, { ...existing, source: "existing" }, stop.signal);
     if (attachOnly) {
       throw new Error(`No listener at ${endpoint}. Start the dev app with this helper or pass the CDP --port of a trusted local ARMETIQ instance.`);
     }
-    stop.signal.throwIfAborted();
-    const dev = launch(port);
+    const dev = launch(port, devPort);
     console.error(`Starting ARMETIQ once; dev log: ${dev.log}`);
     try {
-      const connection = await waitForEndpoint(endpoint, startup, stop.signal, dev.failure).catch((error) => {
+      const connection = await waitForEndpoint(endpoint, origins, startup, stop.signal, dev.failure).catch((error) => {
         if (stop.signal.aborted) throw error;
         throw new Error(`${error.message}\nRead ${dev.log} for build errors or port conflicts. For a cold build, retry with a larger --startup-ms.`, { cause: error });
       });
@@ -248,8 +270,6 @@ export async function withNativeUi(runCheck, { port: requestedPort = 9222, start
           throw new Error(`${dev.failure()}. Read ${dev.log}.`);
         }),
       ]);
-    } catch (error) {
-      if (!stop.signal.aborted) throw error;
     } finally {
       await dev.stop();
     }
@@ -263,12 +283,13 @@ async function main() {
   const { values } = parseArgs({ options: {
     help: { type: "boolean", short: "h" },
     port: { type: "string" },
+    "dev-port": { type: "string" },
     "startup-ms": { type: "string" },
     "attach-only": { type: "boolean" },
     inspect: { type: "boolean" },
   } });
   if (values.help) {
-    console.log("Usage: node tools/native-ui.mjs [--port 9222] [--attach-only | --inspect] [--startup-ms 120000]");
+    console.log("Usage: node tools/native-ui.mjs [--port 9222] [--dev-port 1420] [--attach-only | --inspect] [--startup-ms 120000]");
     return;
   }
   await withNativeUi(async (connection, signal) => {
@@ -280,11 +301,12 @@ async function main() {
     if (connection.source === "existing" || signal.aborted) return;
     console.error("Use this endpoint for the flow and resize checks. Press Ctrl+C here when finished.");
     await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
-  }, { port: values.port, startupMs: values["startup-ms"], attachOnly: values.inspect || values["attach-only"] });
+  }, { port: values.port, devPort: values["dev-port"], startupMs: values["startup-ms"], attachOnly: values.inspect || values["attach-only"] });
 }
 
-if (import.meta.main) {
+if (import.meta.main ?? (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]))) {
   main().catch((error) => {
+    if (error?.name === "AbortError") return;
     console.error(error.message);
     process.exitCode = 1;
   });

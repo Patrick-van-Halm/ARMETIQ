@@ -57,7 +57,7 @@ function CopyJson({
       await navigator.clipboard.writeText(
         JSON.stringify(
           {
-            schemaVersion: 2,
+            schemaVersion: 3,
             scope: sessionId ? "selected-session" : "all-sessions",
             sessionId,
             exportedAt: new Date().toISOString(),
@@ -106,8 +106,10 @@ function Summary({ groups }: { groups: readonly TraceGroup[] }) {
   const stats = [
     ["Runs", `${s.runs}`, s.failedRuns ? `${s.failedRuns} failed` : undefined],
     [
-      "Median first text",
-      s.firstTextMs === undefined ? "—" : formatDuration(s.firstTextMs),
+      "Median first visible text",
+      s.firstVisibleTextMs === undefined
+        ? "—"
+        : formatDuration(s.firstVisibleTextMs),
     ],
     [
       "Median run time",

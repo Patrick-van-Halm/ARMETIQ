@@ -1,6 +1,7 @@
 import { LoaderCircle, Plug } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { OptionSelect } from "@/components/option-select";
+import { ExtendingText } from "@/components/ui/extending-text";
 import { Label } from "@/components/ui/label";
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
@@ -15,6 +16,7 @@ import {
   type ProviderEntry,
 } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
+import { refreshProviderUsage } from "../models/provider-usage";
 import { useAutoContinueSetting } from "./auto-continue-setting";
 import { ModelContextSettings } from "./model-context-settings";
 import {
@@ -22,12 +24,37 @@ import {
   readProviderDefaults,
   writeProviderDefault,
 } from "./provider-defaults";
+import { ProviderUsageSection } from "./provider-usage-section";
 import { SpeedControl } from "./speed-control";
 import { SubagentSettings } from "./subagent-settings";
 
 type Pi = ReturnType<typeof usePiWorkspace>;
 
 const fieldLabelClass = "mb-1 text-xs font-normal text-muted-foreground";
+
+const expiryFormat = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+});
+
+function SignInExpiry({ at }: { at: string }) {
+  // Settings reloads the provider list when it opens, so the time when the row appears is enough.
+  const [now] = useState(Date.now);
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime())) return null;
+  const when = expiryFormat.format(date);
+  return date.getTime() > now ? (
+    <p className="mt-0.5 text-xs text-muted-foreground">
+      Sign-in expires {when}
+    </p>
+  ) : (
+    <p className="mt-0.5 text-xs text-destructive">
+      Sign-in expired {when}. Reconnect to keep using it.
+    </p>
+  );
+}
 
 function AutoContinueField({ id }: { id: string }) {
   const [enabled, setEnabled] = useAutoContinueSetting();
@@ -85,9 +112,12 @@ function ProviderRow({
   return (
     <li className="p-4">
       <div className="flex min-w-0 items-center justify-between gap-3">
-        <h3 className="min-w-0 truncate text-sm font-medium" title={name}>
-          {name}
-        </h3>
+        <div className="min-w-0">
+          <h3 className="text-sm font-medium">
+            <ExtendingText>{name}</ExtendingText>
+          </h3>
+          {entry?.loginExpiresAt && <SignInExpiry at={entry.loginExpiresAt} />}
+        </div>
         {entry?.canConnect && (
           <Button
             variant="outline"
@@ -171,6 +201,7 @@ function ProviderRow({
         )}
       </div>
       {id === "claude-code" && <AutoContinueField id={`${fieldId}-auto`} />}
+      <ProviderUsageSection provider={id} canRefresh={canConnect} />
     </li>
   );
 }
@@ -205,6 +236,10 @@ export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
       current = false;
     };
   }, [catalogReady, modelSettings?.models.length, listProviders]);
+  // Opening Providers reads every plan's usage again; a busy engine keeps the last readings.
+  useEffect(() => {
+    if (catalogReady) refreshProviderUsage().catch(() => null);
+  }, [catalogReady]);
 
   const models = modelSettings?.models ?? [];
   const nameOf = (id: string) =>

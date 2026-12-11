@@ -1,4 +1,4 @@
-import type { ChatImage } from "./chat-image";
+import { type ChatImage, IMAGE_ONLY_PROMPT } from "./chat-image";
 
 export type Workspace = {
   selectedPath: string;
@@ -56,6 +56,8 @@ export type ToolActivity = {
   output: string | undefined;
   answers?: { question: string; answer: string }[];
   subagent?: SubagentRun;
+  /** What a `subagent` call did; older sessions ran the whole worker inside the call. */
+  delegation?: "started" | "answered" | "followed-up";
   startedAt?: number | undefined;
   endedAt?: number | undefined;
   durationMs?: number | undefined;
@@ -68,6 +70,8 @@ export type SubagentRun = {
   effort?: string;
   speed?: "default" | "fast" | "ultrafast";
   tokens?: number;
+  /** Set for a stack's repository worker, which is named by its repo. */
+  repo?: string;
   transcript: SubagentEntry[];
 };
 /** `id` pairs a subagent's tool call with its result. */
@@ -79,6 +83,34 @@ export type SubagentEntry = {
     ToolActivity,
     "status" | "startedAt" | "output" | "durationMs"
   > & { parentId: string };
+  /** The run a stack lead's subagent call started. */
+  subagent?: SubagentRun;
+};
+export type SubagentStatus =
+  | "Queued"
+  | "Timed out"
+  | "Running"
+  | "Waiting"
+  | "Finished"
+  | "Failed"
+  | "Stopped";
+/** A worker's finish, question or stop, delivered to the orchestrator after its call returned. */
+export type SubagentReport = {
+  kind: "subagent-report";
+  id: string;
+  status: Exclude<SubagentStatus, "Queued" | "Running">;
+  text: string;
+  durationMs: number | undefined;
+  run: SubagentRun;
+  sentAt: number | undefined;
+};
+/** A worker's latest state, for the status panel above the composer. */
+export type LiveSubagent = SubagentRun & {
+  status: SubagentStatus;
+  task: string;
+  startedAt: number | undefined;
+  lastProgressAt?: number | undefined;
+  result?: string | undefined;
 };
 /** Marks where Pi compacted earlier context. */
 export type CompactionMarker = {
@@ -86,7 +118,11 @@ export type CompactionMarker = {
   id: string;
   tokensBefore: number | null;
 };
-export type TimelineItem = ChatMessage | ToolActivity | CompactionMarker;
+export type TimelineItem =
+  | ChatMessage
+  | ToolActivity
+  | CompactionMarker
+  | SubagentReport;
 
 export function compactionMarker(tokensBefore: unknown): CompactionMarker {
   return {
@@ -256,10 +292,12 @@ export function readMessage(
   // Hide the model-only guidance attached to session mentions.
   const shownText =
     role === "user"
-      ? text.replace(
-          /\n\n<armetiq_session_mentions>[\s\S]*<\/armetiq_session_mentions>$/,
-          "",
-        )
+      ? images.length && text.trim() === IMAGE_ONLY_PROMPT
+        ? ""
+        : text.replace(
+            /\n\n<armetiq_session_mentions>[\s\S]*<\/armetiq_session_mentions>$/,
+            "",
+          )
       : text;
   const visibleText = shownText || (role === "assistant" ? streamedText : "");
   if (!visibleText && !images.length) return undefined;
@@ -303,73 +341,6 @@ export function readAskAnswers(result: unknown) {
         ? [{ question: entry.question, answer: entry.answer }]
         : [];
     }),
-  };
-}
-
-function readNestedSubagentCall(value: unknown): SubagentEntry["nested"] {
-  const call = record(value);
-  const status = call?.status;
-  if (
-    typeof call?.parentId !== "string" ||
-    !call.parentId ||
-    (status !== "Running" && status !== "Finished" && status !== "Failed")
-  )
-    return undefined;
-  return {
-    parentId: call.parentId,
-    status,
-    startedAt: readDuration(call.startedAt),
-    output: typeof call.output === "string" ? call.output : undefined,
-    durationMs: readDuration(call.durationMs),
-  };
-}
-
-/** The subagent conversation a `subagent` tool result carries in its details. */
-export function readSubagent(result: unknown): { subagent?: SubagentRun } {
-  const run = record(record(record(result)?.details)?.subagent);
-  if (
-    typeof run?.id !== "string" ||
-    typeof run.model !== "string" ||
-    !Array.isArray(run.transcript)
-  )
-    return {};
-  const transcript = run.transcript.flatMap<SubagentEntry>((value: unknown) => {
-    const entry = record(value);
-    if (typeof entry?.role !== "string" || typeof entry.text !== "string")
-      return [];
-    const { id } = entry;
-    const nested = readNestedSubagentCall(entry.nested);
-    if (
-      entry.nested !== undefined &&
-      (entry.role !== "tool" || !nested || typeof id !== "string" || !id)
-    )
-      return [];
-    return [
-      {
-        role: entry.role,
-        text: entry.text,
-        ...(typeof id === "string" && id && { id }),
-        ...(nested && { nested }),
-      },
-    ];
-  });
-  const { effort, name, speed, tokens } = run;
-  return {
-    subagent: {
-      id: run.id,
-      ...(typeof name === "string" && name.trim() && { name: name.trim() }),
-      model: run.model,
-      ...(typeof effort === "string" && effort.trim() && { effort }),
-      ...((speed === "default" ||
-        speed === "fast" ||
-        speed === "ultrafast") && {
-        speed,
-      }),
-      ...(typeof tokens === "number" &&
-        Number.isSafeInteger(tokens) &&
-        tokens >= 0 && { tokens }),
-      transcript,
-    },
   };
 }
 

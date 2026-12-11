@@ -1,10 +1,25 @@
-import { Clock, LoaderCircle, Navigation } from "lucide-react";
+import {
+  Clock,
+  LoaderCircle,
+  Navigation,
+  Pencil,
+  SendHorizontal,
+} from "lucide-react";
 import type { ReactNode } from "react";
-import { type ChatImage, imageSource } from "../engine/chat-image";
+import { Button } from "../components/ui/button";
+import { RevealLabel } from "../components/ui/reveal-label";
+import {
+  type ChatImage,
+  IMAGE_ONLY_PROMPT,
+  imageSource,
+} from "../engine/chat-image";
 import type { ChatMessage } from "../engine/pi-events";
 import type { SessionView } from "../engine/pi-workspace-state";
+import { steerParts } from "../engine/steer-recall";
+import { ViewImageButton } from "./image-viewer";
+import { Markdown } from "./lazy-markdown";
 import type { MentionContext } from "./mention-editor";
-import { copyMentions, MentionText } from "./mention-text";
+import { copyMentions } from "./mention-text";
 import { MessageMeta } from "./message-meta";
 
 function Bubble({
@@ -12,37 +27,43 @@ function Bubble({
   images,
   mentions,
   pending,
+  viewKey,
 }: {
   text: string;
   images: ChatImage[] | undefined;
   mentions: MentionContext;
   pending?: boolean;
+  /** Sent messages open their images in the transcript viewer. */
+  viewKey?: (index: number) => string;
 }) {
+  const shownText = images?.length && text === IMAGE_ONLY_PROMPT ? "" : text;
   return (
     <div
-      className={`ml-auto w-fit max-w-[85%] space-y-2 rounded-lg border bg-card px-3.5 py-2.5 ${pending ? "border-dashed border-primary/50 opacity-80" : "border-border"}`}
+      className={`w-fit max-w-[85%] space-y-2 ${pending ? "min-w-0" : "ml-auto"} rounded-lg border bg-card px-3.5 py-2.5 ${pending ? "border-dashed border-primary/50 opacity-80" : "border-border"}`}
     >
       {images && images.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {images.map((image, index) => (
-            <img
+            <ViewImageButton
               // biome-ignore lint/suspicious/noArrayIndexKey: message images never reorder
               key={index}
-              src={imageSource(image)}
-              alt={`Screenshot ${index + 1} attached to message`}
-              className="h-36 w-64 max-w-full rounded border border-border bg-muted object-contain"
-            />
+              viewKey={viewKey?.(index)}
+              label={`screenshot ${index + 1}`}
+              className="max-w-full"
+            >
+              <img
+                src={imageSource(image)}
+                alt={`Screenshot ${index + 1} attached to message`}
+                className="h-36 w-64 max-w-full rounded border border-border bg-muted object-contain"
+              />
+            </ViewImageButton>
           ))}
         </div>
       )}
-      {text && (
-        <p
-          dir="auto"
-          onCopy={copyMentions}
-          className="text-sm leading-6 whitespace-pre-wrap wrap-anywhere"
-        >
-          <MentionText text={text} context={mentions} />
-        </p>
+      {shownText && (
+        <div onCopy={copyMentions}>
+          <Markdown text={shownText} mentions={mentions} />
+        </div>
       )}
     </div>
   );
@@ -71,7 +92,12 @@ export function UserMessage({
           Steered
         </Note>
       )}
-      <Bubble text={message.text} images={message.images} mentions={mentions} />
+      <Bubble
+        text={message.text}
+        images={message.images}
+        mentions={mentions}
+        viewKey={(index) => `${message.id}:${index}`}
+      />
       <MessageMeta
         sentAt={message.sentAt}
         tokens={message.tokens}
@@ -85,25 +111,50 @@ export function UserMessage({
 export function PendingSteers({
   state,
   mentions,
+  onEdit,
+  onSendNow,
 }: {
-  state: Pick<SessionView, "steered" | "steeringId" | "queue">;
+  state: Pick<
+    SessionView,
+    | "steered"
+    | "steeringId"
+    | "queue"
+    | "recall"
+    | "sendNow"
+    | "stopping"
+    | "queueEdit"
+  >;
   mentions: MentionContext;
+  onEdit: (id: string) => void;
+  onSendNow: () => void;
 }) {
   const sending = state.queue.find(({ id }) => id === state.steeringId);
-  const pending = sending ? [...state.steered, sending] : state.steered;
+  const sendingParts = sending ? steerParts(sending) : [];
+  const pending = [...state.steered.flatMap(steerParts), ...sendingParts];
   if (!pending.length) return null;
+  const busy = Boolean(
+    state.steeringId || state.recall || state.sendNow || state.stopping,
+  );
   return (
     <ul aria-label="Steering messages waiting to send" className="space-y-3">
-      {pending.map((item) => (
+      {pending.map((item, index) => (
         <li key={item.id}>
           <Note>
-            {item === sending ? (
+            {sendingParts.includes(item) ? (
               <>
                 <LoaderCircle
                   aria-hidden="true"
                   className="size-3 motion-safe:animate-spin"
                 />
                 Sending steer…
+              </>
+            ) : state.sendNow ? (
+              <>
+                <LoaderCircle
+                  aria-hidden="true"
+                  className="size-3 motion-safe:animate-spin"
+                />
+                Stopping to send now…
               </>
             ) : (
               <>
@@ -112,12 +163,46 @@ export function PendingSteers({
               </>
             )}
           </Note>
-          <Bubble
-            text={item.text}
-            images={item.images}
-            mentions={mentions}
-            pending
-          />
+          <div className="flex items-center justify-end gap-1">
+            {!sendingParts.includes(item) && (
+              <div className="flex shrink-0 gap-0.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="group/reveal relative hover:z-10 focus-visible:z-10"
+                  aria-label={`Edit steer ${index + 1}`}
+                  disabled={busy || Boolean(state.queueEdit)}
+                  onClick={() => onEdit(item.id)}
+                >
+                  <RevealLabel side="right" className="pl-9">
+                    Edit (takes it back from the agent)
+                  </RevealLabel>
+                  <Pencil aria-hidden="true" className="relative" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="group/reveal relative hover:z-10 focus-visible:z-10"
+                  aria-label={`Send steer ${index + 1} now`}
+                  disabled={busy}
+                  onClick={onSendNow}
+                >
+                  <RevealLabel side="right" className="pl-9">
+                    Send now (stops the agent and sends waiting steers)
+                  </RevealLabel>
+                  <SendHorizontal aria-hidden="true" className="relative" />
+                </Button>
+              </div>
+            )}
+            <Bubble
+              text={item.text}
+              images={item.images}
+              mentions={mentions}
+              pending
+            />
+          </div>
         </li>
       ))}
     </ul>

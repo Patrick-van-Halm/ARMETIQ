@@ -1,4 +1,5 @@
 use super::*;
+use crate::remote_folders::program;
 
 fn wsl_server() -> Connection {
     let mut command = program("wsl.exe").unwrap();

@@ -34,24 +34,29 @@ pub enum EngineChild {
 
 pub struct RemoteChild {
     connection: Arc<Connection>,
+    extension_dir: String,
     channel: String,
     exited: Arc<AtomicBool>,
-    /// Tunnels to this session's MCP servers on Windows.
+    /// Tunnels to programs on Windows that belong to this session.
     tunnels: Vec<String>,
-    /// The Windows session folder whose changes are sent to the remote copy.
-    synced: Option<PathBuf>,
+    /// The live settings-sync registration owned by this child.
+    _synced: Option<relay::SessionWatch>,
 }
 
 impl Drop for RemoteChild {
     fn drop(&mut self) {
         self.connection.forget_tunnels(&self.tunnels);
-        if let Some(dir) = &self.synced {
-            relay::unwatch_session(dir);
-        }
     }
 }
 
 impl EngineChild {
+    pub fn remote_extension_dir(&self) -> Option<&str> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(child) => Some(&child.extension_dir),
+        }
+    }
+
     pub fn has_exited(&mut self) -> io::Result<bool> {
         match self {
             Self::Local(child) => child.try_wait().map(|status| status.is_some()),
@@ -157,6 +162,7 @@ pub(super) struct Remote {
     mount: Option<String>,
     /// SSH only: files already copied over this connection.
     uploads: Uploads,
+    version: String,
 }
 
 static REMOTES: Mutex<Option<HashMap<String, Arc<Remote>>>> = Mutex::new(None);
@@ -167,11 +173,16 @@ pub(super) fn connect(app_data: &Path, target: &Target) -> Result<Arc<Remote>, S
         .lock()
         .map_err(|_| "The ARMETIQ server connections are unavailable. Restart ARMETIQ.")?;
     let remotes = remotes.get_or_insert_default();
+    let version = crate::installer::installed_version(app_data)?
+        .ok_or("Install the Pi engine in ARMETIQ before connecting to a remote machine.")?
+        .to_string();
     if let Some(remote) = remotes.get(&key)
+        && remote.version == version
         && !remote.connection.is_lost()
     {
         return Ok(remote.clone());
     }
+    let _connecting = super::connecting::report(target);
     let prepared = super::prepare(app_data, target)?;
     let connection = Arc::new(Connection::open(&prepared, target, &app_data.join("ssh"))?);
     let mount = match target {
@@ -189,6 +200,7 @@ pub(super) fn connect(app_data: &Path, target: &Target) -> Result<Arc<Remote>, S
         connection,
         mount,
         uploads: Uploads::default(),
+        version: prepared.version,
     });
     remotes.insert(key, remote.clone());
     Ok(remote)
@@ -237,7 +249,40 @@ fn text(value: &OsStr) -> Result<String, String> {
         .ok_or_else(|| "An engine setting is not valid Unicode.".into())
 }
 
-fn spawn_remote(
+fn setting<'a>(command: &'a Command, name: &str) -> Option<&'a OsStr> {
+    command
+        .get_envs()
+        .find_map(|(key, value)| (key == name).then_some(value).flatten())
+}
+
+fn graph_process(command: &Command) -> Result<Option<Process>, String> {
+    let (Some(helper), Some(trust)) = (
+        setting(command, "ARMETIQ_GRAPH_HELPER"),
+        setting(command, "ARMETIQ_GRAPH_TRUST_DIR"),
+    ) else {
+        return Ok(None);
+    };
+    // Lock the host helper to the assigned target and checkout, not the remote Pi cwd.
+    let (name, value) = if let Some(repo) = setting(command, "ARMETIQ_GRAPH_REPO") {
+        ("ARMETIQ_GRAPH_REPO", repo)
+    } else if let Some(cwd) = command.get_current_dir() {
+        ("ARMETIQ_GRAPH_CWD", cwd.as_os_str())
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(Process {
+        command: text(helper)?,
+        args: vec!["--armetiq-code-graph".into()],
+        cwd: None,
+        env: [
+            (name.into(), text(value)?),
+            ("ARMETIQ_GRAPH_TRUST_DIR".into(), text(trust)?),
+        ]
+        .into(),
+    }))
+}
+
+pub(crate) fn spawn_remote(
     app_data: &Path,
     command: &Command,
     target: &Target,
@@ -270,16 +315,18 @@ fn spawn_remote(
         .rsplit_once('/')
         .map_or("/", |(dir, _)| dir)
         .to_owned();
-    let setting = |name: &str| {
-        command
-            .get_envs()
-            .find_map(|(key, value)| (key == name).then_some(value).flatten())
-    };
+    let graph = graph_process(command)?;
+    #[cfg(windows)]
+    let terra_vault = setting(command, crate::credential_vault::TERRA_VAULT_ENV);
+    #[cfg(not(windows))]
+    let terra_vault: Option<&OsStr> = None;
     // Keys stay on Windows: the engine asks the Windows vault through an ARMETIQ server tunnel.
-    if let (Some(vault), Some(credentials)) = (
-        setting("ARMETIQ_VAULT_EXE"),
-        setting("ARMETIQ_CREDENTIAL_DIR"),
-    ) {
+    if terra_vault.is_none()
+        && let (Some(vault), Some(credentials)) = (
+            setting(command, "ARMETIQ_VAULT_EXE"),
+            setting(command, "ARMETIQ_CREDENTIAL_DIR"),
+        )
+    {
         connection.allow_tunnel(
             "vault".into(),
             Process {
@@ -297,7 +344,15 @@ fn spawn_remote(
             continue;
         };
         let value = match name.as_str() {
-            "ARMETIQ_CREDENTIAL_DIR" => continue,
+            "ARMETIQ_CREDENTIAL_DIR"
+            | "ARMETIQ_STACK_TERRA_VAULT_DIR"
+            | "ARMETIQ_VAULT_TERRA_READ_ONLY"
+            | "ARMETIQ_GRAPH_HELPER"
+            | "ARMETIQ_GRAPH_TRUST_DIR"
+            | "ARMETIQ_GRAPH_CWD"
+            | "ARMETIQ_GRAPH_REPO"
+            | "ARMETIQ_GRAPH_TUNNEL" => continue,
+            local if crate::issue_tracker::remote::LOCAL_ONLY_ENV.contains(&local) => continue,
             "ARMETIQ_VAULT_EXE" => connection.info().vault.clone(),
             mcp::SERVERS_ENV => {
                 let home = std::env::home_dir().ok_or("Could not find your home folder.")?;
@@ -323,6 +378,34 @@ fn spawn_remote(
         };
         env.insert(name, value);
     }
+    // ACP agents install and run on the remote machine, at the version Windows runs if any.
+    let agents: serde_json::Map<_, _> = crate::agent_runtime::AGENTS
+        .iter()
+        .map(|item| {
+            let version = crate::agent_runtime::agent(app_data, item)
+                .map(|(version, _)| version.to_string());
+            (
+                item.id.to_owned(),
+                serde_json::json!({ "package": item.package, "version": version }),
+            )
+        })
+        .collect();
+    env.insert(
+        "ARMETIQ_REMOTE_AGENTS".into(),
+        serde_json::json!({
+            "dir": format!("{}/.armetiq-server/agents", connection.info().home.trim_end_matches('/')),
+            "agents": agents,
+        })
+        .to_string(),
+    );
+    // A workspace-specific GH_TOKEN from the command wins over the active account's token.
+    for (name, value) in
+        crate::issue_tracker::remote::session_env(app_data, target, &connection.info().home, || {
+            connection.output_line("printenv", &["PATH"])
+        })
+    {
+        env.entry(name).or_insert(value);
+    }
     // Over SSH, `read_session` reads other sessions on Windows: Pi runs `session-source.js` there.
     if let (Paths::Ssh(_), Some(dir)) = (&paths, &session_dir)
         && scratch.join("session-source.js").is_file()
@@ -342,12 +425,9 @@ fn spawn_remote(
             },
         )?;
         tunnels.push(key);
-        let info = connection.info();
         env.insert("ARMETIQ_SESSION_TUNNEL".into(), id);
-        env.insert("ARMETIQ_SERVER_BRIDGE".into(), info.bridge.clone());
-        env.insert("ARMETIQ_SERVER_SOCKET".into(), info.socket.clone());
-        env.insert("ARMETIQ_SERVER_TOKEN".into(), info.token.clone());
     }
+    let extension_dir = paths.map(&text(scratch.as_os_str())?)?;
     let args = paths.map_all(args)?;
     let channel = format!("rpc/{}", uuid::Uuid::new_v4());
     let (options, mirror_to) = match &paths {
@@ -365,12 +445,48 @@ fn spawn_remote(
         Paths::Wsl { .. } => (serde_json::json!({}), None),
     };
     let synced = match (&paths, &mirror_to) {
-        (Paths::Ssh(relay), Some(dir)) => relay.session().map(|(_, relative)| {
-            relay::watch_session(dir.clone(), &connection, relative.clone());
-            dir.clone()
-        }),
+        (Paths::Ssh(relay), Some(dir)) => relay
+            .session()
+            .map(|(_, relative)| relay::watch_session(dir.clone(), &connection, relative.clone())),
         _ => None,
     };
+    if let Some(graph) = graph {
+        let id = uuid::Uuid::new_v4().to_string();
+        let key = format!("graph/{id}");
+        connection.allow_tunnel(key.clone(), graph)?;
+        tunnels.push(key);
+        env.insert("ARMETIQ_GRAPH_TUNNEL".into(), id);
+    }
+    if env.contains_key("ARMETIQ_SESSION_TUNNEL") || env.contains_key("ARMETIQ_GRAPH_TUNNEL") {
+        let info = connection.info();
+        env.insert("ARMETIQ_SERVER_BRIDGE".into(), info.bridge.clone());
+        env.insert("ARMETIQ_SERVER_SOCKET".into(), info.socket.clone());
+        env.insert("ARMETIQ_SERVER_TOKEN".into(), info.token.clone());
+    }
+    // The benchmark stack relay owns a dedicated connection; its shim uses the existing vault key.
+    #[cfg(windows)]
+    if let Some(dir) = terra_vault {
+        let vault = setting(command, "ARMETIQ_VAULT_EXE")
+            .ok_or("The benchmark vault helper is unavailable.")?;
+        let key = "vault".to_owned();
+        connection.allow_tunnel(
+            key.clone(),
+            Process {
+                command: text(vault)?,
+                args: vec!["--armetiq-credential-vault".into()],
+                cwd: None,
+                env: [
+                    ("ARMETIQ_CREDENTIAL_DIR".into(), text(dir)?),
+                    (
+                        crate::credential_vault::TERRA_VAULT_SCOPE_ENV.into(),
+                        "1".into(),
+                    ),
+                ]
+                .into(),
+            },
+        )?;
+        tunnels.push(key);
+    }
     let events = connection
         .spawn_with(
             &channel,
@@ -385,18 +501,16 @@ fn spawn_remote(
         )
         .inspect_err(|_| {
             connection.forget_tunnels(&tunnels);
-            if let Some(dir) = &synced {
-                relay::unwatch_session(dir);
-            }
         })?;
     let exited = Arc::new(AtomicBool::new(false));
     Ok((
         EngineChild::Remote(RemoteChild {
             connection: connection.clone(),
+            extension_dir,
             channel: channel.clone(),
             exited: exited.clone(),
             tunnels,
-            synced,
+            _synced: synced,
         }),
         Box::new(RemoteStdin {
             connection,
@@ -457,6 +571,27 @@ pub fn spawn_engine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_tunnel_locks_the_host_workspace() {
+        let cwd = r"\\wsl.localhost\Ubuntu\home\me\app";
+        let helper = r"C:\ARMETIQ\armetiq.exe";
+        let trust = r"C:\ARMETIQ\ssh";
+        let mut command = Command::new("pi");
+        command
+            .env("ARMETIQ_GRAPH_HELPER", helper)
+            .env("ARMETIQ_GRAPH_TRUST_DIR", trust)
+            .env("ARMETIQ_GRAPH_CWD", "/different/workspace");
+        assert_eq!(graph_process(&command).unwrap(), None);
+
+        command.current_dir(cwd);
+        let graph = graph_process(&command).unwrap().unwrap();
+        assert_eq!(graph.command, helper);
+        assert_eq!(graph.args, ["--armetiq-code-graph"]);
+        assert_eq!(graph.cwd, None);
+        assert_eq!(graph.env["ARMETIQ_GRAPH_CWD"], cwd);
+        assert_eq!(graph.env["ARMETIQ_GRAPH_TRUST_DIR"], trust);
+    }
 
     #[test]
     fn maps_windows_and_wsl_paths_to_linux() {

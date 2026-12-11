@@ -1,5 +1,7 @@
 use std::{collections::HashMap, fs, io::ErrorKind, path::Path, sync::LazyLock};
 
+pub(crate) mod agents;
+use agents::Profile;
 use reqwest::Url;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -13,6 +15,17 @@ use crate::{
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Change {
+    Agent {
+        id: String,
+    },
+    #[serde(rename = "saveAgent")]
+    SaveAgent {
+        agent: Profile,
+    },
+    #[serde(rename = "deleteAgent")]
+    DeleteAgent {
+        id: String,
+    },
     Model {
         provider: String,
         id: String,
@@ -81,9 +94,12 @@ fn supported_efforts(model: &PiModel) -> Vec<String> {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderEntry {
-    id: String,
+    pub(crate) id: String,
     name: String,
     can_connect: bool,
+    /// When the sign-in expires, for providers that report it (ISO 8601).
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(crate) login_expires_at: Option<String>,
 }
 
 pub fn providers(session: &SettingsSession) -> Result<Vec<ProviderEntry>, String> {
@@ -169,6 +185,9 @@ struct Choice {
 
 #[derive(Serialize)]
 pub struct Settings {
+    agents: Vec<Profile>,
+    #[serde(rename = "activeAgentId")]
+    active_agent_id: Option<String>,
     skills: Option<Vec<SkillCommand>>,
     models: Vec<Choice>,
     active: Option<ModelId>,
@@ -221,7 +240,76 @@ pub fn load(
     } else {
         Vec::new()
     };
+    let profiles_path = app_data.join("agent-profiles.json");
+    let selected_path = path.with_file_name(agents::SESSION_FILE);
+    let mut profiles: Vec<Profile> = agents::read(&profiles_path)?.unwrap_or_default();
+    let mut selected: Option<Profile> = agents::read(&selected_path)?;
+    let mut change = match change {
+        Some(Change::SaveAgent { mut agent }) => {
+            agent.validate(&catalog, &ultrafast_models)?;
+            let id = agent.id.clone();
+            if let Some(slot) = profiles.iter_mut().find(|p| p.id == id) {
+                *slot = agent;
+            } else {
+                profiles.push(agent);
+            }
+            agents::write(&profiles_path, &profiles)?;
+            None
+        }
+        Some(Change::DeleteAgent { id }) => {
+            profiles.retain(|p| p.id != id);
+            agents::write(&profiles_path, &profiles)?;
+            None
+        }
+        other => other,
+    };
+    if change.is_none()
+        && let Some(previous) = &selected
+    {
+        if let Some(profile) = profiles.iter().find(|p| {
+            p.id == previous.id && p.orchestrator.validate(&catalog, &ultrafast_models).is_ok()
+        }) {
+            // Pi may have started fresh when reopening an empty conversation.
+            let state: PiState = request(&session, "get_state")?;
+            let target = &profile.orchestrator;
+            if profile != previous
+                || state.thinking_level != target.effort
+                || !state
+                    .model
+                    .is_some_and(|m| m.key.id == target.id && m.key.provider == target.provider)
+            {
+                change = Some(Change::Agent {
+                    id: profile.id.clone(),
+                });
+            }
+        } else {
+            agents::select(&selected_path, None)?;
+            selected = None;
+        }
+    }
+    let mut next_profile = None;
+    if let Some(Change::Agent { id }) = &change {
+        let profile = profiles
+            .iter()
+            .find(|p| &p.id == id)
+            .ok_or("This agent no longer exists.")?;
+        let target = &profile.orchestrator;
+        target.validate(&catalog, &ultrafast_models)?;
+        next_profile = Some(profile.clone());
+        change = Some(Change::Model {
+            provider: target.provider.clone(),
+            id: target.id.clone(),
+            effort: Some(target.effort.clone()),
+            speed: Some(target.speed.clone()),
+        });
+    }
+    if selected.is_some() && matches!(change, Some(Change::Effort { .. } | Change::Speed { .. })) {
+        return Err("Edit the agent to change its effort or speed.".into());
+    }
     match change {
+        Some(Change::Agent { .. } | Change::SaveAgent { .. } | Change::DeleteAgent { .. }) => {
+            unreachable!()
+        }
         Some(Change::Model {
             provider,
             id,
@@ -244,6 +332,9 @@ pub fn load(
             }
             // Keep Pi's existing compaction summary and retained messages in this session.
             session.request(json!({"type": "set_model", "provider": provider, "modelId": id}))?;
+            if selected.take().is_some() {
+                agents::select(&selected_path, None)?;
+            }
             // Never carry premium speed to a newly selected model.
             clear_speed(path)?;
             if let Some(level) = effort {
@@ -251,6 +342,8 @@ pub fn load(
                 let choices: Levels = request(&session, "get_available_thinking_levels")?;
                 if choices.levels.contains(&level) {
                     session.request(json!({"type": "set_thinking_level", "level": level}))?;
+                } else if next_profile.is_some() {
+                    return Err("The orchestrator no longer supports the configured effort.".into());
                 }
             }
             if let Some(speed) = speed.filter(|speed| speed != "default") {
@@ -260,7 +353,13 @@ pub fn load(
                     supported_speeds(&model, &ultrafast_models).contains(&speed)
                 }) {
                     set_speed(&session, path, &speed, &ultrafast_models)?;
+                } else if next_profile.is_some() {
+                    return Err("The orchestrator no longer supports the configured speed.".into());
                 }
+            }
+            if let Some(profile) = next_profile {
+                agents::select(&selected_path, Some(&profile))?;
+                selected = Some(profile);
             }
         }
         Some(Change::Effort { level }) => {
@@ -324,6 +423,8 @@ pub fn load(
             |(_, preference)| preference.speed.clone(),
         );
     Ok(Settings {
+        agents: profiles,
+        active_agent_id: selected.map(|p| p.id),
         skills: session.load_skills().ok(),
         models: catalog
             .models

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   buildContracts,
   mergeScans,
@@ -62,6 +62,7 @@ export function useApiMap() {
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [scanning, setScanning] = useState(false);
   const [freshness, setFreshness] = useState<Freshness>({ mode: "starting" });
+  const rescan = useRef<() => void>(null);
 
   useEffect(() => {
     let stopped = false;
@@ -120,9 +121,11 @@ export function useApiMap() {
         }
       },
     );
+    rescan.current = () => void scan();
     void scan();
 
     return () => {
+      rescan.current = null;
       stopped = true;
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisible);
@@ -138,5 +141,6 @@ export function useApiMap() {
     updatedAt,
     scanning,
     freshness,
+    refresh: () => rescan.current?.(),
   };
 }

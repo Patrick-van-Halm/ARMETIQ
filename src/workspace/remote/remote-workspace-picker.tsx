@@ -9,12 +9,15 @@ import {
 } from "react";
 import { OptionSelect } from "@/components/option-select";
 import { Checkbox } from "@/components/ui/checkbox";
+import { ExtendingText } from "@/components/ui/extending-text";
+import { HoverCard } from "@/components/ui/hover-card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "../../components/ui/button";
 import { InlineError } from "../../components/ui/inline-error";
 
 import { errorText } from "../../engine/pi-events";
+import { GitInitPrompt, needsGitInit } from "../git-init-prompt";
 import { type Folders, RemoteFolderResults } from "./remote-folder-results";
 
 import {
@@ -49,7 +52,7 @@ export function RemoteWorkspacePicker({
   setDraft: Dispatch<SetStateAction<SshConnection>>;
   selection: string;
   setSelection: (selection: string) => void;
-  onOpenFolder: (folder: string) => Promise<string | null>;
+  onOpenFolder: (folder: string, initGit?: boolean) => Promise<string | null>;
 }) {
   const [distro, setDistro] = useState(distros[0] ?? "");
   const [password, setPassword] = useState("");
@@ -70,6 +73,7 @@ export function RemoteWorkspacePicker({
   const [pending, setPending] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [gitInit, setGitInit] = useState<string | null>(null);
   const request = useRef(0);
   const section = useRef<HTMLElement>(null);
   const wasTested = useRef(false);
@@ -125,17 +129,20 @@ export function RemoteWorkspacePicker({
     setListing(null);
     setTested(false);
     setError(null);
+    setGitInit(null);
     setPending(false);
   }
 
   async function run(
     folder: string,
     intent: "navigate" | "initial" | "test" = "navigate",
+    name?: string,
   ) {
     const test = intent === "test";
     if (
       !open ||
       pending ||
+      opening ||
       (kind === "ssh" && (!complete || (!test && !tested)))
     )
       return;
@@ -155,6 +162,7 @@ export function RemoteWorkspacePicker({
         : null;
     setPending(true);
     setError(null);
+    setGitInit(null);
     const target =
       kind === "wsl"
         ? { kind, distro }
@@ -170,10 +178,10 @@ export function RemoteWorkspacePicker({
             trust_new_host: test,
           };
     try {
-      const result = await invoke<Folders>("browse_remote_folders", {
-        target,
-        path: folder,
-      });
+      const result = await invoke<Folders>(
+        name ? "create_remote_folder" : "browse_remote_folders",
+        { target, path: folder, name },
+      );
       if (test) {
         const entry = {
           ...connection,
@@ -197,7 +205,14 @@ export function RemoteWorkspacePicker({
     } catch (error) {
       if (id !== request.current) return;
       if (test && storedPassword) setPromptPassword(true);
-      setError(errorText(error, "Could not reach this remote folder."));
+      setError(
+        errorText(
+          error,
+          name
+            ? "Could not create the remote folder."
+            : "Could not reach this remote folder.",
+        ),
+      );
     } finally {
       if (id === request.current) setPending(false);
     }
@@ -218,6 +233,7 @@ export function RemoteWorkspacePicker({
     const linuxPath = listing.folders.path.replace(/\/$/, "");
     setOpening(true);
     setError(null);
+    setGitInit(null);
     try {
       const folder =
         kind === "wsl"
@@ -234,12 +250,22 @@ export function RemoteWorkspacePicker({
               path: listing.folders.path,
             });
       const failure = await onOpenFolder(folder);
-      if (failure) setError(failure);
+      if (needsGitInit(failure)) setGitInit(folder);
+      else if (failure) setError(failure);
     } catch (error) {
       setError(errorText(error, "Could not open this folder."));
     } finally {
       setOpening(false);
     }
+  }
+
+  async function initializeGit() {
+    if (!gitInit || opening) return;
+    setOpening(true);
+    const failure = await onOpenFolder(gitInit, true);
+    setGitInit(null);
+    setError(failure);
+    setOpening(false);
   }
 
   function change(field: "host" | "port" | "user" | "key", value: string) {
@@ -287,12 +313,9 @@ export function RemoteWorkspacePicker({
           <span role="status" className="shrink-0 text-success">
             Connected
           </span>
-          <span
-            className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground"
-            title={`${connection.user}@${connection.host}:${connection.port}`}
-          >
+          <ExtendingText className="min-w-0 flex-1 font-mono text-xs text-muted-foreground">
             {connection.user}@{connection.host}:{connection.port}
-          </span>
+          </ExtendingText>
           <Button variant="ghost" size="sm" disabled={pending} onClick={reset}>
             Change
           </Button>
@@ -403,6 +426,13 @@ export function RemoteWorkspacePicker({
         </p>
       )}
       {error && <InlineError message={error} />}
+      {gitInit && (
+        <GitInitPrompt
+          busy={opening}
+          onInit={() => void initializeGit()}
+          onCancel={() => setGitInit(null)}
+        />
+      )}
       {(kind === "wsl" || tested) && (
         <form
           className="space-y-1"
@@ -436,29 +466,34 @@ export function RemoteWorkspacePicker({
           filter={filter}
           onFilterChange={setFilter}
           browse={run}
+          createFolder={(parent, name) => run(parent, "navigate", name)}
         />
       )}
       {(kind === "wsl" || tested) && listing && (
         <div className="flex items-center gap-3 border-t border-border pt-3">
           <p
             role="status"
-            className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
-            title={listing.folders.path}
+            className="min-w-0 flex-1 text-xs text-muted-foreground"
           >
             {opening ? (
-              `Opening… The first time can take a minute while ARMETIQ sets up ${kind === "wsl" ? "WSL" : "the server"}.`
+              <HoverCard content={listing.folders.path}>
+                <span className="block truncate">{`Opening… The first time can take a minute while ARMETIQ sets up ${kind === "wsl" ? "WSL" : "the server"}.`}</span>
+              </HoverCard>
             ) : (
-              <span className="font-mono">{listing.folders.path}</span>
+              <ExtendingText className="font-mono">
+                {listing.folders.path}
+              </ExtendingText>
             )}
           </p>
-          <Button
-            disabled={pending || opening}
-            aria-keyshortcuts="Control+Enter"
-            title="Open this folder (Ctrl+Enter)"
-            onClick={() => void openFolder()}
-          >
-            Open folder
-          </Button>
+          <HoverCard content="Open this folder (Ctrl+Enter)" align="end">
+            <Button
+              disabled={pending || opening}
+              aria-keyshortcuts="Control+Enter"
+              onClick={() => void openFolder()}
+            >
+              Open folder
+            </Button>
+          </HoverCard>
         </div>
       )}
     </section>

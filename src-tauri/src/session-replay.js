@@ -1,3 +1,5 @@
+import { redactTranscriptValue, registerTranscriptRedaction } from "./transcript-redaction.js";
+
 const notice = "armetiq-history:";
 // Leave room in the host's 8 MiB record limit for the outer RPC notification.
 const maxBatchBytes = 6 * 1024 * 1024;
@@ -8,6 +10,7 @@ function encodedBytes(json) {
 }
 
 export default function (pi) {
+  registerTranscriptRedaction(pi);
   pi.on("session_start", async ({ reason }, ctx) => {
     if (reason !== "startup" && reason !== "resume") return;
     const branch = ctx.sessionManager.getBranch();
@@ -62,7 +65,7 @@ export default function (pi) {
         bytes = 2;
       };
       for (const message of ctx.sessionManager.buildSessionProjection().messages) {
-        let json = JSON.stringify(message);
+        let json = JSON.stringify(message.role === "toolResult" ? redactTranscriptValue(message) : message);
         let size = encodedBytes(json);
         if (size + 2 > maxBatchBytes) {
           json = JSON.stringify({

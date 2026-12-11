@@ -263,6 +263,8 @@ npm run build
 cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1
 ```
 
+Run `npm run clean:tauri` to remove generated Rust/Tauri build output. Stop running builds and close the development app first. The next build will take longer.
+
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 <!-- ROADMAP -->

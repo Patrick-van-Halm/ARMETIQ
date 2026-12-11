@@ -6,8 +6,25 @@ export type CodeRepoScan = {
   path: string;
   files: string[];
   imports: ImportHit[];
+  relationships: { repo: number; kind: RelationshipKind }[];
+  externalPackages: ExternalPackage[];
   truncated: boolean;
   error: string | null;
+};
+
+export type RelationshipKind =
+  | "Submodule"
+  | "Workspace"
+  | "Npm"
+  | "Cargo"
+  | "Go"
+  | "Python";
+
+export type ExternalPackage = {
+  ecosystem: Exclude<RelationshipKind, "Submodule" | "Workspace">;
+  name: string;
+  version: string | null;
+  spec: string;
 };
 
 const jsExtensions = [

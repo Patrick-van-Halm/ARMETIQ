@@ -1,6 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { cn } from "cn";
-import { ChevronRight, Ellipsis, File, Folder, FolderOpen } from "lucide-react";
+import {
+  ChevronRight,
+  Ellipsis,
+  File,
+  FilePlus,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  Layers,
+} from "lucide-react";
 import {
   type KeyboardEvent,
   type PointerEvent,
@@ -10,6 +19,8 @@ import {
   useRef,
   useState,
 } from "react";
+import { Button } from "@/components/ui/button";
+import { HoverCard } from "@/components/ui/hover-card";
 import { InlineError } from "@/components/ui/inline-error";
 import {
   FileActionFeedback,
@@ -19,13 +30,17 @@ import {
   openFileMenu,
   useFileActions,
 } from "./file-actions";
+import { DiffStat, diffTotals, type FileDiff } from "./git-changes";
 import { dragMention, dropMention, mentionToken } from "./mention-drag";
 
-type Entry = { name: string; dir: boolean };
+/** `project` marks a stack repository listed at the top level. */
+type Entry = { name: string; dir: boolean; project?: boolean };
 type Listing = { entries?: Entry[]; error?: string };
-type Row = { path: string; name: string; dir: boolean; depth: number };
+type Row = Entry & { path: string; depth: number };
 type Ghost = { label: string; x: number; y: number };
 const rootRow = { path: "", name: "Workspace root", dir: true, depth: 0 };
+// Nothing can be created or pasted beside a stack's projects.
+const stackRootRow = { ...rootRow, name: "Stack projects", dir: false };
 
 const join = (parent: string, name: string) =>
   parent ? `${parent}/${name}` : name;
@@ -92,16 +107,20 @@ function useRowDrag() {
 }
 
 export function FileTree({
-  sessionId,
-  processId,
+  workspaceRoot,
   refresh,
   openFile,
   onOpenFile,
   readOnly,
   onChange,
+  changes,
+  stack,
 }: {
-  sessionId: string;
-  processId: string;
+  workspaceRoot: string;
+  /** List each stack repository as a top-level project folder. */
+  stack: boolean;
+  /** Uncommitted Git changes, shown as line counts beside rows. */
+  changes: FileDiff[];
   /** Changes to reload every expanded folder. */
   refresh: number;
   openFile: string | null;
@@ -112,12 +131,15 @@ export function FileTree({
   const [listings, setListings] = useState<Record<string, Listing>>({});
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const drag = useRowDrag();
+  const top = stack ? stackRootRow : rootRow;
   const rootButton = useRef<HTMLButtonElement>(null);
   const requests = useRef(new Map<string, symbol>());
   const actions = useFileActions({
-    sessionId,
-    processId,
+    workspaceRoot,
     readOnly,
+    onOpenFile: (path) => {
+      if (rootButton.current) onOpenFile(path);
+    },
     onChange: (change, destination) => {
       if (!rootButton.current) {
         onChange();
@@ -156,15 +178,14 @@ export function FileTree({
         setListings((current) => ({ ...current, [path]: listing }));
       };
       void invoke<Entry[]>("list_workspace_dir", {
-        sessionId,
-        processId,
+        workspaceRoot,
         path,
       }).then(
         (entries) => finish({ entries }),
         (error: unknown) => finish({ error: String(error) }),
       );
     },
-    [sessionId, processId],
+    [workspaceRoot],
   );
 
   const reload = useEffectEvent(() => {
@@ -197,10 +218,10 @@ export function FileTree({
 
   const rows: Row[] = [];
   const collect = (parent: string, depth: number) => {
-    for (const { name, dir } of listings[parent]?.entries ?? []) {
-      const path = join(parent, name);
-      rows.push({ path, name, dir, depth });
-      if (dir && expanded.has(path)) collect(path, depth + 1);
+    for (const entry of listings[parent]?.entries ?? []) {
+      const path = join(parent, entry.name);
+      rows.push({ ...entry, path, depth });
+      if (entry.dir && expanded.has(path)) collect(path, depth + 1);
     }
   };
   collect("", 0);
@@ -259,27 +280,59 @@ export function FileTree({
     );
   return (
     <nav aria-label="Workspace files" className="px-1.5 py-1.5">
-      <FileActionMenu item={rootRow} actions={actions}>
-        <button
-          ref={rootButton}
-          type="button"
-          data-tree-row=""
-          aria-label="Workspace root actions"
-          aria-keyshortcuts={
-            readOnly ? "Shift+F10" : "Shift+F10 Control+V Meta+V"
+      <div className="mb-1 flex items-center gap-0.5">
+        <FileActionMenu
+          item={top}
+          actions={actions}
+          hoverContent={
+            readOnly ? "SSH workspace (read-only)" : `${top.name} actions`
           }
-          title={
-            readOnly ? "SSH workspace (read-only)" : "Workspace root actions"
-          }
-          className="mb-1 flex h-7 w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-          onClick={(event) => openFileMenu(event.currentTarget)}
-          onKeyDown={(event) => onKeyDown(event, rootRow)}
         >
-          <span className="min-w-0 flex-1 truncate">Workspace root</span>
-          {readOnly && <span className="shrink-0 font-normal">Read-only</span>}
-          <Ellipsis aria-hidden="true" className="size-4 shrink-0" />
-        </button>
-      </FileActionMenu>
+          <button
+            ref={rootButton}
+            type="button"
+            data-tree-row=""
+            aria-label={`${top.name} actions`}
+            aria-keyshortcuts={
+              readOnly ? "Shift+F10" : "Shift+F10 Control+V Meta+V"
+            }
+            className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 text-left text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+            onClick={(event) => openFileMenu(event.currentTarget)}
+            onKeyDown={(event) => onKeyDown(event, top)}
+          >
+            <span className="min-w-0 flex-1 truncate">{top.name}</span>
+            {readOnly && (
+              <span className="shrink-0 font-normal">Read-only</span>
+            )}
+            <Ellipsis aria-hidden="true" className="size-4 shrink-0" />
+          </button>
+        </FileActionMenu>
+        {!readOnly &&
+          !stack &&
+          (["new-file", "new-folder"] as const).map((kind) => {
+            const Icon = kind === "new-file" ? FilePlus : FolderPlus;
+            const label = kind === "new-file" ? "New file" : "New folder";
+            return (
+              <HoverCard
+                key={kind}
+                content={`${label} in the workspace root\nRight-click a folder to add inside it.`}
+                align="end"
+              >
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label={label}
+                  disabled={Boolean(actions.pending)}
+                  onClick={(event) =>
+                    actions.askName(kind, rootRow, event.currentTarget)
+                  }
+                >
+                  <Icon aria-hidden="true" />
+                </Button>
+              </HoverCard>
+            );
+          })}
+      </div>
       <FileActionFeedback
         actions={actions}
         focusRoot={() => rootButton.current?.focus()}
@@ -292,19 +345,35 @@ export function FileTree({
       {rows.map((row) => {
         const open = expanded.has(row.path);
         const failed = row.dir && open && listings[row.path]?.error;
-        const Icon = row.dir ? (open ? FolderOpen : Folder) : File;
+        const Icon = row.project
+          ? Layers
+          : row.dir
+            ? open
+              ? FolderOpen
+              : Folder
+            : File;
         const current = row.path === openFile;
+        // A folder shows the total of the changed files inside it.
+        const changed = changes.filter((file) =>
+          row.dir
+            ? file.path.startsWith(`${row.path}/`)
+            : file.path === row.path,
+        );
+        const diff = changed.length > 0 && diffTotals(changed);
         return (
           <div key={row.path}>
-            <FileActionMenu item={row} actions={actions}>
+            <FileActionMenu
+              item={row}
+              actions={actions}
+              hoverContent={`${row.path}\nActions: right-click or Shift+F10\nDrag into the prompt or press M to mention`}
+            >
               <button
                 type="button"
                 data-tree-row=""
-                title={`${row.path}\nActions: right-click or Shift+F10\nDrag into the prompt or press M to mention`}
                 aria-keyshortcuts={
                   readOnly
                     ? "Shift+F10 M"
-                    : `Shift+F10 M Control+C Meta+C Control+X Meta+X Delete${row.dir ? " Control+V Meta+V" : ""}`
+                    : `Shift+F10 M F2 Control+C Meta+C Control+X Meta+X Delete${row.dir ? " Control+V Meta+V" : ""}`
                 }
                 aria-expanded={row.dir ? open : undefined}
                 aria-current={current ? "page" : undefined}
@@ -343,13 +412,30 @@ export function FileTree({
                   aria-hidden="true"
                   className={cn(
                     "size-4 shrink-0",
-                    row.dir ? "text-sky-400/80" : "text-muted-foreground",
+                    row.project
+                      ? "text-primary"
+                      : row.dir
+                        ? "text-sky-400/80"
+                        : "text-muted-foreground",
                     current && !row.dir && "text-foreground",
                   )}
                 />
-                <span className={cn("truncate", row.dir && "text-foreground")}>
+                <span
+                  className={cn(
+                    "truncate",
+                    row.dir && "text-foreground",
+                    row.project && "font-medium",
+                  )}
+                >
                   {row.name}
                 </span>
+                {diff && (
+                  <DiffStat
+                    added={diff.added}
+                    deleted={diff.deleted}
+                    className="ml-auto pl-1"
+                  />
+                )}
               </button>
             </FileActionMenu>
             {failed && (
@@ -357,7 +443,7 @@ export function FileTree({
                 className="py-1 pr-2 text-xs text-destructive"
                 style={{ paddingLeft: `${2.375 + row.depth * 0.75}rem` }}
               >
-                Could not open this folder.
+                Could not open this {row.project ? "project" : "folder"}.
               </p>
             )}
           </div>

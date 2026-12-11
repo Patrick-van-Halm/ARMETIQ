@@ -2,7 +2,8 @@
 // per-file `pattern`, line numbers on ranges and a head-and-tail view of long files, and a per-edit
 // path, so paired lookups and multi-file changes take one call instead of a script or a second
 // turn. Both are declared as small additions to keep every request lean.
-import { readFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createEditToolDefinition, createReadToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -12,19 +13,45 @@ const textOf = (content) => content.filter((block) => block.type === "text").map
 const rangeLabel = ({ path, offset, limit, pattern }) =>
   pattern ? `${path} /${pattern}/` : offset || limit ? `${path}:${offset ?? 1}${limit ? `-${(offset ?? 1) + limit - 1}` : "+"}` : path;
 const withText = (result, text) => ({ ...result, content: [{ type: "text", text }], structuredContent: text });
+const viewFileBytes = 1024 * 1024;
+
+async function readViewFile(path, signal) {
+  signal?.throwIfAborted();
+  const info = await stat(path);
+  if (!info.isFile() || info.size > viewFileBytes) return null;
+  const chunks = [];
+  let bytes = 0;
+  // Bound the read even if the file grows between stat and open.
+  for await (const chunk of createReadStream(path, { end: viewFileBytes, signal })) {
+    bytes += chunk.length;
+    if (bytes > viewFileBytes) return null;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
 
 function registerRead(pi, cwd) {
   const read = createReadToolDefinition(cwd);
-  const fileText = (path, ctx) => readFile(resolve(ctx?.cwd ?? cwd, path.replace(/^@/, "")), "utf8");
+  const fileText = (path, ctx, signal) => readViewFile(resolve(ctx?.cwd ?? cwd, path.replace(/^@/, "")), signal);
 
   // One file: matches of a pattern, a numbered range, a head-and-tail view of a long file, or Pi's read.
   async function readOne(id, { pattern, ...item }, signal, onUpdate, ctx) {
     try {
-      if (pattern) return withText({ details: {} }, patternView(await fileText(item.path, ctx), item.path, pattern));
+      if (pattern) {
+        const source = await fileText(item.path, ctx, signal);
+        if (source === null) throw new Error("Pattern reads require a regular file of at most 1 MiB. Use grep instead.");
+        return withText({ details: {} }, patternView(source, item.path, pattern));
+      }
       const result = await read.execute(id, item, signal, onUpdate, ctx);
       if (result.content.some((block) => block.type !== "text")) return result;
       if (item.offset || item.limit) return withText(result, numberRange(textOf(result.content), item.offset ?? 1));
-      const view = headTail((await fileText(item.path, ctx).catch(() => null)) ?? "");
+      const source = result.details?.truncation
+        ? await fileText(item.path, ctx, signal).catch((error) => {
+          if (signal?.aborted) throw error;
+          return null;
+        })
+        : textOf(result.content);
+      const view = source === null ? null : headTail(source);
       return view ? withText(result, view) : result;
     } catch (error) {
       throw missingManifestHint(item.path, error);

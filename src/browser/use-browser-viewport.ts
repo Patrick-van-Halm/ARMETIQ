@@ -1,5 +1,5 @@
 import { type RefObject, useLayoutEffect } from "react";
-import { setBrowserBounds } from "./browser-client";
+import { type BrowserPreview, setBrowserBounds } from "./browser-client";
 
 export function hasBrowserOverlay() {
   return Boolean(
@@ -14,6 +14,7 @@ export function useBrowserViewport(
   visible: boolean,
   onError: (error: string) => void,
   research = false,
+  preview?: BrowserPreview,
 ) {
   useLayoutEffect(() => {
     const element = viewport.current;
@@ -22,25 +23,59 @@ export function useBrowserViewport(
     let active = true;
     let previous: string | undefined;
     const update = () => {
-      const rect =
-        visible && !hasBrowserOverlay()
-          ? element.getBoundingClientRect()
-          : null;
+      const rect = element.getBoundingClientRect();
+      const device = preview?.viewport;
+      const scale = device
+        ? Math.max(
+            0.001,
+            Math.min(
+              1,
+              Math.max(1, rect.width - 16) / device.width,
+              Math.max(1, rect.height - 16) / device.height,
+            ),
+          )
+        : 1;
+      const width = device ? device.width * scale : rect.width;
+      const height = device ? device.height * scale : rect.height;
       const bounds =
-        rect && rect.width >= 1 && rect.height >= 1
+        visible &&
+        !hasBrowserOverlay() &&
+        rect.width >= width &&
+        rect.height >= height &&
+        width >= 1 &&
+        height >= 1
           ? {
-              x: rect.left,
-              y: rect.top,
-              width: rect.width,
-              height: rect.height,
+              x: rect.left + (rect.width - width) / 2,
+              y: rect.top + (rect.height - height) / 2,
+              width,
+              height,
             }
           : null;
-      const key = JSON.stringify(bounds);
+      const emulation = preview && {
+        tabId: preview.tabId,
+        viewport: device
+          ? {
+              width: device.width,
+              height: device.height,
+              mobile: device.mobile,
+              scale,
+            }
+          : null,
+        userAgent: preview.userAgent,
+      };
+      const key = JSON.stringify([bounds, emulation]);
       if (key === previous) return;
       previous = key;
-      void setBrowserBounds(bounds, research).catch(() => {
-        if (active) onError("Could not position the browser.");
-      });
+      void setBrowserBounds(bounds, research, emulation).catch(
+        (error: unknown) => {
+          if (active)
+            onError(
+              preview && typeof error === "string"
+                ? error
+                : "Could not position the browser.",
+            );
+        },
+      );
     };
 
     update();
@@ -72,5 +107,5 @@ export function useBrowserViewport(
         console.error("Could not hide the browser:", error);
       });
     };
-  }, [onError, research, viewport, visible]);
+  }, [onError, preview, research, viewport, visible]);
 }

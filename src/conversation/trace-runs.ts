@@ -31,10 +31,15 @@ export function formatCost(cost: number) {
 }
 
 const metaLabels: Record<string, string> = {
-  firstTokenMs: "first token",
+  firstTokenMs: "first update (legacy)",
+  firstStreamUpdateMs: "first stream update",
   thinkingMs: "thinking",
   toolCallWritingMs: "writing tool calls",
-  queuedMs: "queued",
+  queuedMs: "queued (legacy)",
+  clientQueueMs: "local queue before dispatch",
+  workerQueueMs: "worker queue",
+  workerLastProgressMs: "last progress after start",
+  workerStatus: "worker status",
   stopMs: "stop took",
   delayMs: "delay",
   stoppedByUser: "stopped by user",
@@ -119,6 +124,7 @@ export function groupRuns(
   const groups: TraceGroup[] = [];
   for (const { id, events } of sessions) {
     let current: TraceGroup | undefined;
+    const byRunId = new Map<string, TraceGroup>();
     const ordered = [...events].sort((a, b) => a.startedAt - b.startedAt);
     for (const event of ordered) {
       if (event.kind === "run") {
@@ -131,10 +137,21 @@ export function groupRuns(
           spanMs: 1,
         };
         groups.push(current);
+        byRunId.set(event.id, current);
         continue;
       }
       if (event.kind === "lifecycle" && routine.has(event.name)) continue;
-      const inRun = current?.run && event.startedAt <= endOf(current.run, now);
+      const parent = event.runId ? byRunId.get(event.runId) : undefined;
+      if (parent) {
+        parent.steps.push(event);
+        continue;
+      }
+      // Pre-correlation telemetry grouped steps by time instead of ID.
+      const inRun =
+        !event.engineId &&
+        !event.runId &&
+        current?.run &&
+        event.startedAt <= endOf(current.run, now);
       if (!current || (current.run && !inRun)) {
         current = {
           key: event.id,
@@ -183,9 +200,9 @@ export function summarize(groups: readonly TraceGroup[]) {
   return {
     runs: runs.length,
     failedRuns: runs.filter(({ status }) => status === "error").length,
-    firstTextMs: median(
-      runs.flatMap(({ firstTextMs }) =>
-        firstTextMs === undefined ? [] : [firstTextMs],
+    firstVisibleTextMs: median(
+      runs.flatMap(({ firstVisibleTextMs }) =>
+        firstVisibleTextMs === undefined ? [] : [firstVisibleTextMs],
       ),
     ),
     durationMs: median(

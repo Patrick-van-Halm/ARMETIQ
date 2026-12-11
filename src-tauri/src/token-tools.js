@@ -11,6 +11,7 @@ import {
 import { Type } from "typebox";
 import { CodeNavigator, findTsServer } from "./code-navigation.js";
 import { registerCodeTool } from "./code-tool.js";
+import { registerCodeGraph } from "./graph-tool.js";
 import { auditInstructions } from "./instruction-audit.js";
 import { localContracts } from "./local-contracts.js";
 import { LspNavigator } from "./lsp-navigation.js";
@@ -24,7 +25,8 @@ import { enclosingBlocks } from "./enclosing-blocks.js";
 import { registerFileTools } from "./file-tools.js";
 import { registerWorkspaceTools } from "./workspace-tools.js";
 import { exposure } from "./tool-exposure.js";
-import { readRule, reviseSystemMessages, scopeRule, turnRule } from "./tool-declarations.js";
+import { redactTranscriptText } from "./transcript-redaction.js";
+import { readRule, reviseSystemMessages, scopeRule, testRule, turnRule } from "./tool-declarations.js";
 
 const sourceFiles = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const outlineAfterLines = 300;
@@ -154,7 +156,10 @@ function registerDiscoveryTools(pi, cwd) {
         const { enclosing, ...rest } = input;
         const args = { ...rest, path: input.path ?? ".", limit: input.limit ?? 20 };
         if (tool.name === "grep" && args.options?.length) {
-          return searchWithRipgrep(args, ctx?.cwd ?? cwd, signal);
+          const result = await searchWithRipgrep(args, ctx?.cwd ?? cwd, signal);
+          return enclosing && !result.isError
+            ? { ...result, ...replace(`${textOf(result.content)}\n[Enclosing blocks are not available with ripgrep options.]`) }
+            : result;
         }
         const result = await tool.execute(id, enclosing ? { ...args, context: 0 } : args, signal, onUpdate, ctx);
         const text = textOf(result.content);
@@ -188,7 +193,7 @@ export default function (pi) {
   function saveLog(text) {
     logs ??= mkdtempSync(join(tmpdir(), "armetiq-tool-output-"));
     const file = join(logs, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.log`);
-    writeFileSync(file, text, { mode: 0o600 });
+    writeFileSync(file, redactTranscriptText(text), { mode: 0o600 });
     return file;
   }
 
@@ -216,7 +221,7 @@ export default function (pi) {
     event.systemPromptOptions.promptGuidelines ??= [];
     // Deferred tools stay callable from codemode, so the rule names them too.
     const callable = [...pi.getActiveTools(), ...pi.getAllTools().filter((tool) => tool.exposure === "deferred").map((tool) => tool.name)];
-    for (const rule of [readRule(callable), scopeRule, turnRule]) {
+    for (const rule of [readRule(callable), scopeRule, testRule, turnRule]) {
       if (!event.systemPromptOptions.promptGuidelines.includes(rule)) event.systemPromptOptions.promptGuidelines.push(rule);
     }
   });
@@ -298,7 +303,7 @@ export default function (pi) {
       const status = Number.isInteger(exitCode) ? `Exit ${exitCode}` : event.isError ? "Command failed" : "Command succeeded";
       let output;
       try {
-        output = text === null ? null : condenseOutput(text, (body) => event.structuredContent?.full_output_path ?? saveLog(body), status);
+        output = text === null ? null : condenseOutput(redactTranscriptText(text), (body) => event.structuredContent?.full_output_path ?? saveLog(body), status);
       } catch {
         output = `[Could not save a recovery log. Original tool output follows.]\n${text}`;
       }
@@ -320,7 +325,7 @@ export default function (pi) {
       const literalFile = options?.length === 1 && (options[0] === "-F" || options[0] === "--fixed-strings")
         && typeof scope === "string" ? workspacePath(ctx?.cwd ?? cwd, resolve(ctx?.cwd ?? cwd, scope.replace(/^@/, ""))) : undefined;
       if ((options?.length && !literalFile) || event.input?.enclosing) return undefined;
-      const grouped = groupGrep(text, literalFile);
+      const grouped = groupGrep(redactTranscriptText(text), literalFile);
       return grouped ? replace(grouped) : undefined;
     }
     return undefined;
@@ -340,16 +345,5 @@ export default function (pi) {
       return { content: [{ type: "text", text: await auditInstructions(cwd, path) }], details: {} };
     },
   });
-  pi.registerTool({
-    name: "api_contracts",
-    exposure: exposure("api_contracts"),
-    label: "API contracts",
-    description: "Scan this checkout for HTTP routes and calls, environment variables and message topics: which calls match a route, which have none, the host or base URL each unmatched or external call targets, and routes nothing calls. Read-only text scan.",
-    promptSnippet: "Map HTTP routes, calls and their destinations",
-    parameters: Type.Object({}),
-    async execute(_id, _input, signal) {
-      const { text, isError } = await localContracts(cwd, signal);
-      return { content: [{ type: "text", text }], details: {}, isError };
-    },
-  });
+  registerCodeGraph(pi, (signal) => localContracts(cwd, signal));
 }

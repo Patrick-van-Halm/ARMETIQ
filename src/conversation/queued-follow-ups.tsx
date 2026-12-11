@@ -7,6 +7,8 @@ import {
   useState,
 } from "react";
 import { Button } from "../components/ui/button";
+import { HoverCard } from "../components/ui/hover-card";
+import { RevealLabel } from "../components/ui/reveal-label";
 import { Textarea } from "../components/ui/textarea";
 import { canCompose, type QueuedPrompt } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
@@ -58,24 +60,28 @@ function EditFollowUp({
         }}
       />
       <div className="flex justify-end gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          title="Cancel (Esc)"
-          onClick={() => onDone(null)}
-        >
-          Cancel
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          title="Save (Enter)"
-          disabled={empty}
-          onClick={() => onDone(text)}
-        >
-          Save
-        </Button>
+        <HoverCard content="Cancel (Esc)" side="top">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-keyshortcuts="Escape"
+            onClick={() => onDone(null)}
+          >
+            Cancel
+          </Button>
+        </HoverCard>
+        <HoverCard content="Save (Enter)" side="top">
+          <Button
+            type="button"
+            size="sm"
+            aria-keyshortcuts="Enter"
+            disabled={empty}
+            onClick={() => onDone(text)}
+          >
+            Save
+          </Button>
+        </HoverCard>
       </div>
     </div>
   );
@@ -183,6 +189,8 @@ export function QueuedFollowUps({
             state.agentStarted &&
             !state.stopping &&
             !state.steeringId &&
+            !state.recall &&
+            !state.sendNow &&
             !editing &&
             !(image && !supportsImages);
           return (
@@ -196,8 +204,7 @@ export function QueuedFollowUps({
                 variant="ghost"
                 size="icon-sm"
                 data-grip={id}
-                className={`shrink-0 touch-none text-muted-foreground ${dragging === id ? "cursor-grabbing" : "cursor-grab"}`}
-                title="Drag to reorder (or focus and press ↑/↓)"
+                className={`shrink-0 group/reveal relative hover:z-10 focus-visible:z-10 touch-none text-muted-foreground ${dragging === id ? "cursor-grabbing" : "cursor-grab"}`}
                 aria-label={`Reorder ${label}`}
                 aria-keyshortcuts="ArrowUp ArrowDown"
                 disabled={items.length < 2}
@@ -212,7 +219,13 @@ export function QueuedFollowUps({
                 onPointerCancel={() => setDragging(null)}
                 onLostPointerCapture={() => setDragging(null)}
               >
-                <GripVertical aria-hidden="true" />
+                <RevealLabel side="right" className="pl-9">
+                  Drag to reorder
+                  <span className="font-normal text-muted-foreground">
+                    ↑/↓ on focus
+                  </span>
+                </RevealLabel>
+                <GripVertical aria-hidden="true" className="relative" />
               </Button>
               {editing ? (
                 <EditFollowUp
@@ -230,12 +243,11 @@ export function QueuedFollowUps({
               ) : (
                 <>
                   <div className="min-w-0 flex-1 py-1">
-                    <p
-                      className="line-clamp-2 text-sm wrap-anywhere"
-                      title={text}
-                    >
-                      {text}
-                    </p>
+                    <HoverCard content={text} side="top">
+                      <p className="line-clamp-2 text-sm wrap-anywhere">
+                        {text}
+                      </p>
+                    </HoverCard>
                     {image && (
                       <span className="mt-0.5 inline-flex items-center gap-1 text-xs text-muted-foreground">
                         <ImageIcon className="size-3.5" aria-hidden="true" />
@@ -245,45 +257,52 @@ export function QueuedFollowUps({
                   </div>
                   <div className="flex shrink-0 items-center gap-0.5">
                     {isRunning && !loop && (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        title={
+                      <HoverCard
+                        content={
                           image && !supportsImages
                             ? "This model can’t steer with a screenshot"
-                            : "Send now to redirect the current run"
+                            : "Redirect the run at its next step"
                         }
-                        aria-label={`Steer with ${label}`}
-                        disabled={!canSteer}
-                        onClick={() => void pi.steerPrompt(id)}
+                        side="top"
                       >
-                        <Navigation aria-hidden="true" />
-                        Steer
-                      </Button>
+                        <span className="inline-flex">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Steer with ${label}`}
+                            disabled={!canSteer}
+                            onClick={() => void pi.steerPrompt(id)}
+                          >
+                            <Navigation aria-hidden="true" />
+                            Steer
+                          </Button>
+                        </span>
+                      </HoverCard>
                     )}
                     <Button
                       type="button"
                       variant="ghost"
                       size="icon-sm"
-                      title="Edit"
+                      className="group/reveal relative hover:z-10 focus-visible:z-10"
                       data-edit={id}
                       aria-label={`Edit ${label}`}
                       disabled={Boolean(state.queueEdit)}
                       onClick={() => pi.startQueueEdit(id)}
                     >
-                      <Pencil aria-hidden="true" />
+                      <RevealLabel className="pr-9">Edit</RevealLabel>
+                      <Pencil aria-hidden="true" className="relative" />
                     </Button>
                     <Button
                       type="button"
                       variant="ghost"
                       size="icon-sm"
-                      className="hover:text-destructive"
-                      title="Remove"
+                      className="hover:text-destructive group/reveal relative hover:z-10 focus-visible:z-10"
                       aria-label={`Remove ${label}`}
                       onClick={() => pi.removeQueued(id)}
                     >
-                      <X aria-hidden="true" />
+                      <RevealLabel className="pr-9">Remove</RevealLabel>
+                      <X aria-hidden="true" className="relative" />
                     </Button>
                   </div>
                 </>

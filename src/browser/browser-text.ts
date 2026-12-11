@@ -13,10 +13,15 @@ export function browserSearchText(
     .filter(({ title }) => title);
 }
 
-export async function readBrowserText(navigationId?: number, research = false) {
+export async function readBrowserText(
+  navigationId?: number,
+  research = false,
+  agent = false,
+) {
   const { url, title, html, truncated } = await getBrowserPage(
     navigationId,
     research,
+    agent,
   );
   return { url, title, truncated, text: htmlToText(html, url).text };
 }

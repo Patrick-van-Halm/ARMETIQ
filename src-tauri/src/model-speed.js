@@ -39,7 +39,8 @@ async function accountUltrafast(token, accountId) {
 // A subagent runs at its saved speed on its own model, or at the session's speed when none is saved.
 function subagentPreference(session, model) {
   const settings = readJson(process.env.ARMETIQ_SUBAGENT_FILE ?? "");
-  const speed = typeof settings?.speed === "string" ? settings.speed : session?.speed;
+  const speed = process.env.ARMETIQ_SUBAGENT_CASE_SPEED ??
+    (typeof settings?.speed === "string" ? settings.speed : session?.speed);
   if (typeof speed !== "string" || speed === "default") return undefined;
   return { provider: model.provider, id: model.id, speed };
 }

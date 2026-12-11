@@ -9,10 +9,10 @@ const excluded =
 
 const files = execFileSync(
   "git",
-  ["ls-files", "--cached", "--others", "--exclude-standard"],
+  ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
   { encoding: "utf8" },
 )
-  .split("\n")
+  .split("\0")
   .filter(
     (file) => source.test(file) && !excluded.test(file) && existsSync(file),
   );

@@ -3,12 +3,13 @@ import {
   BookOpen,
   ChevronRight,
   FolderOpen,
-  ListTodo,
+  Layers,
   Plus,
   Server,
   Settings,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { HoverCard } from "@/components/ui/hover-card";
 import { Kbd } from "@/components/ui/kbd";
 import type { WorkspaceToolsTab } from "../agent-tools/workspace-tools-dialog";
 import logo from "../assets/logo.png";
@@ -47,7 +48,6 @@ export function WorkspaceSidebar({
   checkouts,
   settingsOpen,
   onOpenSettings,
-  onOpenTodos,
   onOpenWorkspace,
   workspaceMenuOpen,
   navigationBlocked,
@@ -56,7 +56,6 @@ export function WorkspaceSidebar({
   checkouts: CheckoutSessions[];
   settingsOpen: boolean;
   onOpenSettings: (tab?: SettingsTab) => void;
-  onOpenTodos: () => void;
   onOpenWorkspace: (anchor: HTMLElement) => void;
   workspaceMenuOpen: boolean;
   navigationBlocked: boolean;
@@ -103,6 +102,21 @@ export function WorkspaceSidebar({
       count + sessions.filter(({ archived }) => archived).length,
     0,
   );
+  // When typing unarchives the open chat, return to the session list where it now lives.
+  const openArchived = checkouts
+    .find(({ root }) => root === workspace?.root)
+    ?.sessions.find(({ id }) => id === session?.id)?.archived;
+  const openSession = useRef({ id: session?.id, archived: openArchived });
+  useEffect(() => {
+    const previous = openSession.current;
+    if (
+      previous.id === session?.id &&
+      previous.archived &&
+      openArchived === false
+    )
+      setShowArchived(false);
+    openSession.current = { id: session?.id, archived: openArchived };
+  }, [session?.id, openArchived]);
   useEffect(() => {
     const midnight = new Date(today);
     midnight.setHours(24, 0, 0, 0);
@@ -116,7 +130,7 @@ export function WorkspaceSidebar({
     const error = await pi.archiveWorktreeSessions(root, ids);
     toast.show({
       id: `archive-worktree:${root}`,
-      tone: error ? "error" : "info",
+      tone: error ? "error" : "success",
       message: error ?? `Archived all sessions in “${label}”.`,
     });
   }
@@ -137,71 +151,83 @@ export function WorkspaceSidebar({
       </div>
 
       <section aria-label="Workspace" className="shrink-0 p-2">
-        <button
-          id="workspace-button"
-          type="button"
-          title={
+        <HoverCard
+          content={
             workspace?.stackName
-              ? `${workspace.stackName}\n${workspace.stackRepos?.join("\n") ?? ""}\nChange workspace (Ctrl+O)`
+              ? `${workspace.stackName}\n${workspace.stackRepos?.map(displayPath).join("\n") ?? ""}\nChange workspace (Ctrl+O)`
               : workspace
                 ? `${mainPath}\nChange folder (Ctrl+O)`
                 : "Open folder (Ctrl+O)"
           }
-          disabled={!canSwitch}
-          aria-haspopup="dialog"
-          aria-expanded={workspaceMenuOpen}
-          onClick={(event) => onOpenWorkspace(event.currentTarget)}
-          className={`group flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-md border border-border bg-card px-2.5 py-2 text-left transition-colors hover:border-input hover:bg-accent disabled:cursor-default ${openingSession ? "" : "disabled:opacity-60"}`}
         >
-          {remote ? (
-            <RemoteFolderIcon kind={remote.kind} />
-          ) : (
-            <FolderOpen
-              aria-hidden="true"
-              className="size-4 shrink-0 text-primary"
-            />
-          )}
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-sm font-medium">
-              {workspace?.stackName ??
-                (workspace
-                  ? folderName(remote?.path ?? mainPath)
-                  : "Open folder…")}
-            </span>
-            <span className="block truncate font-mono text-[0.7rem] text-muted-foreground">
-              {workspace?.stackName
-                ? `${workspace.stackRepos?.length ?? 0} repositories`
-                : workspace
-                  ? (remote?.path ?? mainPath)
-                  : "No folder open"}
-            </span>
-            {remote && (
-              <span className="block truncate text-[0.625rem] leading-tight text-muted-foreground/80">
-                <span className="sr-only">Remote folder, </span>
-                {remote.kind === "ssh" ? "SSH" : "WSL"} · {remote.connection}
-              </span>
-            )}
-          </span>
-          <Kbd className="hidden sm:group-hover:inline">Ctrl+O</Kbd>
-          <ChevronRight
-            aria-hidden="true"
-            className="size-4 shrink-0 text-muted-foreground"
-          />
-        </button>
-        <div className="mt-1 flex min-w-0 items-center gap-0.5">
-          <Button
-            variant="ghost"
-            size="sm"
-            id="new-worktree-button"
-            title={workspace ? undefined : "Open a folder first"}
+          <button
+            id="workspace-button"
+            type="button"
+            disabled={!canSwitch}
             aria-haspopup="dialog"
-            disabled={!workspace || !canSwitch}
-            onClick={() => setWorktreeModal("new")}
-            className="min-w-0 flex-1 justify-start px-2.5"
+            aria-keyshortcuts="Control+O"
+            aria-expanded={workspaceMenuOpen}
+            onClick={(event) => onOpenWorkspace(event.currentTarget)}
+            className={`group flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-md border border-border bg-card px-2.5 py-2 text-left transition-colors hover:border-input hover:bg-accent disabled:cursor-default ${openingSession ? "" : "disabled:opacity-60"}`}
           >
-            <Plus aria-hidden="true" />
-            <span className="truncate">New worktree</span>
-          </Button>
+            {workspace?.stackName ? (
+              <Layers
+                aria-hidden="true"
+                className="size-4 shrink-0 text-primary"
+              />
+            ) : remote ? (
+              <RemoteFolderIcon kind={remote.kind} />
+            ) : (
+              <FolderOpen
+                aria-hidden="true"
+                className="size-4 shrink-0 text-primary"
+              />
+            )}
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm font-medium">
+                {workspace?.stackName ??
+                  (workspace
+                    ? folderName(remote?.path ?? mainPath)
+                    : "Open folder…")}
+              </span>
+              <span className="block truncate font-mono text-[0.7rem] text-muted-foreground">
+                {workspace?.stackName
+                  ? `${workspace.stackRepos?.length ?? 0} repositories`
+                  : workspace
+                    ? (remote?.path ?? mainPath)
+                    : "No folder open"}
+              </span>
+              {remote && (
+                <span className="block truncate text-[0.625rem] leading-tight text-muted-foreground/80">
+                  <span className="sr-only">Remote folder, </span>
+                  {remote.kind === "ssh" ? "SSH" : "WSL"} · {remote.connection}
+                </span>
+              )}
+            </span>
+            <Kbd className="hidden sm:group-hover:inline">Ctrl+O</Kbd>
+            <ChevronRight
+              aria-hidden="true"
+              className="size-4 shrink-0 text-muted-foreground"
+            />
+          </button>
+        </HoverCard>
+        <div className="mt-1 flex min-w-0 items-center gap-0.5">
+          <HoverCard content={workspace ? undefined : "Open a folder first"}>
+            <span className="flex min-w-0 flex-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                id="new-worktree-button"
+                aria-haspopup="dialog"
+                disabled={!workspace || !canSwitch}
+                onClick={() => setWorktreeModal("new")}
+                className="min-w-0 flex-1 justify-start px-2.5"
+              >
+                <Plus aria-hidden="true" />
+                <span className="truncate">New worktree</span>
+              </Button>
+            </span>
+          </HoverCard>
           {workspace &&
             (
               [
@@ -209,20 +235,20 @@ export function WorkspaceSidebar({
                 ["mcp", "MCP", Server],
               ] as const
             ).map(([id, text, Icon]) => (
-              <Button
-                key={id}
-                variant="ghost"
-                size="sm"
-                aria-haspopup="dialog"
-                aria-expanded={toolsTab === id}
-                aria-label={`${text} for this workspace`}
-                title={`${text} for this workspace`}
-                onClick={() => setToolsTab(id)}
-                className="gap-1.5 px-2"
-              >
-                <Icon aria-hidden="true" />
-                <span className="hidden lg:inline">{text}</span>
-              </Button>
+              <HoverCard key={id} content={`${text} for this workspace`}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-haspopup="dialog"
+                  aria-expanded={toolsTab === id}
+                  aria-label={`${text} for this workspace`}
+                  onClick={() => setToolsTab(id)}
+                  className="gap-1.5 px-2"
+                >
+                  <Icon aria-hidden="true" />
+                  <span className="hidden lg:inline">{text}</span>
+                </Button>
+              </HoverCard>
             ))}
         </div>
         {workspace?.initialized && (
@@ -232,21 +258,20 @@ export function WorkspaceSidebar({
         )}
       </section>
 
-      <OtherWorkspaceSessions pi={pi} today={today} />
-
       <nav
         aria-labelledby="sessions-heading"
         aria-keyshortcuts="Control+ArrowUp Control+ArrowDown Control+Tab"
         className="flex min-h-0 flex-1 flex-col"
       >
         <div className="flex min-h-8 items-center justify-between gap-1 px-2">
-          <h2
-            id="sessions-heading"
-            title="Previous or next session: Ctrl+↑/↓"
-            className="pl-2 text-[0.7rem] font-semibold tracking-wider text-muted-foreground uppercase"
-          >
-            Sessions
-          </h2>
+          <HoverCard content="Previous or next session: Ctrl+↑/↓">
+            <h2
+              id="sessions-heading"
+              className="pl-2 text-[0.7rem] font-semibold tracking-wider text-muted-foreground uppercase"
+            >
+              Sessions
+            </h2>
+          </HoverCard>
           {workspace && (
             <Button
               ref={archiveToggle}
@@ -374,20 +399,9 @@ export function WorkspaceSidebar({
         </div>
       </nav>
 
+      <OtherWorkspaceSessions pi={pi} today={today} />
+
       <div className="shrink-0 border-t border-border p-2">
-        <Button
-          id="todos-button"
-          variant="ghost"
-          size="sm"
-          aria-haspopup="dialog"
-          aria-keyshortcuts="Control+T"
-          onClick={onOpenTodos}
-          className="w-full justify-start gap-2 px-2 text-muted-foreground"
-        >
-          <ListTodo aria-hidden="true" />
-          <span className="flex-1 text-left">Todos</span>
-          <Kbd>Ctrl+T</Kbd>
-        </Button>
         <button
           type="button"
           aria-haspopup="dialog"

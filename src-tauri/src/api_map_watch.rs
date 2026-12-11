@@ -100,15 +100,30 @@ pub async fn watch_api_map(
     host: State<'_, Host>,
     watch: State<'_, ApiMapWatch>,
 ) -> Result<WatchStatus, String> {
-    let workspace = host.lock()?.workspace()?.clone();
+    let (workspace, id) = {
+        let state = host.lock()?;
+        (
+            state.workspace()?.clone(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        )
+    };
+    let root = workspace.root.clone();
+    let stack_name = workspace.stack_name.clone();
     let repos = run_blocking(move || api_map::repos(&workspace)).await?;
     let (local, remote): (Vec<_>, Vec<_>) = repos
         .into_iter()
         .partition(|(_, target, _)| matches!(target, Target::Local));
     let roots: Vec<PathBuf> = local.into_iter().map(|(_, _, path)| path.into()).collect();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let watched = roots.len();
     let watcher = start(app, id, roots)?;
+    let state = host.lock()?;
+    let current = state.workspace()?;
+    if current.root != root
+        || current.stack_name != stack_name
+        || NEXT_ID.load(Ordering::Relaxed) != id + 1
+    {
+        return Err("The workspace has changed.".into());
+    }
     *watch
         .0
         .lock()

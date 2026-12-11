@@ -1,9 +1,11 @@
 import { execFile, spawn } from "node:child_process";
-import { installedAgent, rememberUi, requireAgent } from "./acp-agents.js";
+import { installedAgent, isRemote, rememberUi, requireAgent } from "./acp-agents.js";
 import { createAcpProvider } from "./acp-provider.js";
+import { callVault } from "./provider-auth.js";
 
 // Claude runs through claude-agent-acp. ARMETIQ installs it, with its own Node.js, the first
-// time Claude is used, and keeps it up to date from then on.
+// time Claude is used, and keeps it up to date from then on. In WSL and SSH workspaces the agent
+// runs on that machine and uses the Windows Claude sign-in, which ARMETIQ passes through its server.
 const AGENT = "claude-agent-acp";
 
 const model = (id, name) => ({
@@ -29,7 +31,7 @@ const models = [
 // Claude Code must use its own sign-in, and Pi owns compaction and tool output limits.
 function agentEnv() {
   const env = { ...process.env };
-  for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "ARMETIQ_AGENTS_FILE"]) {
+  for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "ARMETIQ_AGENTS_FILE", "ARMETIQ_REMOTE_AGENTS"]) {
     delete env[key];
   }
   return {
@@ -42,10 +44,24 @@ function agentEnv() {
 }
 
 const cli = (agent, args) => [agent.entry, "--cli", ...args];
+const launchEnv = (agent) => ({ ...agentEnv(), ...agent.env });
+
+// The Windows Claude sign-in's current access token, read through the ARMETIQ vault. Only a remote
+// engine asks: on Windows, Claude Code reads its own sign-in.
+async function windowsAccess() {
+  const exe = process.env.ARMETIQ_VAULT_EXE;
+  if (!isRemote() || !exe) return null;
+  try {
+    const access = await callVault(exe, { op: "claude_access" });
+    return typeof access?.token === "string" && Number.isFinite(access.expiresAt) ? access : null;
+  } catch {
+    return null;
+  }
+}
 
 function isSignedIn(agent) {
   return new Promise((resolve) => {
-    execFile(agent.node, cli(agent, ["auth", "status"]), { env: agentEnv(), timeout: 15_000, windowsHide: true }, (error, stdout) => {
+    execFile(agent.node, cli(agent, ["auth", "status"]), { env: launchEnv(agent), timeout: 15_000, windowsHide: true }, (error, stdout) => {
       try {
         resolve(!error && JSON.parse(stdout).loggedIn === true);
       } catch {
@@ -60,7 +76,7 @@ async function signIn(callbacks) {
   const agent = await requireAgent(AGENT, "the Claude agent", callbacks.signal);
   return new Promise((resolve, reject) => {
     const child = spawn(agent.node, cli(agent, ["auth", "login", "--claudeai"]), {
-      env: agentEnv(),
+      env: launchEnv(agent),
       stdio: ["pipe", "pipe", "ignore"],
       windowsHide: true,
     });
@@ -111,25 +127,52 @@ async function signIn(callbacks) {
 }
 
 const signedOut = "Claude is signed out. Reconnect it in Settings, under Providers.";
+const remoteSignedOut = "Claude is signed out on this PC. Reconnect it in Settings, under Providers, from a Windows workspace.";
+const remoteExpired = "Claude's sign-in on this PC has expired. Send Claude a message in a Windows workspace or reconnect it in Settings, under Providers, then try again.";
+// Restart the agent a minute before a passed-on token expires, so a turn never starts with it.
+const TOKEN_MARGIN = 60_000;
 
 // Claude ACP sends synthetic usage-limit frames as complete text chunks.
 const usageBanner = /^(?:You've (?:hit|reached) your (?:[\w-]+ )*limit(?:\s*·.*)?|You're out of (?:usage credits|extra usage)(?:\s*·.*)?|Your org is out of usage(?:\s*·.*)?)$/i;
 const usageNotice = (text) => usageBanner.test(text.trim());
 const usageKey = ({ model, fastMode }) => `${model}:${Boolean(fastMode)}`;
+const toolCallName = (name) => `mcp__pi__${name}`;
+
+// The command that starts the Claude agent, and when a passed-on Windows token expires.
+export async function launchClaude(signal) {
+  const agent = await requireAgent(AGENT, "the Claude agent", signal);
+  const env = launchEnv(agent);
+  let expires = Number.POSITIVE_INFINITY;
+  if (isRemote()) {
+    const access = await windowsAccess();
+    signal?.throwIfAborted();
+    if (access && access.expiresAt > Date.now() + TOKEN_MARGIN) {
+      env.CLAUDE_CODE_OAUTH_TOKEN = access.token;
+      expires = access.expiresAt;
+    } else if (!(await isSignedIn(agent))) {
+      // Without a usable Windows sign-in, this machine's own Claude sign-in still works.
+      throw new Error(access ? remoteExpired : remoteSignedOut);
+    }
+  }
+  return { command: agent.node, args: [agent.entry], env, expires };
+}
 
 function failure(error, stderr) {
   const text = error instanceof Error && error.message !== "closed" ? error.message : "";
   // -32000 is ACP's "authentication required".
+  const out = isRemote() ? remoteSignedOut : signedOut;
   if (error?.code === -32000 || /not logged in|please run \/login|authentication_error|oauth token|auth.?required/i.test(text)) {
-    return signedOut;
+    return out;
   }
   if (text) return /prompt is too long|context.{0,20}(limit|length)/i.test(text) ? `context_length_exceeded: ${text}` : text;
-  return /log ?in|logged out|authenticat|unauthorized/i.test(stderr) ? signedOut : "Claude stopped unexpectedly. Try again.";
+  return /log ?in|logged out|authenticat|unauthorized/i.test(stderr) ? out : "Claude stopped unexpectedly. Try again.";
 }
 
 export default async function (pi) {
   const installed = installedAgent(AGENT);
-  const signedIn = installed ? await isSignedIn(installed) : false;
+  // A remote machine offers Claude when Windows is signed in, before its agent is installed.
+  const signedIn = (isRemote() && Boolean(await windowsAccess())) || (installed ? await isSignedIn(installed) : false);
+  let tokenExpires = Number.POSITIVE_INFINITY;
   pi.on("session_start", (_event, ctx) => rememberUi(ctx));
   const unavailable = new Map();
   const provider = createAcpProvider({
@@ -158,27 +201,33 @@ export default async function (pi) {
       return new Error(message);
     },
     async launch(signal) {
-      const agent = await requireAgent(AGENT, "the Claude agent", signal);
-      return { command: agent.node, args: [agent.entry], env: agentEnv() };
+      tokenExpires = Number.POSITIVE_INFINITY;
+      const { expires, ...spec } = await launchClaude(signal);
+      tokenExpires = expires;
+      return spec;
     },
+    stale: () => Date.now() > tokenExpires - TOKEN_MARGIN,
     efforts: { minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh" },
+    // Claude prefixes direct MCP calls; Pi and codemode keep the original names.
+    toolCallName,
     // Pi's grammar-capable providers can send raw source; MCP uses Pi's JSON schema.
     describeTool: ({ name, description, parameters }) => ({
       name,
-      // Claude sees Pi's tools as mcp__pi__<name>; inside a script they keep their own names.
       description: name === "codemode"
         ? `Pass raw JavaScript in the \`code\` string (no Markdown fence). In the script, tools keep their own names: tools.bash, not tools.mcp__pi__bash.\n${description}`
         : description,
       parameters,
     }),
     // Claude Code's own tools, settings, and session files stay off: Pi provides all of them.
-    sessionMeta: ({ model: id, effort }) => ({
+    sessionMeta: ({ model: id, effort, tools }) => ({
       claudeCode: {
         options: {
           model: id,
           ...(effort ? { effort } : {}),
           tools: [],
           allowedTools: ["mcp__pi"],
+          // Resolve short names from prompts and skills even if Claude emits them verbatim.
+          toolAliases: Object.fromEntries(tools.map(({ name }) => [name, toolCallName(name)])),
           settingSources: [],
           persistSession: false,
           // claude.ai connectors would add their tools and instructions to every request; ARMETIQ manages MCP.

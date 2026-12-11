@@ -27,21 +27,52 @@ export function cleanTitle(text) {
 const textOf = (message) =>
   message?.content?.findLast((block) => block.type === "text" && block.text.trim())?.text ?? "";
 
+// Keep observer notices free of prompts, completions and provider error text.
+export function usageNumbers(usage) {
+  const values = {};
+  for (const key of ["input", "output", "cacheRead", "cacheWrite", "reasoning"]) {
+    if (Number.isSafeInteger(usage?.[key]) && usage[key] >= 0) values[key] = usage[key];
+  }
+  if (Number.isFinite(usage?.costUsd) && usage.costUsd >= 0) values.costUsd = usage.costUsd;
+  return values;
+}
+
+export function modelUsage(message) {
+  const { usage, stopReason } = message ?? {};
+  const values = usageNumbers({ ...usage, costUsd: usage?.cost?.total });
+  return { ...values, complete: typeof stopReason === "string" && !["error", "aborted"].includes(stopReason) && values.costUsd !== undefined };
+}
+
+export function benchmarkTitleObserver(ctx) {
+  if (process.env.ARMETIQ_BENCH_USAGE !== "1") return;
+  const publish = (record) => ctx.ui.notify(`armetiq-bench-title-usage:${JSON.stringify(record)}`);
+  return () => {
+    publish({ phase: "started" });
+    return (message) => publish({ phase: "ended", ...modelUsage(message) });
+  };
+}
+
 // Titles a message with the lightest model on `current`'s provider; empty when that fails.
-export async function generateTitle(prompt, ctx, current = ctx.model) {
+export async function generateTitle(prompt, ctx, current = ctx.model, observe) {
   const model = titleModel(ctx.modelRegistry.getAvailable(), current);
   if (!model) return "";
-  const message = await ctx.modelRegistry.streamSimple(model, {
-    systemPrompt: instruction,
-    messages: [{ role: "user", content: [{ type: "text", text: titleRequest(prompt) }], timestamp: Date.now() }],
-  }, {
-    // Instant where the model can turn reasoning off (Codex Luna: ~1.2 s), otherwise its lowest effort.
-    reasoning: model.thinkingLevelMap?.off ? undefined : "minimal",
-    maxTokens: 64,
-    // Claude Code opens a separate session instead of taking over the agent's.
-    disableContinuation: true,
-    signal: AbortSignal.timeout(20_000),
-  }).result();
+  const finish = observe?.();
+  let message;
+  try {
+    message = await ctx.modelRegistry.streamSimple(model, {
+      systemPrompt: instruction,
+      messages: [{ role: "user", content: [{ type: "text", text: titleRequest(prompt) }], timestamp: Date.now() }],
+    }, {
+      // Instant where the model can turn reasoning off (Codex Luna: ~1.2 s), otherwise its lowest effort.
+      reasoning: model.thinkingLevelMap?.off ? undefined : "minimal",
+      maxTokens: 64,
+      // Claude Code opens a separate session instead of taking over the agent's.
+      disableContinuation: true,
+      signal: ctx.signal,
+    }).result();
+  } finally {
+    finish?.(message);
+  }
   return message.stopReason === "stop" ? cleanTitle(textOf(message)) : "";
 }
 
@@ -51,9 +82,10 @@ export default function (pi) {
   // Subagent workers share these extensions but have no session of their own to name.
   if (process.env.ARMETIQ_SUBAGENT_ROLE === "worker") return;
   let started = false;
+  let announced = false;
 
   async function title(prompt, ctx) {
-    const name = await generateTitle(prompt, ctx);
+    const name = await generateTitle(prompt, ctx, ctx.model, benchmarkTitleObserver(ctx));
     if (!name || pi.getSessionName()) return;
     pi.setSessionName(name);
     const dir = process.env.ARMETIQ_SESSION_DIR;
@@ -63,6 +95,10 @@ export default function (pi) {
   }
 
   pi.on("before_agent_start", (event, ctx) => {
+    if (!announced && process.env.ARMETIQ_BENCH_USAGE === "1") {
+      announced = true;
+      ctx.ui.notify('armetiq-bench-title-usage:{"phase":"ready"}');
+    }
     if (started || pi.getSessionName() || !event.prompt?.trim()) return;
     started = true;
     // The first-line title from the host remains when no model is available or the call fails.

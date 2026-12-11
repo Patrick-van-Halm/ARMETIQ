@@ -8,7 +8,9 @@ use crate::{
 };
 use serde::Serialize;
 
+pub mod connecting;
 mod connection;
+pub(crate) mod dropped_mentions;
 mod engine;
 mod mcp;
 mod relay;
@@ -16,12 +18,13 @@ pub(crate) mod ssh_workspace;
 pub(crate) mod ssh_worktrees;
 mod tunnel;
 
+pub(crate) use engine::spawn_remote;
 pub use engine::{EngineChild, EngineStdin, spawn_engine, wsl_location};
 pub use mcp::{RUNS_ON as MCP_RUNS_ON, RemoteMcp, SERVERS_ENV as MCP_SERVERS_ENV};
 pub use relay::sync_session_file;
 pub use ssh_workspace::{
-    git as ssh_git, init, list_dir as ssh_list_dir, read_file as ssh_read_file,
-    resolve as resolve_ssh, ssh_location, ssh_terminal,
+    git as ssh_git, init, list_dir as ssh_list_dir, member_root as ssh_member_root,
+    read_file as ssh_read_file, resolve as resolve_ssh, ssh_location, ssh_terminal,
 };
 
 /// Whether a workspace path is in WSL or on an SSH machine.

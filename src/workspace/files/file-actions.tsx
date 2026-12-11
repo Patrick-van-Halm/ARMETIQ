@@ -1,5 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ClipboardPaste, Copy, Link2, Scissors, Trash2 } from "lucide-react";
+import {
+  ClipboardPaste,
+  Copy,
+  FilePlus,
+  FolderPlus,
+  Link2,
+  Pencil,
+  Scissors,
+  Trash2,
+} from "lucide-react";
 import { type KeyboardEvent, type ReactElement, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,28 +28,50 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { HoverCard } from "@/components/ui/hover-card";
 import { InlineError } from "@/components/ui/inline-error";
+import { EntryNameDialog, type Naming } from "./entry-name-dialog";
+import { moveFileDrafts } from "./file-draft";
 
-type Item = { path: string; name: string; dir: boolean };
+/** `project` marks a stack repository, which can't be moved, renamed or deleted here. */
+type Item = { path: string; name: string; dir: boolean; project?: boolean };
+const movable = (item: Item) => Boolean(item.path && !item.project);
 type Transfer = { action: "copy" | "move"; item: Item };
 export type FileChange = { path: string; target: string | null };
+
+/** Progress text and the verb used in errors, per backend action. */
+const ACTIONS = {
+  copy: ["Copying…", "copy"],
+  move: ["Moving…", "move"],
+  delete: ["Deleting…", "delete"],
+  rename: ["Renaming…", "rename"],
+  "new-file": ["Creating…", "create"],
+  "new-folder": ["Creating…", "create"],
+} as const;
+type Action = keyof typeof ACTIONS;
 
 export const inPath = (path: string, parent: string) =>
   path === parent || path.startsWith(`${parent}/`);
 
+const join = (parent: string, name: string) =>
+  parent ? `${parent}/${name}` : name;
+const parentOf = (path: string) =>
+  path.slice(0, Math.max(0, path.lastIndexOf("/")));
+
 export function useFileActions({
-  sessionId,
-  processId,
+  workspaceRoot,
   readOnly,
   onChange,
+  onOpenFile,
 }: {
-  sessionId: string;
-  processId: string;
+  workspaceRoot: string;
   readOnly: boolean;
   onChange: (change?: FileChange, destination?: string) => void;
+  onOpenFile: (path: string) => void;
 }) {
   const [clipboard, setClipboard] = useState<Transfer>();
   const [deleting, setDeleting] = useState<Item>();
+  const [naming, setNaming] = useState<Naming>();
   const [pending, setPending] = useState<string>();
   const [error, setError] = useState<{ message: string; detail: string }>();
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -50,43 +81,51 @@ export function useFileActions({
     setClipboard({ action, item });
   };
 
-  const mutate = async (
-    action: Transfer["action"] | "delete",
-    item: Item,
-    destination?: string,
-  ) => {
+  /** Runs a backend file action; `destination` is a folder, or a name for rename and new entries. */
+  const mutate = async (action: Action, item: Item, destination?: string) => {
     if (pending || readOnly) return;
     setError(undefined);
-    setPending(
-      action === "copy"
-        ? "Copying…"
-        : action === "move"
-          ? "Moving…"
-          : "Deleting…",
-    );
+    setPending(ACTIONS[action][0]);
     try {
       await invoke("mutate_workspace_entry", {
-        sessionId,
-        processId,
+        workspaceRoot,
         path: item.path,
         action,
         destination,
       });
-      if (action !== "copy") {
-        setClipboard((current) =>
-          current && inPath(current.item.path, item.path) ? undefined : current,
-        );
+      if (action === "new-file" || action === "new-folder") {
+        onChange(undefined, item.path);
+        if (action === "new-file" && destination)
+          onOpenFile(join(item.path, destination));
+        return;
       }
-      const target = destination ? `${destination}/${item.name}` : item.name;
+      if (action === "copy") {
+        onChange(undefined, destination);
+        return;
+      }
+      setClipboard((current) =>
+        current && inPath(current.item.path, item.path) ? undefined : current,
+      );
+      const target =
+        action === "delete"
+          ? null
+          : action === "rename"
+            ? join(parentOf(item.path), destination ?? "")
+            : join(destination ?? "", item.name);
+      if (target !== null) moveFileDrafts(workspaceRoot, item.path, target);
       onChange(
-        action === "copy"
-          ? undefined
-          : { path: item.path, target: action === "delete" ? null : target },
-        destination,
+        { path: item.path, target },
+        action === "move" ? destination : undefined,
       );
     } catch (detail) {
+      const creating = action === "new-file" || action === "new-folder";
+      const kind = creating
+        ? action.slice("new-".length)
+        : item.dir
+          ? "folder"
+          : "file";
       setError({
-        message: `Could not ${action} this ${item.dir ? "folder" : "file"}.`,
+        message: `Could not ${ACTIONS[action][1]} ${creating ? "the" : "this"} ${kind}.`,
         detail: String(detail),
       });
     } finally {
@@ -105,6 +144,15 @@ export function useFileActions({
     returnFocus.current = trigger;
     setDeleting(item);
   };
+  const askName = (
+    kind: Naming["kind"],
+    item: Item,
+    trigger: HTMLElement | null,
+  ) => {
+    returnFocus.current = trigger;
+    setError(undefined);
+    setNaming({ kind, item });
+  };
   const copyPath = async (item: Item) => {
     try {
       await navigator.clipboard.writeText(item.path || ".");
@@ -122,7 +170,7 @@ export function useFileActions({
     const key = event.key.toLowerCase();
     if (event.ctrlKey || event.metaKey) {
       if (
-        !(item.path && (key === "c" || key === "x")) &&
+        !(movable(item) && (key === "c" || key === "x")) &&
         !(item.dir && key === "v")
       )
         return false;
@@ -130,8 +178,10 @@ export function useFileActions({
         if (key === "v") paste(item);
         else transfer(key === "c" ? "copy" : "move", item);
       }
-    } else if (item.path && key === "delete") {
+    } else if (movable(item) && key === "delete") {
       if (!pending && !event.repeat) askDelete(item, event.currentTarget);
+    } else if (movable(item) && key === "f2") {
+      if (!pending) askName("rename", item, event.currentTarget);
     } else return false;
     event.preventDefault();
     event.stopPropagation();
@@ -143,6 +193,9 @@ export function useFileActions({
     clipboard,
     deleting,
     setDeleting,
+    naming,
+    setNaming,
+    askName,
     pending,
     error,
     dismissError: () => setError(undefined),
@@ -176,28 +229,32 @@ export function FileActionMenu({
   item,
   actions,
   children,
+  hoverContent,
 }: {
   item: Item;
   actions: Actions;
   children: ReactElement;
+  hoverContent?: string;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const osModifier = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl+";
   return (
     <ContextMenu>
-      <ContextMenuTrigger asChild ref={trigger} aria-haspopup="menu">
-        {children}
-      </ContextMenuTrigger>
+      <HoverCard content={hoverContent} side="right">
+        <ContextMenuTrigger asChild ref={trigger} aria-haspopup="menu">
+          {children}
+        </ContextMenuTrigger>
+      </HoverCard>
       <ContextMenuContent
         className="w-48"
         onCloseAutoFocus={(event) => {
           event.preventDefault();
-          if (!actions.deleting) trigger.current?.focus();
+          if (!actions.deleting && !actions.naming) trigger.current?.focus();
         }}
       >
         {!actions.readOnly && (
           <>
-            {item.path && (
+            {movable(item) && (
               <>
                 <ContextMenuItem
                   disabled={Boolean(actions.pending)}
@@ -225,6 +282,39 @@ export function FileActionMenu({
               </ContextMenuItem>
             )}
             <ContextMenuSeparator />
+            {/* The root row already has New file and New folder buttons. */}
+            {item.dir && item.path && (
+              <>
+                <ContextMenuItem
+                  disabled={Boolean(actions.pending)}
+                  onSelect={() =>
+                    actions.askName("new-file", item, trigger.current)
+                  }
+                >
+                  <FilePlus /> New file…
+                </ContextMenuItem>
+                <ContextMenuItem
+                  disabled={Boolean(actions.pending)}
+                  onSelect={() =>
+                    actions.askName("new-folder", item, trigger.current)
+                  }
+                >
+                  <FolderPlus /> New folder…
+                </ContextMenuItem>
+              </>
+            )}
+            {movable(item) && (
+              <ContextMenuItem
+                disabled={Boolean(actions.pending)}
+                onSelect={() =>
+                  actions.askName("rename", item, trigger.current)
+                }
+              >
+                <Pencil /> Rename…
+                <ContextMenuShortcut>F2</ContextMenuShortcut>
+              </ContextMenuItem>
+            )}
+            {movable(item) && <ContextMenuSeparator />}
           </>
         )}
         <ContextMenuItem
@@ -233,7 +323,7 @@ export function FileActionMenu({
         >
           <Link2 /> Copy relative path
         </ContextMenuItem>
-        {!actions.readOnly && item.path && (
+        {!actions.readOnly && movable(item) && (
           <>
             <ContextMenuSeparator />
             <ContextMenuItem
@@ -259,6 +349,12 @@ export function FileActionFeedback({
   focusRoot: () => void;
 }) {
   const { clipboard, deleting, error, pending } = actions;
+  const restoreFocus = (event: Event) => {
+    event.preventDefault();
+    const previous = actions.returnFocus.current;
+    if (previous?.isConnected && !pending) previous.focus();
+    else focusRoot();
+  };
   return (
     <>
       <div
@@ -286,12 +382,7 @@ export function FileActionFeedback({
         <DialogContent
           showCloseButton={false}
           role="alertdialog"
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            const previous = actions.returnFocus.current;
-            if (previous?.isConnected && !pending) previous.focus();
-            else focusRoot();
-          }}
+          onCloseAutoFocus={restoreFocus}
         >
           <DialogHeader>
             <DialogTitle>
@@ -324,6 +415,15 @@ export function FileActionFeedback({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <EntryNameDialog
+        naming={actions.naming}
+        onCancel={() => actions.setNaming(undefined)}
+        onSubmit={({ kind, item }, name) => {
+          actions.setNaming(undefined);
+          void actions.mutate(kind, item, name);
+        }}
+        onCloseAutoFocus={restoreFocus}
+      />
     </>
   );
 }

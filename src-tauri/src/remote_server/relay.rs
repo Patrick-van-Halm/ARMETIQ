@@ -10,7 +10,7 @@
 
 use super::connection::Connection;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
@@ -18,9 +18,37 @@ use std::{
 };
 
 /// Copies larger than this are skipped; the engine then works without that file.
-const MAX_UPLOAD: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_UPLOAD: u64 = 32 * 1024 * 1024;
 const MAX_FILES: usize = 5000;
 const MAX_SESSION: u64 = 512 * 1024 * 1024;
+const STALE_MARKER: &str = ".armetiq-stale-mirror";
+static UNSAVED_FAILURES: std::sync::LazyLock<Mutex<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+pub(super) fn mirror_failed(dir: &Path, error: &str) {
+    if fs::write(dir.join(STALE_MARKER), error).is_err() {
+        UNSAVED_FAILURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dir.to_owned());
+        eprintln!("{error} Could not save the SSH session mirror warning.");
+    }
+}
+
+fn check_mirror(dir: &Path) -> Result<(), String> {
+    if dir
+        .join(STALE_MARKER)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+        || UNSAVED_FAILURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(dir)
+    {
+        return Err("The Windows copy of this SSH session is incomplete. ARMETIQ did not replace the remote history.".into());
+    }
+    Ok(())
+}
 
 /// Paths already copied over one connection: Windows path → (remote path, fingerprint).
 #[derive(Default)]
@@ -58,7 +86,8 @@ fn join(base: &str, rest: &Path) -> String {
     }
 }
 
-/// Files under `root` (or `root` itself), without links. `None` when it is missing or too large.
+/// Uploadable files under `root` (or `root` itself), excluding links and local telemetry.
+/// Returns `None` when the root is missing or the uploadable files are too large.
 fn walk(root: &Path, limit: u64) -> Option<(Vec<Entry>, u64)> {
     let mut entries = Vec::new();
     let mut fingerprint = DefaultHasher::new();
@@ -70,10 +99,9 @@ fn walk(root: &Path, limit: u64) -> Option<(Vec<Entry>, u64)> {
             continue;
         }
         if metadata.is_dir() {
-            for child in fs::read_dir(&path).ok()?.filter_map(Result::ok) {
-                let Some(name) = child.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
+            for child in fs::read_dir(&path).ok()? {
+                let child = child.ok()?;
+                let name = child.file_name().into_string().ok()?;
                 let relative = if relative.is_empty() {
                     name
                 } else {
@@ -81,7 +109,7 @@ fn walk(root: &Path, limit: u64) -> Option<(Vec<Entry>, u64)> {
                 };
                 pending.push((child.path(), relative));
             }
-        } else if metadata.is_file() {
+        } else if metadata.is_file() && !crate::session_telemetry::is_telemetry_file(&path) {
             total += metadata.len();
             (&relative, metadata.len(), metadata.modified().ok()).hash(&mut fingerprint);
             entries.push(Entry { relative, path });
@@ -205,45 +233,103 @@ impl<'a> Relay<'a> {
             .ok_or("ARMETIQ's session files are missing or too large to copy.")?;
         self.send("files", relative, &entries)?;
         if let Some((dir, relative)) = &self.session {
-            self.connection.remove("sessions", relative)?;
+            check_mirror(dir)?;
             let (entries, _) = walk(dir, MAX_SESSION)
-                .ok_or("This conversation is too large to open on the remote machine.")?;
-            // A new session's folder is empty, but it must exist remotely.
-            if entries.is_empty() {
+                .ok_or("Could not read the conversation, or it is too large to copy.")?;
+            let stage = format!("{relative}.upload-{}", uuid::Uuid::new_v4().simple());
+            // Each put is acknowledged only after the server writes the bytes.
+            let upload = if entries.is_empty() {
                 self.connection.put(
                     "sessions",
-                    &[(format!("{relative}/.armetiq-session"), Vec::new())],
-                )?;
+                    &[(format!("{stage}/.armetiq-session"), Vec::new())],
+                )
+            } else {
+                self.send("sessions", &stage, &entries)
+            };
+            let result = upload
+                .and_then(|()| check_mirror(dir))
+                .and_then(|()| self.replace_session(relative, &stage));
+            if result.is_err() {
+                let _ = self.connection.remove("sessions", &stage);
             }
-            self.send("sessions", relative, &entries)?;
+            result?;
+        }
+        Ok(())
+    }
+
+    fn replace_session(&self, relative: &str, stage: &str) -> Result<(), String> {
+        // Stage, destination and backup are siblings, so mv renames rather than copies.
+        let script = r#"
+set -eu
+dest=$1 stage=$2 backup=$2.backup
+if [ -e "$dest" ]; then mv -T -- "$dest" "$backup"; fi
+if mv -T -- "$stage" "$dest"; then
+    rm -rf -- "$backup" || :
+else
+    if [ -e "$backup" ]; then mv -T -- "$backup" "$dest"; fi
+    exit 1
+fi
+"#;
+        let root = &self.connection.info().sessions;
+        let output = self.connection.exec(
+            "sh",
+            &[
+                "-c",
+                script,
+                "armetiq",
+                &format!("{root}/{relative}"),
+                &format!("{root}/{stage}"),
+            ],
+            None,
+        )?;
+        if !output.status.success() {
+            return Err(format!(
+                "Could not replace the remote session: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
         Ok(())
     }
 }
 
-/// Session folders that remote engines are using: Windows folder → connection and remote folder.
-type Live = Vec<(PathBuf, Weak<Connection>, String)>;
+/// Session folders that remote engines are using: registration, Windows folder, connection and remote folder.
+type Live = Vec<(uuid::Uuid, PathBuf, Weak<Connection>, String)>;
 static LIVE: Mutex<Live> = Mutex::new(Vec::new());
 
-pub(super) fn watch_session(dir: PathBuf, connection: &Arc<Connection>, relative: String) {
+pub(super) struct SessionWatch(uuid::Uuid);
+
+pub(super) fn watch_session(
+    dir: PathBuf,
+    connection: &Arc<Connection>,
+    relative: String,
+) -> SessionWatch {
+    let id = uuid::Uuid::new_v4();
     if let Ok(mut live) = LIVE.lock() {
-        live.push((dir, Arc::downgrade(connection), relative));
+        live.push((id, dir, Arc::downgrade(connection), relative));
     }
+    SessionWatch(id)
 }
 
-pub(super) fn unwatch_session(dir: &Path) {
-    if let Ok(mut live) = LIVE.lock() {
-        live.retain(|(known, ..)| known != dir);
+impl Drop for SessionWatch {
+    fn drop(&mut self) {
+        if let Ok(mut live) = LIVE.lock() {
+            live.retain(|(id, ..)| *id != self.0);
+        }
     }
 }
 
 /// Sends a session file that ARMETIQ changed on Windows to the engine using that session.
 pub fn sync_session_file(path: &Path) -> Result<(), String> {
+    if crate::session_telemetry::is_telemetry_file(path) {
+        return Ok(());
+    }
     let target = LIVE.lock().ok().and_then(|live| {
-        live.iter().find_map(|(dir, connection, relative)| {
-            let rest = path.strip_prefix(dir).ok()?;
-            Some((connection.upgrade()?, join(relative, rest)))
-        })
+        live.iter()
+            .rev()
+            .find_map(|(_, dir, connection, relative)| {
+                let rest = path.strip_prefix(dir).ok()?;
+                Some((connection.upgrade()?, join(relative, rest)))
+            })
     });
     let Some((connection, relative)) = target else {
         return Ok(());
@@ -260,6 +346,21 @@ pub fn sync_session_file(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_telemetry_before_counting_upload_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("history.jsonl"), b"chat").unwrap();
+        fs::create_dir(dir.path().join("nested")).unwrap();
+        fs::write(
+            dir.path().join("nested/history.telemetry.jsonl"),
+            b"local only",
+        )
+        .unwrap();
+        let (files, _) = walk(dir.path(), 4).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative, "history.jsonl");
+    }
 
     #[test]
     fn recognizes_windows_paths() {

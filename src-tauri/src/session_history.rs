@@ -103,16 +103,15 @@ pub async fn read_session_preview(
     checkout: PathBuf,
     session_id: String,
 ) -> Result<Vec<Value>, String> {
-    use crate::session_store::{
-        app_data, session_exists, session_is_archived, valid_id, workspace_sessions,
-    };
+    use crate::session_store::{app_data, session_exists, valid_id, workspace_sessions};
 
     crate::run_blocking(move || {
         if !valid_id(&session_id) {
             return Ok(Vec::new());
         }
         let dir = workspace_sessions(&app_data(&app)?, &checkout)?.join(session_id);
-        if !session_exists(&dir) || session_is_archived(&dir)? {
+        // Archived sessions open read-only until the user types, so they preview too.
+        if !session_exists(&dir) {
             return Ok(Vec::new());
         }
         let Ok(entries) = fs::read_dir(&dir) else {

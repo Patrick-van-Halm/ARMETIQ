@@ -1,8 +1,8 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv } from "vite";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [react(), tailwindcss()],
   resolve: { alias: { "@": "/src" } },
   build: {
@@ -17,5 +17,10 @@ export default defineConfig({
     },
   },
   clearScreen: false,
-  server: { host: "127.0.0.1", port: 1420, strictPort: true },
-});
+  server: {
+    host: "127.0.0.1",
+    // Parallel testers set ARMETIQ_DEV_PORT; Tauri's devUrl must match.
+    port: Number(loadEnv(mode, ".", "ARMETIQ_").ARMETIQ_DEV_PORT) || 1420,
+    strictPort: true,
+  },
+}));

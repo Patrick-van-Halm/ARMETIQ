@@ -1,6 +1,7 @@
 // project_info, git and check: the orientation, repository and verification steps models otherwise
 // spread over several shell lookups, each returned as short cleaned text.
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, extname, join, resolve } from "node:path";
@@ -8,8 +9,9 @@ import { createLocalBashOperations } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerProcessStatus } from "./process-status.js";
 import { registerWaitFor } from "./wait-for.js";
-import { cleanDiff, cleanStatus, list, summarizeRun } from "./run-output.js";
+import { cleanDiff, cleanStatus, diffHeader, list, summarizeRun } from "./run-output.js";
 import { exposure } from "./tool-exposure.js";
+import { redactTranscriptText } from "./transcript-redaction.js";
 
 const text = (body, isError = false) => ({ content: [{ type: "text", text: body }], details: {}, ...(isError ? { isError } : {}) });
 
@@ -27,7 +29,7 @@ function registerGit(pi, cwd) {
     name: "git",
     exposure: exposure("git"),
     label: "Git",
-    description: "Read-only git, cleaned: status, diff (staged or against ref), log, show.",
+    description: "Read-only Git: status (branch/upstream), diff (staged/ref), log, show.",
     promptSnippet: "Repository status, diffs and history",
     parameters: Type.Object({
       action: Type.Union([Type.Literal("status"), Type.Literal("diff"), Type.Literal("log"), Type.Literal("show")]),
@@ -38,7 +40,8 @@ function registerGit(pi, cwd) {
     }),
     async execute(_id, { action, path, ref, staged, limit }, signal, _onUpdate, ctx) {
       const root = ctx?.cwd ?? cwd;
-      const scope = path ? ["--", path] : [];
+      if (ref !== undefined && (!ref.trim() || ref.startsWith("-") || /[\0\r\n]/.test(ref))) return text("Invalid Git ref.", true);
+      const scope = path ? ["--", path] : ["--"];
       const refs = ref ? [ref] : [];
       if (action === "status") {
         const status = await git(["status", "--porcelain=v1", "--branch", "--untracked-files=all", ...scope], root, signal);
@@ -54,9 +57,9 @@ function registerGit(pi, cwd) {
       if (action === "show") {
         const show = await git(["show", "-U2", "--no-color", "--no-ext-diff", "--format=%h %ad %an%n%n%B", "--date=short", ref ?? "HEAD", ...scope], root, signal);
         if (!show.ok) return text(firstLine(show.stderr), true);
-        const at = show.stdout.indexOf("\ndiff --git ");
+        const at = show.stdout.search(diffHeader);
         const head = (at < 0 ? show.stdout : show.stdout.slice(0, at)).trim().replace(/\n{3,}/g, "\n\n");
-        return text(at < 0 ? head : `${head}\n\n${cleanDiff(show.stdout.slice(at + 1))}`);
+        return text(at < 0 ? head : `${head}\n\n${cleanDiff(show.stdout.slice(at))}`);
       }
       const diff = await git(["diff", "-U2", "--no-color", "--no-ext-diff", ...(staged ? ["--cached"] : []), ...refs, ...scope], root, signal);
       return diff.ok ? text(cleanDiff(diff.stdout)) : text(firstLine(diff.stderr), true);
@@ -262,13 +265,13 @@ function registerCheck(pi, cwd) {
         if (signal?.aborted) throw error;
         failure = error instanceof Error ? error.message : String(error);
       }
-      const output = Buffer.concat(chunks).toString("utf8");
+      const output = redactTranscriptText(Buffer.concat(chunks).toString("utf8"));
       const { body, clipped } = summarizeRun(output);
       let log = "";
       if (clipped) {
         logs ??= mkdtempSync(join(tmpdir(), "armetiq-check-"));
-        log = join(logs, `${Date.now()}.log`);
-        writeFileSync(log, output, { mode: 0o600 });
+        log = join(logs, `${randomUUID()}.log`);
+        writeFileSync(log, output, { mode: 0o600, flag: "wx" });
       }
       // Before the first commit every file is untracked, so the list would say nothing.
       const committed = (await git(["rev-parse", "--verify", "-q", "HEAD"], root, signal)).ok;
@@ -282,7 +285,7 @@ function registerCheck(pi, cwd) {
         body || "(no output)",
         ...(clipped ? [`[Summary of ${output.length} characters. Full log: ${log}]`] : []),
         ...(status.ok ? [`Changed files: ${changed.length ? list(changed) : "none"}`] : []),
-        ].join("\n")),
+        ].join("\n"), exitCode !== 0 || Boolean(failure)),
         details: { exit_code: exitCode },
       };
     },

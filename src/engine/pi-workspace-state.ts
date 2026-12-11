@@ -9,12 +9,29 @@ import {
   type CheckoutSessions,
   claudeLimitReply,
   claudeLimitSummary,
+  type LiveSubagent,
   type PiDialog,
   type TimelineItem,
   type Workspace,
 } from "./pi-events";
 
+export type AgentTarget = {
+  provider: string;
+  id: string;
+  effort: string;
+  speed: string;
+};
+export type AgentCase = AgentTarget & { name: string; description: string };
+export type AgentProfile = {
+  id: string;
+  name: string;
+  orchestrator: AgentTarget;
+  cases: AgentCase[];
+};
+
 export type ModelSettings = {
+  agents: AgentProfile[];
+  activeAgentId: string | null;
   skills: { name: string; description: string }[] | null;
   models: {
     provider: string;
@@ -35,6 +52,9 @@ export type ModelSettings = {
 };
 
 export type ModelSettingsChange =
+  | { kind: "agent"; id: string }
+  | { kind: "saveAgent"; agent: AgentProfile }
+  | { kind: "deleteAgent"; id: string }
   | {
       kind: "model";
       provider: string;
@@ -62,7 +82,13 @@ export function formatEffort(level: string): string {
   return level.charAt(0).toUpperCase() + level.slice(1);
 }
 
-export type ProviderEntry = { id: string; name: string; canConnect: boolean };
+export type ProviderEntry = {
+  id: string;
+  name: string;
+  canConnect: boolean;
+  /** When the sign-in expires (ISO 8601), for providers that report it. */
+  loginExpiresAt?: string;
+};
 
 type ProviderAuth = {
   attempt: symbol;
@@ -82,7 +108,13 @@ export type ProviderAuthStep = {
   label: string;
 };
 
-export type QueuedPrompt = { id: string; text: string; images: ChatImage[] };
+export type QueuedPrompt = {
+  id: string;
+  text: string;
+  images: ChatImage[];
+  /** Separate messages merged into this one steer. */
+  parts?: QueuedPrompt[];
+};
 
 export type SessionView = {
   modelSettings: ModelSettings | null;
@@ -110,12 +142,18 @@ export type SessionView = {
   liveAuthor: AssistantAuthor | null;
   draft: string;
   draftImages: ChatImage[];
+  /** When the user last edited the draft; orders the session list's Drafts group. */
+  draftedAt: number;
   queue: QueuedPrompt[];
   /** Queued item being edited; `held` records a skipped auto-send. */
   queueEdit: { id: string; held: boolean } | null;
   steeringId: string | null;
   /** Steers Pi accepted but has not delivered to the model yet. */
   steered: QueuedPrompt[];
+  /** Pulling undelivered steers back from Pi; `edit` names the steer to reopen, otherwise they merge into `steeringId`. */
+  recall: { id: string; edit?: string } | null;
+  /** The run is stopping so the pending steers can be sent as the next prompt. */
+  sendNow: boolean;
   loopPlan: LoopPlan;
   run: {
     prompt: string;
@@ -135,12 +173,15 @@ export type SessionView = {
     loop?: boolean;
   } | null;
   dialogs: PiDialog[];
+  /** Subagents that are working, or reported during the current run. */
+  subagents: LiveSubagent[];
 };
 
 type StartArgs = {
   sessionId: string | undefined;
   checkout: string | undefined;
   temporary: boolean;
+  oneOff: boolean;
 };
 
 export type Model = SessionView & {
@@ -182,10 +223,13 @@ export const emptySession: SessionView = {
   liveAuthor: null,
   draft: "",
   draftImages: [],
+  draftedAt: 0,
   queue: [],
   queueEdit: null,
   steeringId: null,
   steered: [],
+  recall: null,
+  sendNow: false,
   loopPlan: emptyLoopPlan,
   run: null,
   agentStarted: false,
@@ -194,6 +238,7 @@ export const emptySession: SessionView = {
   error: null,
   notice: null,
   dialogs: [],
+  subagents: [],
 };
 
 export const initial: Model = {
@@ -232,7 +277,9 @@ export function activeSessionInfo(
   const summary = checkouts
     .find((checkout) => checkout.root === workspace?.root)
     ?.sessions.find((item) => item.id === session?.id);
-  const title = summary?.title.trim() || (session ? "New session" : "ARMETIQ");
+  const title =
+    summary?.title.trim() ||
+    (session ? (workspace ? "New session" : "One-off session") : "ARMETIQ");
   return { checkouts, title };
 }
 
@@ -264,17 +311,13 @@ export function recoverPrompt(
   };
 }
 
+/** Pending agent questions stay with their session, so they don't block switching. */
 export function canChangeSession(state: Model): boolean {
-  return (
-    state.listener === "ready" &&
-    !state.operation &&
-    !state.providerAuth &&
-    !state.dialogs.length
-  );
+  return state.listener === "ready" && !state.operation && !state.providerAuth;
 }
 
 export function canUseSession(state: Model): boolean {
-  return canChangeSession(state) && !state.run;
+  return canChangeSession(state) && !state.run && !state.dialogs.length;
 }
 
 export function isBlankSession(state: Model, checkout?: string): boolean {
@@ -314,6 +357,7 @@ export function canCompose(state: Model): boolean {
       state.session.ready &&
       !state.session.setup &&
       canChangeSession(state) &&
+      !state.dialogs.length &&
       (state.modelSettings
         ? state.modelSettings.active
         : state.modelSettingsError),

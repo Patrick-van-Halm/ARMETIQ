@@ -1,5 +1,6 @@
 import { FolderX, GitBranch, MessageSquare, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
+import { ExtendingText } from "@/components/ui/extending-text";
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "../components/ui/dialog";
@@ -286,11 +287,8 @@ export function WorktreeDialog({
               <Label htmlFor="worktree-branch">Branch name</Label>
               <InputGroup>
                 {prefix && (
-                  <InputGroupAddon
-                    title={prefix}
-                    className="max-w-[45%] font-mono text-xs"
-                  >
-                    <span className="truncate">{prefix}</span>
+                  <InputGroupAddon className="max-w-[45%] font-mono text-xs">
+                    <ExtendingText>{prefix}</ExtendingText>
                   </InputGroupAddon>
                 )}
                 <InputGroupInput

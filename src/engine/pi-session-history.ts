@@ -4,13 +4,13 @@ import {
   readAskAnswers,
   readDuration,
   readMessage,
-  readSubagent,
   readTimestamp,
   readToolOutput,
   record,
   type TimelineItem,
   type ToolActivity,
 } from "./pi-events";
+import { readSubagent, readSubagentReport } from "./subagent-events";
 
 function readNestedCalls(message: Record<string, unknown>, rootId: string) {
   const calls = record(message.nestedCalls)?.calls;
@@ -89,6 +89,8 @@ export function readHistory(messages: unknown[]): TimelineItem[] {
         },
       ];
     }
+    const report = readSubagentReport(value);
+    if (report) return [report];
     const entry = readMessage(value);
     return entry ? [entry] : [];
   });

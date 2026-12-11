@@ -42,9 +42,12 @@ const AUTH_CANCEL_REQUEST: &str = "armetiq-cancel-auth";
 const AUTH_NOTICE: &str = "armetiq-auth:";
 const AUTH_SECRET: &str = "armetiq-auth-secret:";
 const PROVIDERS_REQUEST: &str = "armetiq-providers";
+const RECALL_REQUEST: &str = "armetiq-recall-";
 const PROVIDERS_NOTICE: &str = "armetiq-providers:";
 const ULTRAFAST_NOTICE: &str = "armetiq-ultrafast:";
 const CONTEXT_LIMIT_NOTICE: &str = "armetiq-context-limit:";
+const USAGE_NOTICE: &str = "armetiq-usage:";
+const USAGE_REPLY: &str = "armetiq-usage-reply:";
 const AGENT_NOTICE: &str = "armetiq-agent:";
 
 #[derive(Default)]
@@ -52,6 +55,7 @@ struct Connection {
     skills: Vec<crate::prompt_targets::SkillCommand>,
     closed: bool,
     ready: bool,
+    startup_started: Option<Instant>,
     busy: bool,
     compacting: bool,
     validation: Option<Validation>,
@@ -93,6 +97,7 @@ impl Connection {
 #[derive(Clone, Copy)]
 enum LaunchMode {
     Active,
+    OneOff,
     Spare,
     Restart,
 }
@@ -104,6 +109,7 @@ impl LaunchMode {
 }
 
 pub struct PiProcess {
+    engine_id: String,
     child: EngineChild,
     stdin: Arc<Mutex<Option<EngineStdin>>>,
     connection: Arc<Mutex<Connection>>,
@@ -129,6 +135,14 @@ impl PiProcess {
             LaunchMode::new(muted),
             None,
         )
+    }
+
+    pub fn start_one_off(
+        executable: &Path,
+        app: AppHandle,
+        process_id: String,
+    ) -> Result<Self, String> {
+        Self::spawn(executable, None, app, process_id, LaunchMode::OneOff, None)
     }
 
     // The stack session caller supplies the manifest and native helper dispatch.
@@ -179,7 +193,10 @@ impl PiProcess {
             stack_manifest.as_deref(),
             speed.path(),
             &speed_file,
+            matches!(mode, LaunchMode::OneOff),
         )?;
+        let active = matches!(mode, LaunchMode::Active | LaunchMode::OneOff);
+        let startup_started = active.then(Instant::now);
         let (mut child, mut stdin, stdout, stderr) = crate::remote_server::spawn_engine(
             &app_data,
             cmd,
@@ -201,13 +218,16 @@ impl PiProcess {
         };
         let connection = Arc::new(Mutex::new(Connection {
             history_request,
+            startup_started,
             ..Connection::default()
         }));
-        let retired = Arc::new(AtomicBool::new(!matches!(mode, LaunchMode::Active)));
+        let retired = Arc::new(AtomicBool::new(!active));
         let reader_state = connection.clone();
         let reader_retired = retired.clone();
         let stdin = Arc::new(Mutex::new(Some(stdin)));
         let reader_stdin = stdin.clone();
+        let engine_id = uuid::Uuid::new_v4().to_string();
+        let reader_engine_id = engine_id.clone();
         thread::spawn(move || {
             let refresh_stats = || {
                 let _ = write_command(
@@ -220,7 +240,7 @@ impl PiProcess {
                     let _ = app.emit_to(
                         "main",
                         "pi-event",
-                        json!({"processId": process_id, "event": event}),
+                        json!({"processId": process_id, "engineId": reader_engine_id, "event": event}),
                     );
                 }
             };
@@ -250,7 +270,7 @@ impl PiProcess {
                                     if state.busy {
                                         for update in updates {
                                             emit(
-                                                json!({"type": "message_update", "assistantMessageEvent": update}),
+                                                json!({"type": "message_update", "assistantMessageEvent": update, "replayed": true}),
                                             );
                                         }
                                     }
@@ -276,9 +296,17 @@ impl PiProcess {
                         return Ok(());
                     }
                     let message = string(&record, "message");
+                    // Provider usage is the same for every session, so it goes to the whole app.
+                    if let Some(payload) = message.strip_prefix(USAGE_NOTICE) {
+                        if let Ok(usage) = serde_json::from_str::<Value>(payload) {
+                            let _ = app.emit_to("main", "provider-usage", usage);
+                        }
+                        return Ok(());
+                    }
                     if let Some(payload) = message
                         .strip_prefix(ULTRAFAST_NOTICE)
                         .or_else(|| message.strip_prefix(CONTEXT_LIMIT_NOTICE))
+                        .or_else(|| message.strip_prefix(USAGE_REPLY))
                     {
                         if let Some((id, body)) = payload.split_once(':')
                             && state
@@ -465,6 +493,7 @@ impl PiProcess {
             }
         });
         Ok(Self {
+            engine_id,
             child,
             stdin,
             connection,
@@ -512,10 +541,23 @@ impl PiProcess {
             self.stack_manifest.clone(),
         )?;
         if self.speed_file != next.speed_file {
-            match std::fs::copy(&self.speed_file, &next.speed_file) {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return Err("Could not preserve the session's speed preference.".into()),
+            let profile = crate::model_settings::agents::SESSION_FILE;
+            for (from, to) in [
+                (self.speed_file.clone(), next.speed_file.clone()),
+                (
+                    self.speed_file.with_file_name(profile),
+                    next.speed_file.with_file_name(profile),
+                ),
+            ] {
+                match std::fs::copy(from, to) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "Could not preserve the session's model settings: {error}"
+                        ));
+                    }
+                }
             }
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -545,7 +587,11 @@ impl PiProcess {
         let _ = app.emit_to(
             "main",
             "pi-event",
-            json!({"processId": process_id, "event": {"type": "host_engine_restarted"}}),
+            json!({
+                "processId": process_id,
+                "engineId": next.engine_id,
+                "event": {"type": "host_engine_restarted", "previousEngineId": self.engine_id},
+            }),
         );
         drop(state);
         *self = next;
@@ -587,6 +633,8 @@ impl PiProcess {
                     | "/armetiq-cancel-auth"
                     | "/armetiq-providers"
                     | "/armetiq-ultrafast"
+                    | "/armetiq-usage"
+                    | "/armetiq-usage-reset"
             )
         ) {
             return Err("Use the Connect provider button for sign-in.".into());
@@ -689,6 +737,18 @@ impl PiProcess {
         write_command(&self.stdin, &json!({"type": "abort"}))
     }
 
+    /// Pulls undelivered steers out of Pi; the tagged `clear_queue` response reports how many remained.
+    pub fn recall_steers(&self, id: &str) -> Result<(), String> {
+        if !id.starts_with(RECALL_REQUEST) || id.len() > 96 {
+            return Err("Invalid steer request.".into());
+        }
+        let state = lock(&self.connection)?;
+        if state.closed || !state.busy {
+            return Err("The run already finished.".into());
+        }
+        write_command(&self.stdin, &json!({"type": "clear_queue", "id": id}))
+    }
+
     pub fn answer(
         &mut self,
         id: &str,
@@ -731,8 +791,12 @@ impl PiProcess {
 }
 
 // An ask request has no question limit, so its combined answers can be much longer.
+// A browser screenshot carries up to 4 MiB of base64 PNG plus its JSON wrapper.
 fn answer_limit(request: &Value) -> usize {
-    if string(request, "title").starts_with("armetiq-ask:") {
+    let title = string(request, "title");
+    if title.starts_with("armetiq-browser:screenshot:") {
+        4 * 1024 * 1024 + 1024
+    } else if title.starts_with("armetiq-ask:") {
         4 * 1024 * 1024
     } else {
         256 * 1024
@@ -778,6 +842,7 @@ impl PiProcess {
             stdin: self.stdin.clone(),
             connection: self.connection.clone(),
             speed: self.speed.clone(),
+            remote_extension_dir: self.child.remote_extension_dir().map(str::to_owned),
             speed_file: self.speed_file.clone(),
         })
     }
@@ -791,8 +856,13 @@ fn history_request() -> (String, Value) {
 
 fn emit_ready(state: &mut Connection, emit: &impl Fn(Value)) {
     state.ready = true;
+    let startup_ms = state
+        .startup_started
+        .take()
+        .map(|started| started.elapsed().as_millis());
     emit(json!({
         "type": "host_ready", "busy": state.busy, "authenticating": state.authenticating,
+        "startupMs": startup_ms,
     }));
     for event in [&state.auth_step, &state.auth_progress]
         .into_iter()
@@ -854,6 +924,7 @@ mod tests {
             answer_limit(&json!({"title": "armetiq-ask:[]"})),
             4 * 1024 * 1024
         );
+        assert!(answer_limit(&json!({"title": "armetiq-browser:screenshot:"})) > 4 * 1024 * 1024);
         assert_eq!(answer_limit(&json!({"title": "Enter code"})), 256 * 1024);
     }
 }

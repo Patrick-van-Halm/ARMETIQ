@@ -9,6 +9,8 @@ import {
   TriangleAlert,
   Wrench,
 } from "lucide-react";
+import { ExtendingText } from "../components/ui/extending-text";
+import { HoverCard } from "../components/ui/hover-card";
 import type { TraceEvent } from "../engine/run-trace";
 import {
   ago,
@@ -43,6 +45,7 @@ const kindIcon = {
   run: CircleDot,
   model: Sparkles,
   tool: Wrench,
+  worker: Wrench,
   lifecycle: CircleDot,
   error: TriangleAlert,
 } satisfies Record<TraceEvent["kind"], LucideIcon>;
@@ -67,8 +70,12 @@ function stepDetails(event: TraceEvent) {
   if (event.durationMs !== undefined && event.status !== "completed")
     details.push(statusMeta[event.status].label);
   if (event.provider) details.push(event.provider);
-  if (event.firstTextMs !== undefined)
-    details.push(`first text ${formatDuration(event.firstTextMs)}`);
+  if (event.firstVisibleTextMs !== undefined)
+    details.push(
+      `first visible text ${formatDuration(event.firstVisibleTextMs)}`,
+    );
+  else if (event.firstTextMs !== undefined)
+    details.push(`first text (legacy) ${formatDuration(event.firstTextMs)}`);
   const { input, output, cacheRead, cacheWrite, cost } = event.usage ?? {};
   if (input !== undefined) details.push(`${formatTokens(input)} in`);
   if (output !== undefined) details.push(`${formatTokens(output)} out`);
@@ -95,10 +102,11 @@ function Step({
     100 - left,
     Math.max(1, percent(endOf(event, now) - event.startedAt, group.spanMs)),
   );
+  const firstTextMs = event.firstVisibleTextMs ?? event.firstTextMs;
   const firstText =
-    event.firstTextMs === undefined
+    firstTextMs === undefined
       ? undefined
-      : percent(offset + event.firstTextMs, group.spanMs);
+      : percent(offset + firstTextMs, group.spanMs);
   const Icon = kindIcon[event.kind];
   const failed = event.status === "error";
   const details = stepDetails(event);
@@ -109,12 +117,9 @@ function Step({
           aria-hidden="true"
           className={`size-3.5 shrink-0 ${failed ? "text-destructive" : "text-muted-foreground"}`}
         />
-        <span
-          className={`truncate ${failed ? "text-destructive" : ""}`}
-          title={event.name}
-        >
+        <ExtendingText className={failed ? "text-destructive" : ""}>
           {event.name}
-        </span>
+        </ExtendingText>
       </span>
       <span aria-hidden="true" className="relative h-2 rounded-full bg-muted">
         {span ? (
@@ -182,7 +187,13 @@ export function TraceRunCard({
             : formatDuration(run.durationMs),
         ],
         [
-          "First text",
+          "First visible text",
+          run.firstVisibleTextMs === undefined
+            ? undefined
+            : formatDuration(run.firstVisibleTextMs),
+        ],
+        [
+          "First text (legacy)",
           run.firstTextMs === undefined
             ? undefined
             : formatDuration(run.firstTextMs),
@@ -222,23 +233,25 @@ export function TraceRunCard({
             </span>
           )}
         </h3>
-        <time
-          className="text-xs text-muted-foreground tabular-nums"
-          dateTime={started.toISOString()}
-          title={when.format(started)}
-        >
-          {ago(group.startedAt, now)}
-        </time>
+        <HoverCard content={when.format(started)} align="end">
+          <time
+            className="text-xs text-muted-foreground tabular-nums"
+            dateTime={started.toISOString()}
+          >
+            {ago(group.startedAt, now)}
+          </time>
+        </HoverCard>
       </header>
       {sessionLabel && onSelectSession && (
-        <button
-          type="button"
-          className="mt-1 block max-w-full cursor-pointer truncate rounded-sm text-left text-xs text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
-          onClick={onSelectSession}
-          title={`Show only ${sessionLabel}`}
-        >
-          {sessionLabel}
-        </button>
+        <HoverCard content={`Show only ${sessionLabel}`}>
+          <button
+            type="button"
+            className="mt-1 block max-w-full cursor-pointer truncate rounded-sm text-left text-xs text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+            onClick={onSelectSession}
+          >
+            {sessionLabel}
+          </button>
+        </HoverCard>
       )}
       {stats.some(([, value]) => value !== undefined) && (
         <dl className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums">

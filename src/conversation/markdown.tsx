@@ -1,12 +1,18 @@
-import { memo, type ReactNode } from "react";
+import { memo, type ReactNode, useMemo } from "react";
 import ReactMarkdown, {
   type Components,
   defaultUrlTransform,
 } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { HoverCard } from "@/components/ui/hover-card";
 import { useToast } from "@/components/ui/toast";
 import { isWebHref, openWebLink } from "../browser/web-links";
 import { isFileHref, openFileLink } from "../workspace/files/file-links";
+import { LocalImage } from "./image-viewer";
+import type { MentionContext } from "./mention-editor";
+import { maskMentions, remarkUserText } from "./mention-markdown";
+import { MentionChip } from "./mention-text";
+import { isLocalImage } from "./transcript-images";
 
 function Link({
   href,
@@ -18,49 +24,59 @@ function Link({
   const toast = useToast();
   if (isFileHref(href))
     return (
-      <a
-        href={href}
-        title={`Open ${href} in Files`}
-        className="text-primary underline underline-offset-2 hover:text-primary/80"
-        onClick={(event) => {
-          event.preventDefault();
-          const error = openFileLink(href);
-          if (error) toast.show({ id: "open-file-link", message: error });
-        }}
-      >
-        {children}
-      </a>
+      <HoverCard content={`Open ${href} in Files`}>
+        <a
+          href={href}
+          className="text-primary underline underline-offset-2 hover:text-primary/80"
+          onClick={(event) => {
+            event.preventDefault();
+            const error = openFileLink(href);
+            if (error)
+              toast.show({
+                id: "open-file-link",
+                tone: "error",
+                message: error,
+              });
+          }}
+        >
+          {children}
+        </a>
+      </HoverCard>
     );
   // The webview must never navigate away, so web links open in the Browser tab after a confirmation.
   if (!isWebHref(href))
     return (
-      <span className="text-primary/80" title={href}>
-        {children}
-      </span>
+      <HoverCard content={children === href ? undefined : href}>
+        <span className="text-primary/80">{children}</span>
+      </HoverCard>
     );
   return (
-    <a
-      href={href}
-      title={href}
-      className="text-primary underline underline-offset-2 hover:text-primary/80"
-      onClick={(event) => {
-        event.preventDefault();
-        openWebLink(href);
-      }}
-    >
-      {children}
-    </a>
+    <HoverCard content={children === href ? undefined : href}>
+      <a
+        href={href}
+        className="text-primary underline underline-offset-2 hover:text-primary/80"
+        onClick={(event) => {
+          event.preventDefault();
+          openWebLink(href);
+        }}
+      >
+        {children}
+      </a>
+    </HoverCard>
   );
 }
 
 const components: Components = {
   a: ({ href, children }) => <Link href={href}>{children}</Link>,
-  // Remote images are blocked by the app's content policy, so show them as links.
-  img: ({ src, alt }) => (
-    <Link href={typeof src === "string" ? src : undefined}>
-      {alt || "Image"}
-    </Link>
-  ),
+  // Local screenshots show inline. Remote images are blocked by the app's content policy, so show them as links.
+  img: ({ src, alt }) =>
+    typeof src === "string" && isLocalImage(src) ? (
+      <LocalImage src={src} alt={alt ?? ""} />
+    ) : (
+      <Link href={typeof src === "string" ? src : undefined}>
+        {alt || "Image"}
+      </Link>
+    ),
   h1: ({ children }) => (
     <h3 className="mt-4 mb-2 text-base font-semibold first:mt-0">{children}</h3>
   ),
@@ -152,22 +168,44 @@ const plugins = [remarkGfm];
 const urlTransform = (url: string) =>
   isFileHref(url) ? url : defaultUrlTransform(url);
 
-/** Agent-written Markdown. Raw HTML is never rendered. */
+/** Markdown from the agent, or from the user when `mentions` is set: then
+ * line breaks are kept and mentions show as chips. Raw HTML is never rendered. */
 export const Markdown = memo(function Markdown({
   text,
   className = "text-sm leading-6",
+  mentions,
 }: {
   text: string;
   className?: string;
+  mentions?: MentionContext | undefined;
 }) {
+  const options = useMemo(() => {
+    if (!mentions) return { source: text, plugins, components };
+    // Mentions are found before Markdown runs, so they always win over Markdown syntax.
+    const { masked, chips } = maskMentions(text, mentions);
+    const span: Components["span"] = ({ node, children }) => {
+      const index = node?.properties?.dataMention;
+      const chip = typeof index === "string" ? chips[Number(index)] : undefined;
+      return chip ? (
+        <MentionChip chip={chip} context={mentions} />
+      ) : (
+        <span>{children}</span>
+      );
+    };
+    return {
+      source: masked,
+      plugins: [...plugins, remarkUserText(chips)],
+      components: { ...components, span },
+    };
+  }, [text, mentions]);
   return (
     <div dir="auto" className={`min-w-0 wrap-anywhere ${className}`}>
       <ReactMarkdown
-        remarkPlugins={plugins}
-        components={components}
+        remarkPlugins={options.plugins}
+        components={options.components}
         urlTransform={urlTransform}
       >
-        {text}
+        {options.source}
       </ReactMarkdown>
     </div>
   );

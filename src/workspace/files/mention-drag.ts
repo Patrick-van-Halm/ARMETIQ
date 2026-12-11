@@ -1,6 +1,8 @@
 /** Bridges in-app drags (file explorer) to the composer without HTML5 drag and drop,
  * which Tauri's native file-drop handler disables inside the webview on Windows. */
 
+import { formatPathMention } from "../../conversation/mention-editor";
+
 type Point = { x: number; y: number };
 
 class MentionDragEvent extends Event {
@@ -20,10 +22,17 @@ class MentionDropEvent extends Event {
 
 const bus = new EventTarget();
 
-/** Mention token for a workspace-relative path; folders end with a slash. */
-export function mentionToken(path: string, dir: boolean) {
-  const target = dir ? `${path}/` : path;
-  return `@${/\s|"/.test(target) ? JSON.stringify(target) : target}`;
+/** Mention token for a workspace-relative path; folders end with a slash.
+ * File lines append `:12` or `:12-20`. */
+export function mentionToken(
+  path: string,
+  dir: boolean,
+  lines?: { start: number; end: number },
+) {
+  let target = dir ? `${path}/` : path;
+  if (lines && !dir)
+    target += `:${lines.start}${lines.end > lines.start ? `-${lines.end}` : ""}`;
+  return formatPathMention(target);
 }
 
 /** Reports the pointer during a drag, or null when it ends. */

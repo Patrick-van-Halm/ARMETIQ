@@ -38,6 +38,24 @@ async function changeFiles(edits, { backend, cwd, apply, heading, signal }) {
   return [describePlan(plan, `${heading} applied`), note].filter(Boolean).join("\n");
 }
 
+function labelActions(actions) {
+  const counts = new Map();
+  for (const { title } of actions) counts.set(title, (counts.get(title) ?? 0) + 1);
+  const reserved = new Set(counts.keys());
+  const ordinals = new Map();
+  return actions.map((action) => {
+    if (counts.get(action.title) === 1) return action;
+    let index = ordinals.get(action.title) ?? 0;
+    let title;
+    do {
+      title = `${action.title} [${++index}]`;
+    } while (reserved.has(title));
+    ordinals.set(action.title, index);
+    reserved.add(title);
+    return { ...action, title };
+  });
+}
+
 function chooseAction(actions, title, path) {
   const exact = actions.filter((action) => action.title === title);
   const loose = exact.length ? exact : actions.filter((action) => action.title.toLowerCase().includes(title.toLowerCase()));
@@ -78,7 +96,7 @@ export async function runCodeAction({ action, symbol, path, newName, title, appl
     const { edits } = await backend.rename(newName.trim());
     return changeFiles(edits, { backend, cwd, apply, heading: `Rename ${symbol} to ${newName.trim()}`, signal });
   }
-  const actions = await backend.codeActions();
+  const actions = labelActions(await backend.codeActions());
   if (action === "fixes") {
     if (!actions.length) return `No quick fixes or source actions for ${path}.`;
     const rows = actions.map(({ title: name, kind }) => `- ${name} (${kind === "command" ? "editor command; ARMETIQ cannot apply it" : kind})`);

@@ -1,6 +1,7 @@
-import { ArrowUp, ChevronRight, Folder, House } from "lucide-react";
+import { ArrowUp, ChevronRight, Folder, FolderPlus, House } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
+import { ExtendingText } from "@/components/ui/extending-text";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "../../components/ui/button";
@@ -14,6 +15,7 @@ export function RemoteFolderResults({
   filter,
   onFilterChange,
   browse,
+  createFolder,
 }: {
   folders: Folders;
   focus: boolean;
@@ -21,8 +23,17 @@ export function RemoteFolderResults({
   filter: string;
   onFilterChange: (filter: string) => void;
   browse: (path: string) => Promise<void>;
+  createFolder: (parent: string, name: string) => Promise<void>;
 }) {
   const [showHidden, setShowHidden] = useState(false);
+  const [naming, setNaming] = useState<Folders | null>(null);
+  const [name, setName] = useState("");
+  const nameInput = useRef<HTMLInputElement>(null);
+  const newFolderButton = useRef<HTMLButtonElement>(null);
+  const namingCurrentFolder = naming === folders;
+  const folderName = name.trim();
+  const invalidName =
+    /[\\/]/.test(folderName) || folderName === "." || folderName === "..";
   const results = useRef<HTMLElement>(null);
   const visibleFolders = folders.directories.filter(
     (name) =>
@@ -32,6 +43,21 @@ export function RemoteFolderResults({
   useEffect(() => {
     if (focus && folders.path) results.current?.focus();
   }, [folders, focus]);
+
+  useEffect(() => {
+    if (namingCurrentFolder) nameInput.current?.focus();
+  }, [namingCurrentFolder]);
+
+  function cancelCreate() {
+    setNaming(null);
+    newFolderButton.current?.focus();
+  }
+
+  function create() {
+    if (!pending && folderName && !invalidName) {
+      void createFolder(folders.path, folderName);
+    }
+  }
 
   return (
     <section
@@ -62,6 +88,23 @@ export function RemoteFolderResults({
         >
           <House aria-hidden="true" /> Home
         </Button>
+        <Button
+          ref={newFolderButton}
+          size="sm"
+          variant="ghost"
+          disabled={pending}
+          aria-expanded={namingCurrentFolder}
+          onClick={() => {
+            if (namingCurrentFolder) {
+              cancelCreate();
+            } else {
+              setName("");
+              setNaming(folders);
+            }
+          }}
+        >
+          <FolderPlus aria-hidden="true" /> New folder
+        </Button>
         <div className="ml-auto flex items-center gap-2 px-2">
           <Checkbox
             id="remote-show-hidden"
@@ -76,6 +119,57 @@ export function RemoteFolderResults({
           </Label>
         </div>
       </div>
+      {namingCurrentFolder && (
+        <div className="space-y-1">
+          <Label htmlFor="remote-new-folder-name">Folder name</Label>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              ref={nameInput}
+              id="remote-new-folder-name"
+              className="min-w-32 flex-1"
+              autoComplete="off"
+              aria-invalid={invalidName}
+              aria-describedby={
+                invalidName ? "remote-folder-name-error" : undefined
+              }
+              readOnly={pending}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  create();
+                }
+              }}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={pending || !folderName || invalidName}
+              onClick={create}
+            >
+              Create folder
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={pending}
+              onClick={cancelCreate}
+            >
+              Cancel
+            </Button>
+          </div>
+          {invalidName && (
+            <p
+              id="remote-folder-name-error"
+              className="text-xs text-destructive"
+            >
+              Use a single folder name, without slashes, other than . or ..
+            </p>
+          )}
+        </div>
+      )}
       <Input
         type="search"
         aria-label="Filter folders"
@@ -93,7 +187,6 @@ export function RemoteFolderResults({
               <Button
                 size="sm"
                 variant="ghost"
-                title={name}
                 className="w-full justify-start rounded-none text-left"
                 disabled={pending}
                 onClick={() =>
@@ -101,7 +194,7 @@ export function RemoteFolderResults({
                 }
               >
                 <Folder aria-hidden="true" className="text-primary" />
-                <span className="min-w-0 flex-1 truncate">{name}</span>
+                <ExtendingText className="min-w-0 flex-1">{name}</ExtendingText>
                 <ChevronRight
                   aria-hidden="true"
                   className="text-muted-foreground"

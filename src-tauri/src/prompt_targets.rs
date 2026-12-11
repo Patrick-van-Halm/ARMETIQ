@@ -106,8 +106,61 @@ pub async fn find_workspace_paths(
     process_id: String,
     query: String,
 ) -> Result<Vec<String>, String> {
-    let root = host.lock()?.session(&session_id, &process_id)?.root.clone();
-    run_blocking(move || workspace::find_paths(&root, &query)).await
+    let (root, stack) = {
+        let mut state = host.lock()?;
+        let root = {
+            let session = state.session(&session_id, &process_id)?;
+            if session.one_off {
+                return Ok(Vec::new());
+            }
+            session.root.clone()
+        };
+        (root, state.workspace().ok().cloned())
+    };
+    run_blocking(move || {
+        let Some(workspace) = stack.filter(|workspace| workspace.stack_name.is_some()) else {
+            return workspace::find_paths(&root, &query);
+        };
+        let mut matches = Vec::new();
+        for (label, member_root) in crate::stack::member_roots(&workspace)? {
+            let member_query = query.strip_prefix(&format!("{label}/")).unwrap_or_else(|| {
+                if label.starts_with(&query) {
+                    ""
+                } else {
+                    &query
+                }
+            });
+            let query_lower = query.to_lowercase();
+            let label_lower = label.to_lowercase();
+            if query_lower.is_empty()
+                || label_lower.starts_with(&query_lower)
+                || label_lower.contains(&query_lower)
+            {
+                let rank = if query_lower.is_empty() || label_lower.starts_with(&query_lower) {
+                    0
+                } else {
+                    1
+                };
+                matches.push((rank, format!("{label}/")));
+            }
+            for path in workspace::find_paths(&member_root, member_query)? {
+                let full = format!("{label}/{path}");
+                let lower = full.to_lowercase();
+                let rank = if query_lower.is_empty() || lower.starts_with(&query_lower) {
+                    0
+                } else if lower.contains(&query_lower) {
+                    1
+                } else {
+                    continue;
+                };
+                matches.push((rank, full));
+            }
+        }
+        matches.sort_unstable();
+        matches.dedup();
+        Ok(matches.into_iter().take(12).map(|(_, path)| path).collect())
+    })
+    .await
 }
 
 #[derive(Clone, Deserialize, Serialize)]

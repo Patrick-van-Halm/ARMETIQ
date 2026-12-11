@@ -65,16 +65,29 @@ pub(crate) fn checkout_key(root: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn worktrees_directory(data: &Path, workspace: &Workspace) -> Result<PathBuf, String> {
+    let key = checkout_key(&workspace.main_root)?;
     if crate::remote_server::ssh_location(&workspace.main_root).is_some() {
-        let key = checkout_key(&workspace.main_root)?;
         return crate::remote_server::ssh_worktrees::worktrees_directory(
             &workspace.main_root,
             &key,
         );
     }
-    Ok(data
-        .join("worktrees")
-        .join(checkout_key(&workspace.main_root)?))
+    if let Some((distro, _)) = crate::remote_server::wsl_location(&workspace.main_root) {
+        let output = crate::remote_folders::wsl_command(&distro)?
+            .args(["sh", "-c", "printf %s \"$HOME\""])
+            .output()
+            .map_err(|error| format!("Could not find the WSL home folder: {error}"))?;
+        let home = std::str::from_utf8(&output.stdout)
+            .ok()
+            .filter(|home| output.status.success() && home.starts_with('/'))
+            .ok_or("Could not find the WSL home folder.")?;
+        let home = home.trim_start_matches('/').replace('/', "\\");
+        return Ok(PathBuf::from(format!(r"\\wsl.localhost\{distro}\{home}"))
+            .join(".armetiq-server")
+            .join("worktrees")
+            .join(key));
+    }
+    Ok(data.join("worktrees").join(key))
 }
 
 pub(crate) fn workspace_sessions(app_data: &Path, root: &Path) -> Result<PathBuf, String> {
@@ -186,16 +199,18 @@ pub(crate) fn prune_unused_sessions(dir: &Path, running: impl Fn(&Path) -> bool)
 }
 
 pub(crate) fn discard_empty_session_dir(dir: &Path) -> io::Result<bool> {
-    let mut speed = None;
+    let mut preferences = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        // Fresh sessions can inherit a speed preference before the first prompt.
-        if entry.file_name() != "model-speed.json" || !entry.file_type()?.is_file() {
+        let name = entry.file_name();
+        if (name != "model-speed.json" && name != crate::model_settings::agents::SESSION_FILE)
+            || !entry.file_type()?.is_file()
+        {
             return Ok(false);
         }
-        speed = Some(entry.path());
+        preferences.push(entry.path());
     }
-    if let Some(path) = speed {
+    for path in preferences {
         fs::remove_file(path)?;
     }
     // Do not recurse: a new history file must make removal fail safely.
@@ -212,6 +227,7 @@ fn discarding_empty_session_keeps_history_and_removes_unused_storage() {
     for dir in [&unused, &used] {
         fs::create_dir(dir).unwrap();
         fs::write(dir.join("model-speed.json"), "{}").unwrap();
+        fs::write(dir.join("agent-profile.json"), "{}").unwrap();
     }
     let log = used.join("history.jsonl");
     fs::write(&log, "existing chat").unwrap();
@@ -221,6 +237,7 @@ fn discarding_empty_session_keeps_history_and_removes_unused_storage() {
     assert!(!discard_empty_session_dir(&used).unwrap());
     assert_eq!(fs::read_to_string(log).unwrap(), "existing chat");
     assert!(used.join("model-speed.json").exists());
+    assert!(used.join("agent-profile.json").exists());
 }
 
 pub(crate) fn session_is_archived(dir: &Path) -> Result<bool, String> {

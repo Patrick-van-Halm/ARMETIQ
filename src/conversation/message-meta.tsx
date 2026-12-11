@@ -1,3 +1,4 @@
+import { HoverCard } from "../components/ui/hover-card";
 import type { TimelineItem } from "../engine/pi-events";
 import {
   agentTime,
@@ -17,12 +18,14 @@ export function AgentTimeTotal({
 }) {
   const total = agentTime(items, useRunClock(running));
   return total < 1000 ? null : (
-    <span
-      className="px-1 text-muted-foreground text-xs tabular-nums"
-      title="Total time the agent spent on replies in this session"
+    <HoverCard
+      content="Total time the agent spent on replies in this session"
+      side="top"
     >
-      {formatDuration(total)} agent time
-    </span>
+      <span className="px-1 text-muted-foreground text-xs tabular-nums">
+        {formatDuration(total)} agent time
+      </span>
+    </HoverCard>
   );
 }
 
@@ -54,22 +57,21 @@ export function MessageMeta({
       className={`flex flex-wrap items-center gap-x-1.5 text-[0.7rem] text-muted-foreground tabular-nums [&>*+*]:before:mr-1.5 [&>*+*]:before:content-['·'] ${className}`}
     >
       {sentAt !== undefined && (
-        <time
-          dateTime={new Date(sentAt).toISOString()}
-          title={new Date(sentAt).toLocaleString()}
-        >
-          {formatSentAt(sentAt)}
-        </time>
+        <HoverCard content={new Date(sentAt).toLocaleString()}>
+          <time dateTime={new Date(sentAt).toISOString()}>
+            {formatSentAt(sentAt)}
+          </time>
+        </HoverCard>
       )}
       {hasTokens && (
-        <span title="Estimated from the visible text">
-          {formatTokens(tokens)}
-        </span>
+        <HoverCard content="Estimated from the visible text">
+          <span>{formatTokens(tokens)}</span>
+        </HoverCard>
       )}
       {hasDuration && (
-        <span title="Agent time from your message to the reply's last activity">
-          {formatDuration(durationMs)}
-        </span>
+        <HoverCard content="Agent time from your message to the reply's last activity">
+          <span>{formatDuration(durationMs)}</span>
+        </HoverCard>
       )}
     </p>
   );

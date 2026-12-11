@@ -46,7 +46,7 @@ export function SpeedControl({
     <OptionSelect
       id={id}
       label={id ? undefined : label}
-      title={pricingNote}
+      hoverNote={pricingNote}
       value={known ? value : "default"}
       options={options}
       disabled={disabled}

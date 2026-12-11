@@ -1,6 +1,8 @@
 // Codemode prints a returned value as compact JSON, so file text arrives with every newline and quote
 // escaped, inside Promise.allSettled records and bash result objects. A completed script's output is
 // rewritten as plain text with one header per item; short structured values stay compact JSON.
+import { redactTranscriptText, redactTranscriptValue } from "./transcript-redaction.js";
+
 const completed = /^Script completed\nWall time [\d.]+ seconds\nOutput:\n\n?/;
 
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -63,7 +65,7 @@ export function plainCodemodeResult(text) {
   try {
     value = JSON.parse(body);
   } catch {
-    return body;
+    return redactTranscriptText(body);
   }
-  return render(unwrap(value));
+  return render(unwrap(redactTranscriptValue(value)));
 }

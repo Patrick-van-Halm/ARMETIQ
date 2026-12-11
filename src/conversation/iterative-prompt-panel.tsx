@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 import { OptionSelect } from "../components/option-select";
 import { Button } from "../components/ui/button";
 import { Label } from "../components/ui/label";
+import { RevealLabel } from "../components/ui/reveal-label";
 import { Textarea } from "../components/ui/textarea";
 import { firstLoopStep, type LoopPlan } from "../engine/iterative-prompt";
 
@@ -94,10 +95,14 @@ export function IterativePromptPanel({
           variant="ghost"
           aria-label="Close loop editor"
           aria-keyshortcuts="Escape"
-          title="Close (Esc)"
+          className="group/reveal relative hover:z-10 focus-visible:z-10"
           onClick={onClose}
         >
-          <X aria-hidden="true" />
+          <RevealLabel className="pr-9">
+            Close
+            <span className="font-normal text-muted-foreground">Esc</span>
+          </RevealLabel>
+          <X aria-hidden="true" className="relative" />
         </Button>
       </div>
       {prompts.length ? (
@@ -137,31 +142,31 @@ export function IterativePromptPanel({
                   size="icon-sm"
                   variant="ghost"
                   aria-label={`Move prompt ${index + 1} up`}
-                  title="Move up"
                   aria-disabled={index === 0}
-                  className="aria-disabled:opacity-50"
+                  className="aria-disabled:opacity-50 group/reveal relative hover:z-10 focus-visible:z-10"
                   onClick={() => move(index, -1)}
                 >
-                  <ChevronUp aria-hidden="true" />
+                  <RevealLabel className="pr-9">Move up</RevealLabel>
+                  <ChevronUp aria-hidden="true" className="relative" />
                 </Button>
                 <Button
                   type="button"
                   size="icon-sm"
                   variant="ghost"
                   aria-label={`Move prompt ${index + 1} down`}
-                  title="Move down"
                   aria-disabled={index === prompts.length - 1}
-                  className="aria-disabled:opacity-50"
+                  className="aria-disabled:opacity-50 group/reveal relative hover:z-10 focus-visible:z-10"
                   onClick={() => move(index, 1)}
                 >
-                  <ChevronDown aria-hidden="true" />
+                  <RevealLabel className="pr-9">Move down</RevealLabel>
+                  <ChevronDown aria-hidden="true" className="relative" />
                 </Button>
                 <Button
                   type="button"
                   size="icon-sm"
                   variant="ghost"
                   aria-label={`Remove prompt ${index + 1}`}
-                  title="Remove prompt"
+                  className="group/reveal relative hover:z-10 focus-visible:z-10"
                   onClick={() =>
                     onChange({
                       ...plan,
@@ -169,7 +174,8 @@ export function IterativePromptPanel({
                     })
                   }
                 >
-                  <X aria-hidden="true" />
+                  <RevealLabel className="pr-9">Remove prompt</RevealLabel>
+                  <X aria-hidden="true" className="relative" />
                 </Button>
               </div>
             </li>

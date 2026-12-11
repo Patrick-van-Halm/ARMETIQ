@@ -7,8 +7,9 @@ use std::{
 use serde::Serialize;
 use tauri::State;
 
-use crate::{Host, run_blocking};
+use crate::{Host, run_blocking, workspace::Workspace};
 
+mod git_changes;
 mod mutations;
 
 const PREVIEW_LIMIT: u64 = 512 * 1024;
@@ -17,6 +18,9 @@ const PREVIEW_LIMIT: u64 = 512 * 1024;
 pub struct Entry {
     name: String,
     dir: bool,
+    /// A stack repository shown as a top-level folder.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    project: bool,
 }
 
 #[derive(Serialize)]
@@ -25,6 +29,8 @@ pub struct FilePreview {
     text: Option<String>,
     size: u64,
     truncated: bool,
+    /// The whole file is valid UTF-8 text at a path that supports saving.
+    editable: bool,
 }
 
 /// Resolves a workspace-relative path and refuses anything outside the root.
@@ -53,7 +59,11 @@ fn list(root: &Path, relative: &str) -> Result<Vec<Entry>, String> {
     let mut entries: Vec<Entry> = if crate::remote_server::ssh_location(root).is_some() {
         crate::remote_server::ssh_list_dir(root, relative)?
             .into_iter()
-            .map(|(name, dir)| Entry { name, dir })
+            .map(|(name, dir)| Entry {
+                name,
+                dir,
+                project: false,
+            })
             .collect()
     } else {
         local_entries(&resolve(root, relative)?)?
@@ -75,6 +85,7 @@ fn local_entries(dir: &Path) -> Result<Vec<Entry>, String> {
             (name != ".git").then(|| Entry {
                 dir: entry.path().is_dir(),
                 name,
+                project: false,
             })
         })
         .collect();
@@ -82,70 +93,208 @@ fn local_entries(dir: &Path) -> Result<Vec<Entry>, String> {
 }
 
 fn preview(root: &Path, relative: &str) -> Result<FilePreview, String> {
+    let (bytes, size) = read_prefix(root, relative, PREVIEW_LIMIT)?;
+    let mut preview = text_preview(bytes, size);
+    preview.editable = preview.editable && mutations::save_target(root, relative).is_ok();
+    Ok(preview)
+}
+
+fn read_prefix(root: &Path, relative: &str, limit: u64) -> Result<(Vec<u8>, u64), String> {
     if crate::remote_server::ssh_location(root).is_some() {
-        let (bytes, size) = crate::remote_server::ssh_read_file(root, relative, PREVIEW_LIMIT)?
-            .ok_or("This file no longer exists.")?;
-        return Ok(text_preview(bytes, size));
+        return crate::remote_server::ssh_read_file(root, relative, limit)?
+            .ok_or_else(|| "This file no longer exists.".into());
     }
     let path = resolve(root, relative)?;
-    let file = fs::File::open(&path).map_err(|err| format!("Could not open this file: {err}"))?;
-    let size = file
-        .metadata()
-        .map_err(|err| format!("Could not read this file: {err}"))?
-        .len();
+    let (file, size) = open_regular_file(&path)?;
     let mut bytes = Vec::new();
-    file.take(PREVIEW_LIMIT)
+    file.take(limit)
         .read_to_end(&mut bytes)
         .map_err(|err| format!("Could not read this file: {err}"))?;
-    Ok(text_preview(bytes, size))
+    Ok((bytes, size))
+}
+
+fn open_regular_file(path: &Path) -> Result<(fs::File, u64), String> {
+    let metadata_error = |err| format!("Could not read this file: {err}");
+    let not_file = "Only regular files can be opened.";
+    if !fs::metadata(path).map_err(metadata_error)?.is_file() {
+        return Err(not_file.into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|err| format!("Could not open this file: {err}"))?;
+    let metadata = file.metadata().map_err(metadata_error)?;
+    if !metadata.is_file() {
+        return Err(not_file.into());
+    }
+    Ok((file, metadata.len()))
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8192)].contains(&0)
 }
 
 fn text_preview(bytes: Vec<u8>, size: u64) -> FilePreview {
-    let binary = bytes.iter().take(8192).any(|byte| *byte == 0);
+    let binary = is_binary(&bytes);
+    let truncated = size > PREVIEW_LIMIT;
     FilePreview {
+        editable: !binary && !truncated && std::str::from_utf8(&bytes).is_ok(),
         text: (!binary).then(|| String::from_utf8_lossy(&bytes).into_owned()),
         size,
-        truncated: size > PREVIEW_LIMIT,
+        truncated,
     }
 }
 
-fn session_root(host: &Host, session_id: &str, process_id: &str) -> Result<PathBuf, String> {
-    Ok(host.lock()?.session(session_id, process_id)?.root.clone())
+fn selected(host: &Host, expected: &Path) -> Result<Workspace, String> {
+    let state = host.lock()?;
+    let workspace = state.workspace()?;
+    if workspace.root != expected {
+        return Err("The selected workspace has changed.".into());
+    }
+    Ok(workspace.clone())
+}
+
+/// The folder holding a workspace-relative path and the path inside it.
+/// A stack shows each repository as a top-level folder named by its label.
+fn locate(workspace: &Workspace, path: &str) -> Result<(PathBuf, String), String> {
+    if workspace.stack_name.is_none() {
+        return Ok((workspace.root.clone(), path.to_owned()));
+    }
+    if path.is_empty() {
+        return Err("Choose a project in the stack first.".into());
+    }
+    let (name, rest) = path.split_once('/').unwrap_or((path, ""));
+    crate::stack::member_roots(workspace)?
+        .into_iter()
+        .find(|(label, _)| label == name)
+        .map(|(_, root)| (root, rest.to_owned()))
+        .ok_or_else(|| "This project is no longer in the stack.".into())
+}
+
+fn list_in(workspace: &Workspace, path: &str) -> Result<Vec<Entry>, String> {
+    if workspace.stack_name.is_some() && path.is_empty() {
+        return Ok(crate::stack::member_roots(workspace)?
+            .into_iter()
+            .map(|(name, _)| Entry {
+                name,
+                dir: true,
+                project: true,
+            })
+            .collect());
+    }
+    let (root, rest) = locate(workspace, path)?;
+    list(&root, &rest)
+}
+
+fn changes_in(workspace: &Workspace) -> Result<Vec<git_changes::FileDiff>, String> {
+    if workspace.stack_name.is_none() {
+        return git_changes::changes(&workspace.root);
+    }
+    let mut all = Vec::new();
+    for (label, root) in crate::stack::member_roots(workspace)? {
+        for mut file in git_changes::changes(&root)? {
+            file.path = format!("{label}/{}", file.path);
+            all.push(file);
+        }
+    }
+    Ok(all)
+}
+
+fn mutate_in(
+    workspace: &Workspace,
+    path: &str,
+    action: &str,
+    destination: Option<&str>,
+) -> Result<(), String> {
+    let (root, rest) = locate(workspace, path)?;
+    // Copy and move take a destination folder, which must be in the same repository.
+    let destination = match (action, destination) {
+        ("copy" | "move", Some(folder)) => {
+            let (target, inside) = locate(workspace, folder)
+                .map_err(|_| "Files can only be moved or copied within one project.")?;
+            if target != root {
+                return Err("Files can only be moved or copied within one project.".into());
+            }
+            Some(inside)
+        }
+        (_, other) => other.map(str::to_owned),
+    };
+    mutations::mutate(&root, &rest, action, destination.as_deref())
 }
 
 #[tauri::command]
 pub async fn list_workspace_dir(
     host: State<'_, Host>,
-    session_id: String,
-    process_id: String,
+    workspace_root: PathBuf,
     path: String,
 ) -> Result<Vec<Entry>, String> {
-    let root = session_root(&host, &session_id, &process_id)?;
-    run_blocking(move || list(&root, &path)).await
+    let host = host.inner().clone();
+    run_blocking(move || list_in(&selected(&host, &workspace_root)?, &path)).await
 }
 
 #[tauri::command]
 pub async fn read_workspace_file(
     host: State<'_, Host>,
-    session_id: String,
-    process_id: String,
+    workspace_root: PathBuf,
     path: String,
 ) -> Result<FilePreview, String> {
-    let root = session_root(&host, &session_id, &process_id)?;
-    run_blocking(move || preview(&root, &path)).await
+    let host = host.inner().clone();
+    run_blocking(move || {
+        let (root, rest) = locate(&selected(&host, &workspace_root)?, &path)?;
+        preview(&root, &rest)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn workspace_git_changes(
+    host: State<'_, Host>,
+    workspace_root: PathBuf,
+) -> Result<Vec<git_changes::FileDiff>, String> {
+    let host = host.inner().clone();
+    run_blocking(move || changes_in(&selected(&host, &workspace_root)?)).await
 }
 
 #[tauri::command]
 pub async fn mutate_workspace_entry(
     host: State<'_, Host>,
-    session_id: String,
-    process_id: String,
+    workspace_root: PathBuf,
     path: String,
     action: String,
     destination: Option<String>,
 ) -> Result<(), String> {
-    let root = session_root(&host, &session_id, &process_id)?;
-    run_blocking(move || mutations::mutate(&root, &path, &action, destination.as_deref())).await
+    let host = host.inner().clone();
+    run_blocking(move || {
+        mutate_in(
+            &selected(&host, &workspace_root)?,
+            &path,
+            &action,
+            destination.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn write_workspace_file(
+    host: State<'_, Host>,
+    workspace_root: PathBuf,
+    path: String,
+    text: String,
+    base: Option<String>,
+) -> Result<(), String> {
+    let host = host.inner().clone();
+    run_blocking(move || {
+        let (root, rest) = locate(&selected(&host, &workspace_root)?, &path)?;
+        mutations::write_file(&root, &rest, &text, base.as_deref())
+    })
+    .await
 }
 
 #[test]
@@ -168,6 +317,7 @@ fn paths_stay_inside_the_workspace() {
         Some("hello")
     );
     assert!(preview(fixture.path(), "bin.dat").unwrap().text.is_none());
+    assert!(preview(fixture.path(), "src").is_err());
     assert!(list(fixture.path(), "..").is_err());
     assert!(list(fixture.path(), "src/../..").is_err());
 }

@@ -21,7 +21,12 @@ function linkBases(root: string): string[] {
   const linux =
     /^\/\/(\?\/UNC\/)?(wsl\.localhost|wsl\$)\/[^/]+(\/.*)?$/i.exec(base)?.[3] ??
     /^\/\/\?\/armetiq-ssh\/[^/]+(\/.*)?$/.exec(base)?.[1];
-  return linux === undefined ? [base] : [base, linux];
+  // Links never carry the Windows verbatim prefix (\\?\C:\ or \\?\UNC\) that stored roots may have.
+  const plain = base
+    .replace(/^\/\/\?\/(?=[a-z]:)/i, "")
+    .replace(/^\/\/\?\/UNC\//i, "//");
+  const bases = plain === base ? [base] : [base, plain];
+  return linux === undefined ? bases : [...bases, linux];
 }
 
 function relativeTo(path: string, base: string): string | null {
@@ -32,19 +37,29 @@ function relativeTo(path: string, base: string): string | null {
 }
 
 /** Maps a file link to a path relative to the workspace root, or null when it is outside. */
-function toWorkspacePath(href: string, root: string): string | null {
-  let path = href;
-  try {
-    path = decodeURI(path);
-  } catch {
-    // Keep the raw href when it is not valid percent-encoding.
+export function toWorkspacePath(href: string, root: string): string | null {
+  // Strip URL fragments and line/column suffixes before decoding filename characters.
+  let path = href.replace(/#.*$/, "");
+  if (/^file:/i.test(href)) {
+    try {
+      const url = new URL(href);
+      path = `${url.host ? `//${url.host}` : ""}${url.pathname}`
+        .replace(/(:\d+){1,2}$/, "")
+        .split("/")
+        .map((segment) => decodeURIComponent(segment))
+        .join("/");
+    } catch {
+      return null;
+    }
+  } else {
+    try {
+      path = decodeURI(path);
+    } catch {
+      // Keep the raw href when it is not valid percent-encoding.
+    }
+    path = path.replace(/(:\d+){1,2}$/, "");
   }
-  path = path
-    .replace(/^file:\/\/(localhost)?/i, "")
-    .replace(/\\/g, "/")
-    .replace(/#.*$/, "")
-    // Line and column suffixes such as file.ts:12:3.
-    .replace(/(:\d+){1,2}$/, "");
+  path = path.replace(/\\/g, "/");
   if (/^\/[a-z]:\//i.test(path)) path = path.slice(1);
   if (/^([a-z]:)?\//i.test(path)) {
     const absolute = path;

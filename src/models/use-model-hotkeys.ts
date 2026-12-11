@@ -21,6 +21,7 @@ function cycleModel(
 // Physical keys keep the brackets working on keyboard layouts that type other characters there.
 export function useModelHotkeys({
   enabled,
+  cyclingEnabled,
   models,
   favorites,
   current,
@@ -30,6 +31,7 @@ export function useModelHotkeys({
   onNoFavorites,
 }: {
   enabled: boolean;
+  cyclingEnabled: boolean;
   models: ModelChoice[];
   favorites: string[];
   current: string;
@@ -53,7 +55,11 @@ export function useModelHotkeys({
       if (!event.repeat) openPicker();
       return;
     }
-    if (event.code !== "BracketRight" && event.code !== "BracketLeft") return;
+    if (
+      !cyclingEnabled ||
+      (event.code !== "BracketRight" && event.code !== "BracketLeft")
+    )
+      return;
     event.preventDefault();
     const ordered = orderModels(models, nameOf);
     const pool = event.shiftKey

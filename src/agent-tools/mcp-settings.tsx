@@ -61,7 +61,6 @@ export function McpSettings() {
           aria-expanded={adding}
           aria-controls={adding ? "mcp-add-server" : undefined}
           disabled={mcp.busy || !mcp.loaded || Boolean(blocked)}
-          title={blocked ?? undefined}
           onClick={() => setAdding(!adding)}
         >
           <Plus aria-hidden="true" /> Add server

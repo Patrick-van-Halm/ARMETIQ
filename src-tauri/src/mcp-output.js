@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { Type } from "typebox";
 import { compactJsonTable, compactPreview, literalPattern, search as findExcerpts } from "./output-excerpts.js";
 import { exposure } from "./tool-exposure.js";
+import { redactTranscriptText } from "./transcript-redaction.js";
 
 const pageSize = 2_000;
 const maxPageSize = 20_000;
@@ -46,6 +47,7 @@ export default function (pi) {
     if (typeof details.fullOutputPath === "string") {
       text = await readFile(details.fullOutputPath, "utf8").catch(() => text);
     }
+    text = redactTranscriptText(text);
     // Resumed conversations retain old IDs, but not their in-memory captures.
     const id = randomUUID();
     const note = `\n[mcp_output id=${id}: search or page without repeating the call.]`;

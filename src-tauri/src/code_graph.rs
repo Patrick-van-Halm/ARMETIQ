@@ -4,8 +4,16 @@ use crate::{
     stack_target::{Runner, Target},
 };
 use serde::Serialize;
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 use tauri::{AppHandle, State};
+
+mod agent;
+mod ecosystems;
+mod npm_dependencies;
+mod registry_dependencies;
+mod relationships;
+
+pub(crate) use agent::dispatch_helper;
 
 const MAX_FILES: usize = 20_000;
 const MAX_HITS: usize = 12_000;
@@ -54,6 +62,10 @@ pub(crate) struct RepoScan {
     path: String,
     files: Vec<String>,
     imports: Vec<ImportHit>,
+    relationships: Vec<relationships::Relationship>,
+    external_packages: Vec<relationships::ExternalPackage>,
+    #[serde(skip)]
+    metadata: relationships::Metadata,
     truncated: bool,
     error: Option<String>,
 }
@@ -62,7 +74,9 @@ fn list_files(runner: &Runner<'_>, path: &str) -> Result<(Vec<String>, bool), St
     let args: Vec<_> = [
         "ls-files",
         "-z",
+        "-t",
         "--cached",
+        "--deleted",
         "--others",
         "--exclude-standard",
         "--",
@@ -80,7 +94,16 @@ fn list_files(runner: &Runner<'_>, path: &str) -> Result<(Vec<String>, bool), St
         ));
     }
     let raw = String::from_utf8_lossy(&output.stdout);
-    let mut paths = raw.split_terminator('\0');
+    let entries = || {
+        raw.split_terminator('\0')
+            .filter_map(|row| row.split_once(' '))
+    };
+    let deleted: HashSet<_> = entries()
+        .filter_map(|(tag, path)| (tag == "R").then_some(path))
+        .collect();
+    let mut paths = entries().filter_map(|(tag, path)| {
+        (matches!(tag, "H" | "?") && !deleted.contains(path)).then_some(path)
+    });
     let files = paths.by_ref().take(MAX_FILES).map(str::to_owned).collect();
     Ok((files, paths.next().is_some()))
 }
@@ -109,7 +132,45 @@ fn parse_imports(output: &[u8]) -> (Vec<ImportHit>, bool) {
     (hits, false)
 }
 
-fn scan_repo(label: String, target: Target, path: String, trust: &Path) -> RepoScan {
+fn check_checkout(runner: &Runner<'_>, path: &str) -> Result<(), String> {
+    let absolute = match runner.target {
+        Target::Local => Path::new(path).is_absolute(),
+        _ => path.starts_with('/'),
+    };
+    if !absolute {
+        return Err("Repository checkout path is not absolute.".into());
+    }
+    if matches!(runner.target, Target::Ssh { .. }) && !runner.trust_dir.is_absolute() {
+        return Err("The session's SSH trust directory is unavailable.".into());
+    }
+    // Do not let Git discover a parent checkout when a configured root is missing or wrong.
+    let output = runner.git(
+        path,
+        &["rev-parse", "--show-prefix", "--is-inside-work-tree"],
+    )?;
+    if output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .eq(["", "true"])
+    {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    Err(if detail.trim().is_empty() {
+        "The session path is not the root of a Git checkout.".into()
+    } else {
+        format!("Could not inspect the Git checkout: {}", detail.trim())
+    })
+}
+
+fn scan_repo(
+    label: String,
+    target: Target,
+    path: String,
+    trust: &Path,
+    stack: bool,
+    metadata_only: bool,
+) -> RepoScan {
     let runner = Runner {
         target: &target,
         trust_dir: trust,
@@ -120,9 +181,16 @@ fn scan_repo(label: String, target: Target, path: String, trust: &Path) -> RepoS
         path,
         files: Vec::new(),
         imports: Vec::new(),
+        relationships: Vec::new(),
+        external_packages: Vec::new(),
+        metadata: relationships::Metadata::default(),
         truncated: false,
         error: None,
     };
+    if metadata_only && let Err(error) = check_checkout(&runner, &scan.path) {
+        scan.error = Some(error);
+        return scan;
+    }
     match list_files(&runner, &scan.path) {
         Ok((files, truncated)) => {
             scan.files = files;
@@ -132,6 +200,11 @@ fn scan_repo(label: String, target: Target, path: String, trust: &Path) -> RepoS
             scan.error = Some(error);
             return scan;
         }
+    }
+    (scan.metadata, scan.external_packages) =
+        relationships::Metadata::read(&runner, &scan.path, &scan.files, stack);
+    if metadata_only {
+        return scan;
     }
     let args: Vec<_> = [
         "grep",
@@ -167,30 +240,103 @@ pub(crate) async fn scan_code_graph(
 ) -> Result<Vec<RepoScan>, String> {
     let workspace = host.lock()?.workspace()?.clone();
     let trust = app_data(&app)?.join("ssh");
-    run_blocking(move || {
-        let repos = api_map::repos(&workspace)?;
-        std::thread::scope(|scope| {
-            let jobs: Vec<_> = repos
-                .into_iter()
-                .map(|(label, target, path)| {
-                    let trust = &trust;
-                    scope.spawn(move || scan_repo(label, target, path, trust))
-                })
-                .collect();
-            jobs.into_iter()
-                .map(|job| {
-                    job.join()
-                        .map_err(|_| "Repository scan stopped unexpectedly.".to_owned())
-                })
-                .collect()
-        })
+    run_blocking(move || scan_repos(api_map::repos(&workspace)?, &trust, false)).await
+}
+
+fn scan_repos(
+    repos: Vec<api_map::Repo>,
+    trust: &Path,
+    metadata_only: bool,
+) -> Result<Vec<RepoScan>, String> {
+    let stack = repos.len() > 1;
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = repos
+            .into_iter()
+            .map(|(label, target, path)| {
+                scope.spawn(move || scan_repo(label, target, path, trust, stack, metadata_only))
+            })
+            .collect();
+        let mut scans = jobs
+            .into_iter()
+            .map(|job| {
+                job.join()
+                    .map_err(|_| "Repository scan stopped unexpectedly.".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        relationships::connect(&mut scans);
+        Ok(scans)
     })
-    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn connects_stack_members_to_submodules_and_packages_checked_out_separately() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = Runner {
+            target: &Target::Local,
+            trust_dir: temp.path(),
+        };
+        let setup = |name: &str, origin: &str| {
+            let root = temp.path().join(name);
+            fs::create_dir(&root).unwrap();
+            let path = root.to_str().unwrap();
+            for args in [&["init", "-q"][..], &["remote", "add", "origin", origin]] {
+                assert!(runner.git(path, args).unwrap().status.success());
+            }
+            root
+        };
+        let parent = setup("app", "https://example.test/team/app.git");
+        let child = setup("shared", "git@example.test:team/shared.git");
+        fs::write(
+            parent.join(".gitmodules"),
+            "[submodule \"dependency\"]\npath = dependencies/@team/shared\nurl = ../shared.git\n",
+        )
+        .unwrap();
+        fs::write(
+            parent.join("package.json"),
+            r#"{"workspaces":["dependencies/**"],"devDependencies":{"alias":"npm:@team/shared@^1"},"dependencies":{"external-example":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            parent.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"external-example":"^1.0.0"}},"node_modules/external-example":{"version":"1.2.3"}}}"#,
+        )
+        .unwrap();
+        fs::write(child.join("package.json"), r#"{"name":"@team/shared"}"#).unwrap();
+        let mut scans = [parent, child].map(|root| {
+            let label = root.file_name().unwrap().to_string_lossy().into_owned();
+            scan_repo(
+                label,
+                Target::Local,
+                root.to_string_lossy().into_owned(),
+                temp.path(),
+                true,
+                false,
+            )
+        });
+        relationships::connect(&mut scans);
+
+        let actual = serde_json::to_value(&scans).unwrap();
+        assert_eq!(
+            actual[0]["relationships"],
+            serde_json::json!([
+                { "repo": 1, "kind": "Submodule" },
+                { "repo": 1, "kind": "Workspace" },
+                { "repo": 1, "kind": "Npm" }
+            ])
+        );
+        assert_eq!(actual[1]["relationships"], serde_json::json!([]));
+        assert_eq!(
+            actual[0]["externalPackages"],
+            serde_json::json!([{
+                "ecosystem": "Npm", "name": "external-example", "version": "1.2.3", "spec": "^1.0.0"
+            }])
+        );
+    }
 
     #[test]
     fn parses_nul_delimited_paths_and_line_numbers() {

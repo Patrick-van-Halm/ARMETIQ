@@ -4,7 +4,7 @@
 
 use super::Prepared;
 use crate::{
-    remote_folders::{program, quote, ssh_stream},
+    remote_folders::{quote, ssh_stream, wsl_command},
     stack_target::Target,
 };
 use serde::{Deserialize, Serialize};
@@ -97,7 +97,7 @@ impl Writer {
     }
 }
 
-/// Windows programs that remote programs may reach, by tunnel key (`vault` or `mcp/<id>`).
+/// Windows programs that remote programs may reach, by tunnel key.
 type Tunnels = Mutex<HashMap<String, Process>>;
 
 pub struct Connection {
@@ -125,10 +125,8 @@ impl Connection {
         match target {
             Target::Local => Err("Choose a WSL or SSH target for the ARMETIQ server.".into()),
             Target::Wsl { distro } => {
-                let mut command = program("wsl.exe")?;
-                command
-                    .args(["--distribution", distro, "--exec"])
-                    .args(argv);
+                let mut command = wsl_command(distro)?;
+                command.args(argv);
                 Self::start(command)
             }
             Target::Ssh {
@@ -436,9 +434,11 @@ fn route(stdout: impl BufRead, routes: &Mutex<Routes>, writer: &Arc<Writer>, tun
                     let _ = events.send(Event::Line(line.to_owned()));
                 }
             } else if let Some(file) = frame.get("f") {
-                if let Some(dir) = routes.mirrors.get(channel) {
-                    // A failed write leaves that file stale; the session keeps running.
-                    let _ = write_mirrored(dir, file);
+                if let Some(dir) = routes.mirrors.get(channel)
+                    && let Err(error) = write_mirrored(dir, file)
+                {
+                    super::relay::mirror_failed(dir, &error);
+                    routes.mirrors.remove(channel);
                 }
             } else if let Some(open) = frame.get("open") {
                 // Register before reading on, so lines that follow the opening reach the tunnel.
@@ -448,6 +448,7 @@ fn route(stdout: impl BufRead, routes: &Mutex<Routes>, writer: &Arc<Writer>, tun
                     (Some("vault"), _) => Some("vault".to_owned()),
                     (Some("mcp"), Some(id)) => Some(format!("mcp/{id}")),
                     (Some("session"), Some(id)) => Some(format!("session/{id}")),
+                    (Some("graph"), Some(id)) => Some(format!("graph/{id}")),
                     _ => None,
                 };
                 let process = key.and_then(|key| tunnels.lock().ok()?.get(&key).cloned());
@@ -491,6 +492,10 @@ fn write_mirrored(dir: &Path, file: &Value) -> Result<(), String> {
     {
         return Err(invalid.into());
     }
+    // Remote files must not replace or recreate a local telemetry sidecar.
+    if crate::session_telemetry::is_telemetry_file(relative) {
+        return Ok(());
+    }
     let offset = file["offset"].as_u64().ok_or(invalid)?;
     let data = STANDARD
         .decode(file["data"].as_str().ok_or(invalid)?)
@@ -502,14 +507,42 @@ fn write_mirrored(dir: &Path, file: &Value) -> Result<(), String> {
     }
     let mut out = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
+        .create(offset == 0)
         .truncate(offset == 0)
         .open(&path)
         .map_err(failed)?;
-    out.set_len(offset)
-        .and_then(|()| out.seek(SeekFrom::Start(offset)))
-        .and_then(|_| out.write_all(&data))
-        .map_err(failed)
+    if out.metadata().map_err(failed)?.len() != offset {
+        return Err("The mirrored session file has missing or out-of-order bytes.".into());
+    }
+    out.seek(SeekFrom::Start(offset)).map_err(failed)?;
+    out.write_all(&data).map_err(failed)
+}
+
+#[cfg(test)]
+#[test]
+fn mirror_cannot_replace_or_recreate_telemetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "history.telemetry.jsonl";
+    let path = dir.path().join(name);
+    let chunk = json!({"path": name, "offset": 0, "data": "YQ=="});
+    std::fs::write(&path, b"local trace").unwrap();
+    write_mirrored(dir.path(), &chunk).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"local trace");
+    std::fs::remove_file(&path).unwrap();
+    write_mirrored(dir.path(), &chunk).unwrap();
+    assert!(!path.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn mirrored_appends_require_the_current_file_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let chunk = |offset| json!({"path": "history", "offset": offset, "data": "YQ=="});
+    write_mirrored(dir.path(), &chunk(0)).unwrap();
+    assert!(write_mirrored(dir.path(), &chunk(2)).is_err());
+    write_mirrored(dir.path(), &chunk(1)).unwrap();
+    assert!(write_mirrored(dir.path(), &chunk(1)).is_err());
+    assert_eq!(std::fs::read(dir.path().join("history")).unwrap(), b"aa");
 }
 
 #[cfg(all(test, windows))]

@@ -79,14 +79,18 @@ export async function lspCodeActions(project, document, file, signal) {
     ...diagnostics.slice(0, maxDiagnosticRequests).map((diagnostic) => ({ range: diagnostic.range, context: { diagnostics: [diagnostic] } })),
     { range: whole, context: { diagnostics: [], only: ["source.organizeImports", "source.fixAll"] } },
   ];
-  const found = new Map();
+  const found = [];
+  const seen = new Set();
   for (const params of requests) {
     signal?.throwIfAborted();
     const actions = await project.client.request("textDocument/codeAction", { textDocument: { uri: document.uri }, ...params }, signal).catch(() => []);
     for (const action of actions ?? []) {
-      if (!action?.title || found.has(action.title)) continue;
+      if (!action?.title) continue;
+      const key = JSON.stringify(action);
+      if (seen.has(key)) continue;
+      seen.add(key);
       const commandOnly = typeof action.command === "string";
-      found.set(action.title, {
+      found.push({
         title: action.title,
         kind: commandOnly ? "command" : action.kind ?? "action",
         async edits() {
@@ -98,5 +102,5 @@ export async function lspCodeActions(project, document, file, signal) {
       });
     }
   }
-  return [...found.values()];
+  return found;
 }

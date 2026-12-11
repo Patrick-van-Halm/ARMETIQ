@@ -4,8 +4,11 @@
 mod agent_runtime;
 mod api_map;
 mod api_map_watch;
+mod branch_watch;
 mod browser;
 mod builtin_skills;
+#[cfg(windows)]
+mod claude_login;
 mod code_graph;
 mod context_limits;
 mod credential_vault;
@@ -16,6 +19,7 @@ mod external_mcp;
 mod file_explorer;
 mod folder_picker;
 mod installer;
+mod issue_tracker;
 mod iterative_prompt;
 mod mention_sessions;
 mod model_settings;
@@ -26,9 +30,11 @@ mod remote_folders;
 mod remote_server;
 mod resource_discovery;
 mod rpc_records;
+mod run_notifications;
 mod runtime;
 mod session_history;
 mod session_pool;
+mod session_start;
 mod session_store;
 mod session_telemetry;
 mod stack;
@@ -54,8 +60,8 @@ use runtime::PiProcess;
 use serde::Serialize;
 use session_store::{
     app_data, archive_conversations, archive_marker, archive_session, discard_empty_session_dir,
-    is_unused_session_dir, load_sessions, prune_unused_sessions, session_exists,
-    session_is_archived, valid_id, workspace_sessions, worktrees_directory,
+    load_sessions, prune_unused_sessions, session_exists, session_is_archived, valid_id,
+    workspace_sessions, worktrees_directory,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -78,6 +84,7 @@ struct RunningSession {
     root: PathBuf,
     main_root: PathBuf,
     dir: PathBuf,
+    one_off: bool,
     process_id: String,
     process: PiProcess,
 }
@@ -143,14 +150,6 @@ struct WorkspaceSelection {
     process_id: Option<String>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionStart {
-    id: String,
-    process_id: String,
-    workspace: Workspace,
-}
-
 #[tauri::command]
 async fn list_stacks(app: AppHandle) -> Result<Vec<stack::Stack>, String> {
     let data = app_data(&app)?;
@@ -167,16 +166,6 @@ async fn save_stack(
     run_blocking(move || stack::save(&data, &name, &members)).await
 }
 
-#[tauri::command]
-async fn scan_api_map(
-    app: AppHandle,
-    host: State<'_, Host>,
-) -> Result<Vec<api_map::RepoScan>, String> {
-    let workspace = host.lock()?.workspace()?.clone();
-    let trust = app_data(&app)?.join("ssh");
-    run_blocking(move || api_map::scan(&workspace, &trust)).await
-}
-
 fn select_checkout(root: &Path, previous: &Workspace) -> Result<Workspace, String> {
     if previous.stack_name.is_some() {
         stack::checkout(root, &previous.main_root)
@@ -186,6 +175,10 @@ fn select_checkout(root: &Path, previous: &Workspace) -> Result<Workspace, Strin
 }
 
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri passes each open option as its own command argument."
+)]
 async fn open_workspace(
     app: AppHandle,
     host: State<'_, Host>,
@@ -193,6 +186,7 @@ async fn open_workspace(
     checkout: Option<PathBuf>,
     folder: Option<PathBuf>,
     stack_id: Option<String>,
+    init_git: Option<bool>,
     known_sessions: HashMap<PathBuf, (String, String)>,
 ) -> Result<Option<WorkspaceSelection>, String> {
     let host = host.inner().clone();
@@ -215,7 +209,7 @@ async fn open_workspace(
             let workspace = if switching {
                 select_checkout(&path, state.workspace()?)?
             } else {
-                workspace::open(&path)?
+                workspace::open(&path, init_git.unwrap_or(false))?
             };
             (workspace, None)
         } else {
@@ -556,125 +550,7 @@ async fn start_provider_setup(app: AppHandle, host: State<'_, Host>) -> Result<S
     .await
 }
 
-#[tauri::command]
-async fn start_session(
-    app: AppHandle,
-    host: State<'_, Host>,
-    session_id: Option<String>,
-    checkout: Option<PathBuf>,
-    known_process_id: Option<String>,
-) -> Result<SessionStart, String> {
-    let host = host.inner().clone();
-    let pool = app.clone();
-    let started = run_blocking(move || {
-        let mut state = host.lock()?;
-        let current = state.workspace()?;
-        let workspace = match checkout {
-            Some(root) if root != current.root => select_checkout(&root, current)?,
-            _ => current.clone(),
-        };
-        let data = app_data(&app)?;
-        let storage = workspace_sessions(&data, &workspace.root)?;
-        let (id, resume) = match session_id {
-            Some(id) if valid_id(&id) => (id, true),
-            Some(_) => return Err("Invalid session ID.".into()),
-            // Reuse a running session in this checkout that was opened but never used.
-            None => match state.sessions.iter().find(|(id, session)| {
-                session.root == workspace.root
-                    && state.active.as_ref() != Some(*id)
-                    && session.process.is_open().unwrap_or(false)
-                    && is_unused_session_dir(&session.dir)
-            }) {
-                Some((id, _)) => (id.clone(), true),
-                None => match session_pool::claim(&mut state, &workspace, None) {
-                    Some(id) => (id, true),
-                    None => (Uuid::new_v4().to_string(), false),
-                },
-            },
-        };
-        let session_dir = storage.join(&id);
-        if resume && !session_exists(&session_dir) {
-            return Err(
-                "This session does not belong to the current checkout or has been removed.".into(),
-            );
-        }
-        if resume && session_is_archived(&session_dir)? {
-            return Err("Restore this session before opening it.".into());
-        }
-        session_pool::claim(&mut state, &workspace, Some(&id));
-        if let Some(session) = state.sessions.get(&id) {
-            if session.dir != session_dir {
-                return Err("This session ID is already in use in another checkout.".into());
-            }
-            if session.process.is_open()? {
-                let process_id = session.process_id.clone();
-                if known_process_id.as_ref() != Some(&process_id) {
-                    session.process.replay_session()?;
-                }
-                workspace::remember(&data, &workspace, Some(&id))?;
-                state.workspace = Some(workspace.clone());
-                state.active = Some(id.clone());
-                state.provider_setup = None;
-                return Ok(SessionStart {
-                    id,
-                    process_id,
-                    workspace,
-                });
-            }
-            state.sessions.remove(&id);
-        }
-        let pi = installer::ensure_installed(&data)?;
-        if !resume {
-            fs::create_dir_all(&storage)
-                .map_err(|err| format!("Could not create desktop session storage: {err}"))?;
-            fs::create_dir(&session_dir)
-                .map_err(|err| format!("Could not create desktop session: {err}"))?;
-        }
-        let process_id = Uuid::new_v4().to_string();
-        let start = || -> Result<PiProcess, String> {
-            let process = session_pool::launch(
-                &app,
-                &pi,
-                &workspace,
-                &session_dir,
-                resume,
-                &process_id,
-                false,
-            )?;
-            workspace::remember(&data, &workspace, Some(&id))?;
-            Ok(process)
-        };
-        let process = start().inspect_err(|_| {
-            if !resume {
-                let _ = fs::remove_dir(&session_dir);
-            }
-        })?;
-        state.sessions.insert(
-            id.clone(),
-            RunningSession {
-                root: workspace.root.clone(),
-                main_root: workspace.main_root.clone(),
-                dir: session_dir,
-                process_id: process_id.clone(),
-                process,
-            },
-        );
-        state.workspace = Some(workspace.clone());
-        state.active = Some(id.clone());
-        state.provider_setup = None;
-        Ok(SessionStart {
-            id,
-            process_id,
-            workspace,
-        })
-    })
-    .await?;
-    // Start the engine for the next new session while this one is in use.
-    session_pool::refill(&pool);
-    Ok(started)
-}
-
-#[tauri::command]
+#[tauri::command(async)]
 fn send_prompt(
     host: State<'_, Host>,
     session_id: String,
@@ -693,21 +569,25 @@ fn send_prompt(
         return Err("Loop validation requires a standalone text prompt.".into());
     }
     let mut state = host.lock()?;
-    let RunningSession { dir, process, .. } = state.session(&session_id, &process_id)?;
-    let expanded = prompt_targets::expand_session_mentions(&message, dir)?;
-    process.prompt(
+    let session = state.session(&session_id, &process_id)?;
+    let expanded = if session.one_off {
+        None
+    } else {
+        prompt_targets::expand_session_mentions(&message, &session.dir)?
+    };
+    session.process.prompt(
         expanded.as_deref().unwrap_or(&message),
         steer_id.as_deref(),
         &images,
         validation,
     )?;
-    if steer_id.is_some() {
+    if steer_id.is_some() || session.one_off {
         return Ok(());
     }
     if let Ok(mut title) = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dir.join("title.txt"))
+        .open(session.dir.join("title.txt"))
     {
         let title_text: String = message
             .trim()
@@ -722,7 +602,7 @@ fn send_prompt(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn compact_session(
     host: State<'_, Host>,
     session_id: String,
@@ -765,32 +645,85 @@ async fn connect_provider(host: State<'_, Host>, provider: Option<String>) -> Re
 
 #[tauri::command]
 async fn provider_catalog(
+    app: AppHandle,
     host: State<'_, Host>,
 ) -> Result<Vec<model_settings::ProviderEntry>, String> {
     let host = host.inner().clone();
     run_blocking(move || {
+        // Release the engine before asking Claude Code, which can take a few seconds.
+        #[cfg_attr(
+            not(windows),
+            expect(unused_mut, reason = "Only Windows adds sign-in expiry.")
+        )]
+        let mut providers = {
+            let session = host.lock()?.active()?.begin_settings()?;
+            model_settings::providers(&session)?
+        };
+        #[cfg(windows)]
+        if let Some(entry) = providers
+            .iter_mut()
+            .find(|entry| entry.id == agent_runtime::CLAUDE.provider)
+        {
+            entry.login_expires_at = claude_login::expires_at(&app_data(&app)?);
+        }
+        #[cfg(not(windows))]
+        let _ = app;
+        Ok(providers)
+    })
+    .await
+}
+
+/// The last usage readings any engine saved, so the UI has them before an engine starts.
+#[tauri::command]
+fn provider_usage(app: AppHandle) -> serde_json::Value {
+    app_data(&app)
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join("provider-usage.json")).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+#[tauri::command]
+async fn refresh_provider_usage(host: State<'_, Host>) -> Result<(), String> {
+    let host = host.inner().clone();
+    run_blocking(move || {
         let session = host.lock()?.active()?.begin_settings()?;
-        model_settings::providers(&session)
+        session.refresh_usage()
     })
     .await
 }
 
 #[tauri::command]
+async fn redeem_usage_reset(
+    host: State<'_, Host>,
+    provider: String,
+    credit: String,
+) -> Result<serde_json::Value, String> {
+    let host = host.inner().clone();
+    run_blocking(move || {
+        let session = host.lock()?.active()?.begin_settings()?;
+        session.redeem_usage_reset(&provider, &credit)
+    })
+    .await
+}
+
+#[tauri::command(async)]
 fn cancel_provider_auth(host: State<'_, Host>) -> Result<(), String> {
     host.lock()?.active()?.cancel_provider_auth()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn back_provider_auth(host: State<'_, Host>, stage: String) -> Result<(), String> {
     host.lock()?.active()?.back_provider_auth(&stage)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_provider_auth_url(host: State<'_, Host>, url: String) -> Result<(), String> {
     host.lock()?.active()?.open_provider_auth_url(&url)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stop_run(host: State<'_, Host>, session_id: String, process_id: String) -> Result<(), String> {
     host.lock()?
         .session(&session_id, &process_id)?
@@ -798,7 +731,20 @@ fn stop_run(host: State<'_, Host>, session_id: String, process_id: String) -> Re
         .stop()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+fn recall_steers(
+    host: State<'_, Host>,
+    session_id: String,
+    process_id: String,
+    request_id: String,
+) -> Result<(), String> {
+    host.lock()?
+        .session(&session_id, &process_id)?
+        .process
+        .recall_steers(&request_id)
+}
+
+#[tauri::command(async)]
 fn answer_pi_dialog(
     host: State<'_, Host>,
     session_id: String,
@@ -835,9 +781,11 @@ fn setup_desktop(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
     let handle = app.handle().clone();
     let data = app_data(&handle)?;
     remote_server::init(data.clone());
+    remote_server::connecting::watch(&handle);
     let webview_data = data.join("webview").join("main");
     std::thread::spawn(move || installer::remove_old_engines(&data));
     app.manage(api_map_watch::ApiMapWatch::default());
+    app.manage(branch_watch::BranchWatch::default());
     app.manage(updates::Updates::new(
         handle.package_info().version.to_string(),
     ));
@@ -849,23 +797,61 @@ fn setup_desktop(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
         .iter()
         .find(|window| window.label == "main")
         .ok_or("Missing main window configuration")?;
-    tauri::WebviewWindowBuilder::from_config(app, window)?
+    // Native UI checks run the window off-screen and unfocused so they don't interrupt the user.
+    // Minimizing would hide the WebView and stop rendering.
+    let background =
+        cfg!(debug_assertions) && std::env::var_os("ARMETIQ_BACKGROUND_WINDOW").is_some();
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app, window)?
         .data_directory(webview_data)
-        .incognito(true)
-        .build()?;
+        .incognito(true);
+    if background {
+        builder = builder.visible(false).focused(false).skip_taskbar(true);
+    }
+    let main = builder.build()?;
+    if background {
+        show_off_screen(&main)?;
+    }
     updates::start(handle);
     Ok(())
+}
+
+/// Shows the hidden window off-screen without taking focus. The builder ignores an
+/// off-screen position, and `show()` would activate the window.
+#[cfg(windows)]
+fn show_off_screen(window: &tauri::WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+    };
+    let hwnd = window.hwnd()?.0;
+    // SAFETY: `hwnd` is the live window Tauri just created on this thread.
+    let moved = unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            -20_000,
+            -20_000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn show_off_screen(window: &tauri::WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {
+    window.set_position(tauri::PhysicalPosition::new(-20_000, -20_000))?;
+    Ok(window.show()?)
 }
 
 fn main() {
     if let Some(code) = remote_folders::answer_askpass() {
         std::process::exit(code);
     }
-    if std::env::args_os()
-        .skip(1)
-        .eq([std::ffi::OsStr::new("--stack-tool")])
-    {
-        stack::run_helper();
+    if code_graph::dispatch_helper() || stack::dispatch_helper() {
         return;
     }
     #[cfg(windows)]
@@ -891,6 +877,7 @@ fn main() {
         })
         .setup(setup_desktop)
         .invoke_handler(tauri::generate_handler![
+            run_notifications::notify_run,
             desktop_preferences::load_desktop_preferences,
             desktop_preferences::write_desktop_preference,
             resource_discovery::discover_resources,
@@ -905,9 +892,19 @@ fn main() {
             browser::browser_layout,
             browser::browser_navigate,
             browser::browser_history,
+            browser::browser_emulate,
+            browser::browser_emulate_agent,
+            browser::browser_devtools,
+            browser::browser_diagnostics,
             browser::browser_page,
             browser::browser_capture,
             browser::browser_inspect,
+            browser::browser_interact,
+            browser::browser_elements,
+            browser::browser_profile,
+            browser::browser_tabs,
+            browser::browser_tab,
+            browser::browser_tab_lock,
             terminal::package_scripts::package_scripts,
             terminal::terminal_profiles,
             terminal::terminal_open,
@@ -919,17 +916,30 @@ fn main() {
             updates::check_for_updates,
             remote_folders::wsl_distributions,
             remote_folders::browse_remote_folders,
+            remote_folders::create_remote_folder,
             remote_server::prepare_remote_server,
+            remote_server::dropped_mentions::prepare_dropped_mentions,
+            remote_server::connecting::remote_connecting,
             remote_server::ssh_workspace::open_ssh_folder,
             folder_picker::browse_ssh_key,
             folder_picker::browse_workspace_folder,
             folder_picker::browse_workspace_folders,
             list_stacks,
             save_stack,
-            scan_api_map,
+            api_map::scan_api_map,
+            issue_tracker::detect_issue_sources,
+            issue_tracker::sync_issues,
+            issue_tracker::cli::issue_tracker_accounts,
+            issue_tracker::cli::sign_in_issue_tracker,
+            issue_tracker::cli::cancel_issue_tracker_sign_in,
+            issue_tracker::cli::sign_out_issue_tracker,
+            issue_tracker::cli::switch_issue_tracker_account,
+            issue_tracker::cli::add_issue_tracker_account,
             code_graph::scan_code_graph,
             api_map_watch::watch_api_map,
             api_map_watch::unwatch_api_map,
+            branch_watch::watch_branch,
+            branch_watch::workspace_branch,
             open_workspace,
             create_worktree,
             rename_worktree,
@@ -943,23 +953,32 @@ fn main() {
             session_telemetry::clear_session_telemetry,
             change_session_history,
             start_provider_setup,
-            start_session,
+            session_start::start_session,
+            session_start::start_one_off_session,
+            session_start::close_one_off_session,
             send_prompt,
+            prompt_image::read_chat_image,
             compact_session,
             prompt_targets::find_workspace_paths,
             file_explorer::list_workspace_dir,
             file_explorer::read_workspace_file,
             file_explorer::mutate_workspace_entry,
+            file_explorer::write_workspace_file,
+            file_explorer::workspace_git_changes,
             model_settings,
             subagent::subagent_settings,
             subagent::set_subagent_settings,
             connect_provider,
             provider_catalog,
+            provider_usage,
+            refresh_provider_usage,
+            redeem_usage_reset,
             cancel_provider_auth,
             back_provider_auth,
             open_provider_auth_url,
             external_link::open_external_link,
             stop_run,
+            recall_steers,
             answer_pi_dialog
         ])
         .build(tauri::generate_context!())

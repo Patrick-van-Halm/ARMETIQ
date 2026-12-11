@@ -1,17 +1,30 @@
 import { displayPath } from "../../display-path";
-import { type CodeRepoScan, codeImports } from "./code-graph-imports";
+import {
+  type CodeRepoScan,
+  codeImports,
+  type RelationshipKind,
+} from "./code-graph-imports";
 import type { GraphContextItem } from "./graph-context";
 
 export type { CodeRepoScan } from "./code-graph-imports";
 
-type CodeNode = GraphContextItem & {
-  kind: "folder" | "file";
+export type CodeNode = GraphContextItem & {
+  kind: "folder" | "file" | "package" | "repository" | "api" | "boundary";
   fileCount: number;
+  subtitle?: string;
+  packageUrl?: string;
   column: number;
   row: number;
 };
 
-type CodeEdge = { id: string; source: string; target: string; count: number };
+export type CodeEdge = {
+  id: string;
+  source: string;
+  target: string;
+  label: string;
+  description: string;
+};
+type DraftEdge = { source: string; target: string; count: number };
 type Breadcrumb = { id: string; label: string };
 type DraftNode = {
   id: string;
@@ -136,13 +149,67 @@ function layout(nodes: DraftNode[], edges: CodeEdge[]) {
     });
 }
 
+const relationshipLabels: Record<RelationshipKind, [string, string]> = {
+  Submodule: ["Git", "Git submodule"],
+  Workspace: ["npm", "npm workspace"],
+  Npm: ["npm", "npm dependency"],
+  Cargo: ["Cargo", "Cargo dependency"],
+  Go: ["Go", "Go module dependency"],
+  Python: ["Python", "Python dependency"],
+};
+
+function repositoryLinks(scans: CodeRepoScan[], nodes: Map<string, DraftNode>) {
+  const links: CodeEdge[] = [];
+  scans.forEach(({ relationships }, index) => {
+    const source = `${index}:`;
+    const from = nodes.get(source);
+    if (!from) return;
+    const labels = new Map<number, RelationshipKind[]>();
+    for (const { repo, kind } of relationships) {
+      const kinds = labels.get(repo);
+      if (kinds) kinds.push(kind);
+      else labels.set(repo, [kind]);
+    }
+    for (const [repo, kinds] of labels) {
+      const target = `${repo}:`;
+      const to = nodes.get(target);
+      if (!to) continue;
+      const labels = [
+        ...new Set(kinds.map((kind) => relationshipLabels[kind][0])),
+      ];
+      const description = kinds.map((kind) => relationshipLabels[kind][1]);
+      links.push({
+        id: JSON.stringify([source, target]),
+        source,
+        target,
+        label:
+          labels.length <= 1 || labels.join(" + ").length <= 9
+            ? labels.join(" + ")
+            : `${labels.length} links`,
+        description: `${from.label} → ${to.label}: ${description.join(", ")}`,
+      });
+    }
+  });
+  return links;
+}
+
+function importLinks(edges: Map<string, DraftEdge>): CodeEdge[] {
+  return [...edges].map(([id, { source, target, count }]) => ({
+    id,
+    source,
+    target,
+    label: String(count),
+    description: `${count} ${count === 1 ? "import" : "imports"}`,
+  }));
+}
+
 /** Use the root ("") or a folder node's id as focusPath. */
 export function buildCodeGraph(scans: CodeRepoScan[], focusPath: string) {
   const match = /^(\d+):(.*)$/s.exec(focusPath);
   const repoIndex = match ? Number(match[1]) : -1;
   const folder = match?.[2] ?? "";
   const repo = scans[repoIndex];
-  const focus = repo ? focusPath : "";
+  const atWorkspaceRoot = !repo && scans.length > 1;
   const breadcrumbs: Breadcrumb[] = [
     {
       id: "",
@@ -160,7 +227,7 @@ export function buildCodeGraph(scans: CodeRepoScan[], focusPath: string) {
     }
   }
   const nodes = new Map<string, DraftNode>();
-  const edges = new Map<string, CodeEdge>();
+  const edges = new Map<string, DraftEdge>();
   scans.forEach((scan, index) => {
     if (repo && index !== repoIndex) return;
     const files = new Set(scan.files);
@@ -170,7 +237,6 @@ export function buildCodeGraph(scans: CodeRepoScan[], focusPath: string) {
       if (!file.startsWith(prefix)) continue;
       const relative = file.slice(prefix.length);
       const firstSlash = relative.indexOf("/");
-      const atWorkspaceRoot = !focus && scans.length > 1;
       const path = atWorkspaceRoot
         ? ""
         : prefix + (firstSlash < 0 ? relative : relative.slice(0, firstSlash));
@@ -207,10 +273,12 @@ export function buildCodeGraph(scans: CodeRepoScan[], focusPath: string) {
       const id = JSON.stringify([from.id, to.id]);
       const edge = edges.get(id);
       if (edge) edge.count++;
-      else edges.set(id, { id, source: from.id, target: to.id, count: 1 });
+      else edges.set(id, { source: from.id, target: to.id, count: 1 });
     }
   });
-  const links = [...edges.values()];
+  const links = atWorkspaceRoot
+    ? repositoryLinks(scans, nodes)
+    : importLinks(edges);
   return {
     breadcrumbs,
     nodes: layout(

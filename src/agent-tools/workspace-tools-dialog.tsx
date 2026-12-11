@@ -1,6 +1,7 @@
 import { BookOpen, Server, Settings } from "lucide-react";
 import { useState } from "react";
 import { OptionSelect } from "@/components/option-select";
+import { HoverCard } from "@/components/ui/hover-card";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "../components/ui/button";
@@ -124,8 +125,9 @@ function WorkspaceMcp({ stack }: { stack: boolean }) {
     <div className="space-y-5">
       {stack && (
         <p className="text-sm text-muted-foreground">
-          Stack sessions don’t connect to MCP servers. Open a single folder to
-          use them.
+          Each repo worker connects to the servers allowed for its own repo. The
+          stack coordinator connects to none. Changes apply to new stack
+          sessions.
         </p>
       )}
       <ResourceDiscovery scope="workspace" />
@@ -202,15 +204,19 @@ export function WorkspaceToolsDialog({
               </TabsTrigger>
             ))}
           </TabsList>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="ml-auto"
-            title={`Open global ${tab === "skills" ? "skill" : "MCP"} settings`}
-            onClick={() => onOpenSettings(tab)}
+          <HoverCard
+            content={`Open global ${tab === "skills" ? "skill" : "MCP"} settings`}
+            align="end"
           >
-            <Settings aria-hidden="true" /> Manage global
-          </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="ml-auto"
+              onClick={() => onOpenSettings(tab)}
+            >
+              <Settings aria-hidden="true" /> Manage global
+            </Button>
+          </HoverCard>
         </div>
         <TabsContent value={tab} className="min-h-0 overflow-auto p-4 sm:p-5">
           {tab === "skills" ? (

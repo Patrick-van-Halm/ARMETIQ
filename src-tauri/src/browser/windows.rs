@@ -1,6 +1,14 @@
 pub(super) mod annotate;
+pub(super) mod devtools;
+mod downloads;
+pub(super) mod emulation;
+pub(super) mod interact;
+pub(super) mod tabs;
 
-use super::{Bounds, BrowserState, History, Page, SearchResult, public_url};
+use super::{
+    Bounds, BrowserState, EmulatedViewport, History, Page, SearchResult, View, local_url,
+    public_url,
+};
 use serde::Deserialize;
 use std::{
     cell::{Cell, RefCell},
@@ -18,7 +26,7 @@ use webview2_com::{
     LaunchingExternalUriSchemeEventHandler,
     Microsoft::Web::WebView2::Win32::{
         ICoreWebView2, ICoreWebView2_18, ICoreWebView2_25, ICoreWebView2Controller4,
-        ICoreWebView2Settings4,
+        ICoreWebView2NavigationCompletedEventArgs2, ICoreWebView2Settings4,
     },
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SaveAsUIShowingEventHandler, SourceChangedEventHandler,
@@ -31,12 +39,7 @@ use wry::{
 };
 
 thread_local! {
-    static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
     static RESEARCH: RefCell<Option<Browser>> = const { RefCell::new(None) };
-}
-
-fn slot(research: bool) -> &'static std::thread::LocalKey<RefCell<Option<Browser>>> {
-    if research { &RESEARCH } else { &BROWSER }
 }
 
 struct Browser {
@@ -46,24 +49,52 @@ struct Browser {
 
 struct Session {
     app: tauri::AppHandle,
+    // The user's tab number; 0 for the research browser.
+    id: u32,
     state: RefCell<BrowserState>,
     revision: Arc<AtomicU64>,
+    diagnostics: RefCell<devtools::Diagnostics>,
+    user_agent: RefCell<Option<String>>,
+    viewport: Cell<Option<EmulatedViewport>>,
     research: bool,
+    local: bool,
+    dedicated: bool,
+    lock_owner: RefCell<Option<String>>,
 }
 
 impl Session {
+    fn viewable(&self, url: &Url) -> bool {
+        downloads::viewable(url, self.research) || (self.local && local_url(url))
+    }
+
+    fn require_user_input(&self) -> Result<(), String> {
+        if self.lock_owner.borrow().is_some() {
+            return Err("The agent is using this tab. Choose Take control to use it.".into());
+        }
+        Ok(())
+    }
+
     fn update(&self, update: impl FnOnce(&mut BrowserState)) {
         let snapshot = {
             let mut state = self.state.borrow_mut();
             update(&mut state);
             state.clone()
         };
-        let event = if self.research {
-            "research-browser-state"
-        } else {
-            "browser-state"
-        };
-        let _ = self.app.emit_to("main", event, snapshot);
+        if self.research {
+            let _ = self.app.emit_to("main", "research-browser-state", snapshot);
+            return;
+        }
+        let active = tabs::ACTIVE.get() == self.id;
+        let tab = tabs::tab_info(self, &snapshot, active, tabs::AGENT.get() == self.id);
+        let _ = self.app.emit_to("main", "browser-tab", tab);
+        if !self.local && tabs::agent_id() == self.id {
+            let _ = self
+                .app
+                .emit_to("main", "agent-browser-state", snapshot.clone());
+        }
+        if active {
+            let _ = self.app.emit_to("main", "browser-state", snapshot);
+        }
     }
 }
 
@@ -95,8 +126,11 @@ pub async fn on_main<T: Send + 'static>(
     rx.await.map_err(browser_error)?
 }
 
-pub fn status(research: bool) -> BrowserState {
-    slot(research).with_borrow(|browser| {
+pub fn status(view: View) -> BrowserState {
+    if view != View::Research {
+        return tabs::status(view == View::Agent);
+    }
+    RESEARCH.with_borrow(|browser| {
         browser
             .as_ref()
             .map_or_else(BrowserState::default, |browser| {
@@ -106,10 +140,13 @@ pub fn status(research: bool) -> BrowserState {
 }
 
 fn with_view<T>(
-    research: bool,
+    view: View,
     job: impl FnOnce(&WebView, &Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    slot(research).with_borrow(|browser| {
+    if view != View::Research {
+        return tabs::with_tab(view == View::Agent, |tab| job(&tab.view, &tab.session));
+    }
+    RESEARCH.with_borrow(|browser| {
         let browser = browser
             .as_ref()
             .ok_or("Open a page in the browser first.")?;
@@ -127,16 +164,23 @@ pub fn layout(bounds: Option<Bounds>, research: bool) -> Result<(), String> {
     {
         return Err("The browser pane size is invalid.".into());
     }
-    slot(!research).with_borrow(|slot| {
-        slot.as_ref().map_or(Ok(()), |browser| {
-            browser.view.set_visible(false).map_err(browser_error)
-        })
-    })?;
-    slot(research).with_borrow(|slot| {
+    let research_bounds = if research {
+        // The research view covers the pane, so no user tab may show over it.
+        tabs::set_bounds(None)?;
+        bounds
+    } else {
+        tabs::set_bounds(
+            bounds
+                .as_ref()
+                .map(|bounds| (bounds.x, bounds.y, bounds.width, bounds.height)),
+        )?;
+        None
+    };
+    RESEARCH.with_borrow(|slot| {
         let Some(browser) = slot else {
             return Ok(());
         };
-        if let Some(bounds) = bounds {
+        if let Some(bounds) = research_bounds {
             browser
                 .view
                 .set_bounds(Rect {
@@ -151,20 +195,31 @@ pub fn layout(bounds: Option<Bounds>, research: bool) -> Result<(), String> {
     })
 }
 
-pub fn navigate(window: &WebviewWindow, url: &Url, proxy: Option<u16>) -> Result<(), String> {
-    let research = proxy.is_some();
-    let slot = slot(research);
-    if slot.with_borrow(Option::is_none) {
-        let browser = Browser::new(window, proxy)?;
-        slot.with_borrow_mut(|slot| *slot = Some(browser));
+pub fn navigate(
+    window: &WebviewWindow,
+    url: &Url,
+    proxy: Option<u16>,
+    new_tab: bool,
+    agent: bool,
+) -> Result<(), String> {
+    if proxy.is_none() && agent {
+        return tabs::agent_open(window, url, new_tab).map(drop);
     }
-    with_view(research, |view, _| {
+    if proxy.is_none() {
+        return tabs::open(window, Some(url), new_tab).map(drop);
+    }
+    if RESEARCH.with_borrow(Option::is_none) {
+        let browser = Browser::new(window, proxy, 0, false, false)?;
+        RESEARCH.with_borrow_mut(|slot| *slot = Some(browser));
+    }
+    with_view(View::Research, |view, _| {
         view.load_url(url.as_str()).map_err(browser_error)
     })
 }
 
 pub fn history(action: History) -> Result<(), String> {
-    with_view(false, |view, _| {
+    with_view(View::User, |view, session| {
+        session.require_user_input()?;
         let core = view.webview();
         // WebView2 is only accessed on the owning UI thread.
         unsafe {
@@ -187,11 +242,11 @@ struct Extracted {
 pub async fn page(
     window: WebviewWindow,
     navigation_id: Option<u64>,
-    research: bool,
+    view: View,
 ) -> Result<Page, String> {
     extract(
         window,
-        research,
+        view,
         navigation_id,
         include_str!("../browser_page.js").into(),
         |state, raw| {
@@ -214,7 +269,7 @@ pub async fn search_results(
 ) -> Result<Vec<SearchResult>, String> {
     extract(
         window,
-        true,
+        View::Research,
         Some(navigation_id),
         include_str!("../browser_search_results.js").into(),
         |state, raw| {
@@ -253,17 +308,23 @@ pub async fn search_results(
 
 async fn extract<T: Send + 'static>(
     window: WebviewWindow,
-    research: bool,
+    view: View,
     navigation_id: Option<u64>,
     script: std::borrow::Cow<'static, str>,
     parse: impl Fn(&BrowserState, &str) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = oneshot::channel();
     on_main(window, move |_| {
-        with_view(research, |view, session| {
+        with_view(view, |view, session| {
             let state = session.state.borrow().clone();
-            if state.loading || state.error.is_some() || state.url.is_empty() {
+            if state.loading {
                 return Err("Wait for a page to finish loading before reading it.".into());
+            }
+            if let Some(error) = state.error {
+                return Err(error);
+            }
+            if state.url.is_empty() {
+                return Err("Open a page in the browser before reading it.".into());
             }
             if navigation_id.is_some() && navigation_id != state.navigation_id {
                 return Err("The browser moved to a different page.".into());
@@ -293,8 +354,32 @@ async fn extract<T: Send + 'static>(
         .map_err(browser_error)?
 }
 
+fn set_input_enabled(view: &WebView, enabled: bool) -> Result<(), String> {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled},
+        WindowsAndMessaging::IsWindow,
+    };
+    let hwnd = view.hwnd().0;
+    // The Wry child host and its descendants stop receiving user input. CDP uses the controller.
+    unsafe {
+        if IsWindow(hwnd) != 0 {
+            EnableWindow(hwnd, i32::from(enabled));
+            if (IsWindowEnabled(hwnd) != 0) == enabled {
+                return Ok(());
+            }
+        }
+    }
+    Err("Could not change user input for the browser tab.".into())
+}
+
 impl Browser {
-    fn new(window: &WebviewWindow, proxy: Option<u16>) -> Result<Self, String> {
+    fn new(
+        window: &WebviewWindow,
+        proxy: Option<u16>,
+        id: u32,
+        local: bool,
+        dedicated: bool,
+    ) -> Result<Self, String> {
         let research = proxy.is_some();
         let arguments = proxy.map_or_else(String::new, |port| format!(
             "--proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp --auth-schemes=basic"
@@ -304,41 +389,48 @@ impl Browser {
             .path()
             .app_data_dir()
             .map_err(browser_error)?
-            .join("webview")
-            .join(if research {
-                "research-browser"
+            .join("webview");
+        // The user's browser keeps sign-ins per project; research browsing stays private.
+        let data = if research {
+            data.join("research-browser")
+        } else {
+            data.join(if local {
+                "local-browser-profiles"
             } else {
-                "browser"
-            });
+                "browser-profiles"
+            })
+            .join(tabs::profile_dir())
+        };
         let mut context = wry::WebContext::new(Some(data));
         // A raw child has no Tauri IPC, command permissions, host objects or application storage.
         let view = WebViewBuilder::new_with_web_context(&mut context)
-            .with_incognito(true)
+            .with_incognito(research)
             .with_visible(false)
-            .with_devtools(false)
+            .with_devtools(!research)
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_general_autofill_enabled(false)
             .with_additional_browser_args(&arguments)
             .with_permission_handler(|_| wry::PermissionResponse::Deny)
-            .with_download_started_handler(|_, _| false)
             .build_as_child(window)
             .map_err(browser_error)?;
         if research {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
-            // Disable the child host and all descendants before the view can be shown.
-            unsafe {
-                EnableWindow(view.hwnd().0, 0);
-                if IsWindowEnabled(view.hwnd().0) != 0 {
-                    return Err("Could not make the research browser read-only.".into());
-                }
-            }
+            set_input_enabled(&view, false)
+                .map_err(|_| "Could not make the research browser read-only.")?;
         }
         let session = Rc::new(Session {
             app: window.app_handle().clone(),
+            id,
             state: RefCell::new(BrowserState::default()),
-            revision: Arc::new(AtomicU64::new(0)),
+            // Each tab counts from its own base, so a check never mistakes another tab for this one.
+            revision: Arc::new(AtomicU64::new(u64::from(id) << 40)),
+            diagnostics: RefCell::default(),
+            user_agent: RefCell::default(),
+            viewport: Cell::default(),
             research,
+            local,
+            dedicated,
+            lock_owner: RefCell::default(),
         });
         // WebView2 interfaces below belong to the current UI thread and are not sent elsewhere.
         unsafe {
@@ -364,14 +456,27 @@ impl Browser {
                     .map_err(browser_error)?;
                 research_restrictions(&core).map_err(browser_error)?;
             }
-            register_restrictions(&core, research).map_err(browser_error)?;
+            register_restrictions(&core, research, local, id, window.app_handle())
+                .map_err(browser_error)?;
             register_status_events(&core, &session).map_err(browser_error)?;
+            downloads::register(&core, &session).map_err(browser_error)?;
+            if !research {
+                // Diagnostics are optional; a protocol registration failure cannot stop browsing.
+                let _ = devtools::register(&core, &session);
+            }
         }
         Ok(Self { view, session })
     }
 }
 
-unsafe fn register_restrictions(core: &ICoreWebView2, research: bool) -> windows_core::Result<()> {
+unsafe fn register_restrictions(
+    core: &ICoreWebView2,
+    research: bool,
+    local: bool,
+    opener: u32,
+    app: &tauri::AppHandle,
+) -> windows_core::Result<()> {
+    let app = app.clone();
     let mut token = 0;
     unsafe {
         core.add_NewWindowRequested(
@@ -382,11 +487,29 @@ unsafe fn register_restrictions(core: &ICoreWebView2, research: bool) -> windows
                     args.Uri(&mut uri)?;
                     let uri = take_pwstr(uri);
                     args.IsUserInitiated(&mut user)?;
-                    if !research
-                        && user.as_bool()
-                        && Url::parse(&uri).is_ok_and(|url| public_url(&url))
-                    {
-                        core.Navigate(&HSTRING::from(uri))?;
+                    // Sites often open a fetched PDF as a blob after an await, which drops the user gesture.
+                    let target = Url::parse(&uri).ok().filter(|url| {
+                        !research
+                            && url.scheme() != "file"
+                            && (downloads::viewable(url, false) || (local && local_url(url)))
+                            && (user.as_bool() || url.scheme() == "blob")
+                    });
+                    // A blob belongs to its page, so it stays in this tab; other links open a new tab.
+                    if let Some(url) = target.as_ref().filter(|url| url.scheme() == "blob") {
+                        core.Navigate(&HSTRING::from(url.as_str()))?;
+                    } else if let Some(url) = target {
+                        let app = app.clone();
+                        // Building a WebView inside another's event handler would re-enter it,
+                        // so the tab opens from a later main-thread task.
+                        tauri::async_runtime::spawn(async move {
+                            let main = app.clone();
+                            let _ = main.run_on_main_thread(move || {
+                                let Some(window) = app.get_webview_window("main") else {
+                                    return;
+                                };
+                                let _ = tabs::popup(&window, opener, &url);
+                            });
+                        });
                     }
                 }
                 Ok(())
@@ -473,10 +596,9 @@ unsafe fn register_status_events(
                     return Ok(());
                 }
                 start.revision.fetch_add(1, Ordering::Relaxed);
+                start.diagnostics.take();
                 let target = Url::parse(&uri).ok();
-                let allowed = target.as_ref().is_some_and(|url| {
-                    public_url(url) && (!start.research || url.scheme() == "https")
-                });
+                let allowed = target.as_ref().is_some_and(|url| start.viewable(url));
                 if !allowed {
                     args.SetCancel(true)?;
                 }
@@ -514,16 +636,30 @@ unsafe fn register_status_events(
                     }
                 }
                 args.IsSuccess(&mut success)?;
+                let mut status = 0;
+                if !success.as_bool()
+                    && let Ok(response) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+                {
+                    let _ = response.HttpStatusCode(&mut status);
+                }
+                // An HTTP error can still have a page, such as a site's custom 404.
+                let http_error = (400..600).contains(&status);
                 let (mut url, mut title) = (PWSTR::null(), PWSTR::null());
-                core.Source(&mut url)?;
+                let has_source = core.Source(&mut url).is_ok();
                 let url = take_pwstr(url);
-                core.DocumentTitle(&mut title)?;
+                let _ = core.DocumentTitle(&mut title);
                 let title = take_pwstr(title);
                 completed.update(|state| {
                     state.loading = false;
-                    if success.as_bool() && Url::parse(&url).is_ok_and(|url| public_url(&url)) {
+                    if (success.as_bool() || (http_error && !completed.research))
+                        && has_source
+                        && Url::parse(&url).is_ok_and(|url| completed.viewable(&url))
+                    {
                         state.url = url;
                         state.title = title.chars().take(256).collect();
+                    } else if http_error {
+                        state.error =
+                            Some(format!("This page could not be loaded (HTTP {status})."));
                     } else {
                         state.error = Some("This page could not be loaded.".into());
                     }
@@ -540,7 +676,7 @@ unsafe fn register_status_events(
                 let mut url = PWSTR::null();
                 core.Source(&mut url)?;
                 let url = take_pwstr(url);
-                if Url::parse(&url).is_ok_and(|url| public_url(&url)) {
+                if Url::parse(&url).is_ok_and(|url| source.viewable(&url)) {
                     source.revision.fetch_add(1, Ordering::Relaxed);
                     source.update(|state| state.url = url);
                 }

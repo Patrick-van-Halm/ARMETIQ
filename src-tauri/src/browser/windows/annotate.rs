@@ -1,5 +1,5 @@
-use super::super::{BrowserCapture, InspectBox, InspectedElement};
-use super::{browser_error, extract, on_main, with_view};
+use super::super::{BrowserCapture, InspectBox, InspectedElement, View};
+use super::{browser_error, extract, on_main, tabs, with_view};
 use serde::Deserialize;
 use std::{cell::Cell, sync::atomic::Ordering, time::Duration};
 use tauri::WebviewWindow;
@@ -25,24 +25,37 @@ const MAX_INSPECT_JSON: usize = 256 * 1024;
 
 pub(in crate::browser) async fn capture(
     window: WebviewWindow,
-    research: bool,
+    view: View,
 ) -> Result<BrowserCapture, String> {
-    tokio::time::timeout(Duration::from_secs(10), capture_page(window, research))
+    let agent = view == View::Agent;
+    let hidden = view != View::Research
+        && on_main(window.clone(), move |window| {
+            tabs::paint_hidden(window, agent)
+        })
+        .await?;
+    let result = tokio::time::timeout(Duration::from_secs(10), capture_page(window.clone(), view))
         .await
-        .map_err(|_| "Taking a screenshot timed out.".to_string())?
+        .map_err(|_| "Taking a screenshot timed out.".to_string());
+    if hidden {
+        on_main(window, |_| tabs::restore()).await?;
+    }
+    result?
 }
 
-async fn capture_page(window: WebviewWindow, research: bool) -> Result<BrowserCapture, String> {
+async fn capture_page(window: WebviewWindow, view: View) -> Result<BrowserCapture, String> {
     let (size_tx, size_rx) = oneshot::channel();
     let (state, revision, expected) = on_main(window.clone(), move |_| {
-        with_view(research, |view, session| {
+        with_view(view, |view, session| {
             let state = session.state.borrow().clone();
             if state.loading {
                 return Err(
                     "Wait for the page to finish loading before taking a screenshot.".into(),
                 );
             }
-            if state.url.is_empty() || state.error.is_some() {
+            if let Some(error) = state.error {
+                return Err(error);
+            }
+            if state.url.is_empty() {
                 return Err("Open a page in the browser before taking a screenshot.".into());
             }
             let revision = session.revision.clone();
@@ -72,7 +85,7 @@ async fn capture_page(window: WebviewWindow, research: bool) -> Result<BrowserCa
 
     let (image_tx, image_rx) = oneshot::channel();
     on_main(window, move |_| {
-        with_view(research, |view, _| {
+        with_view(view, |view, _| {
             if revision.load(Ordering::Relaxed) != expected {
                 return Err(PAGE_CHANGED.into());
             }
@@ -124,7 +137,7 @@ fn parse_screenshot(raw: &str) -> Result<String, String> {
 
 pub(in crate::browser) async fn inspect(
     window: WebviewWindow,
-    research: bool,
+    view: View,
     boxes: Vec<InspectBox>,
 ) -> Result<Vec<Option<InspectedElement>>, String> {
     if boxes.len() > 20 {
@@ -141,7 +154,7 @@ pub(in crate::browser) async fn inspect(
     let input = serde_json::to_string(&boxes).map_err(browser_error)?;
     let script =
         include_str!("../../browser_inspect.js").replacen("/* inspect boxes */ []", &input, 1);
-    extract(window, research, None, script.into(), move |_, raw| {
+    extract(window, view, None, script.into(), move |_, raw| {
         if raw.len() > MAX_INSPECT_JSON {
             return Err("The selected elements returned too much content.".into());
         }

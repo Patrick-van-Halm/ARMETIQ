@@ -5,6 +5,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { ExtendingText } from "@/components/ui/extending-text";
 import { Button } from "../components/ui/button";
 import { InlineError } from "../components/ui/inline-error";
 import { Switch } from "../components/ui/switch";
@@ -33,19 +34,16 @@ export function SkillRows({
           className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2.5"
         >
           <div className="min-w-0 flex-1 basis-32">
-            <p className="truncate text-sm font-medium" title={skill.name}>
-              {skill.name}
+            <p className="text-sm font-medium">
+              <ExtendingText>{skill.name}</ExtendingText>
             </p>
             {skill.builtin ? (
               <p className="truncate text-xs text-muted-foreground">
                 Built into ARMETIQ
               </p>
             ) : (
-              <p
-                title={displayPath(skill.path)}
-                className="truncate font-mono text-xs text-muted-foreground"
-              >
-                {displayPath(skill.path)}
+              <p className="font-mono text-xs text-muted-foreground">
+                <ExtendingText>{displayPath(skill.path)}</ExtendingText>
               </p>
             )}
           </div>

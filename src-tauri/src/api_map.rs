@@ -1,4 +1,6 @@
 use crate::{
+    Host, run_blocking,
+    session_store::app_data,
     stack,
     stack_git::GitTarget,
     stack_target::{Runner, Target},
@@ -56,14 +58,24 @@ pub(crate) fn grep(runner: &Runner<'_>, path: &str, args: &[&str]) -> Result<Vec
 }
 
 // `git grep -z` prints `file\0line\0text` for matches and context lines alike.
-fn parse(output: &[u8], hits: &mut Vec<Hit>) -> bool {
-    for row in String::from_utf8_lossy(output).lines() {
-        let mut parts = row.splitn(3, '\0');
-        let (Some(file), Some(line), Some(text)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
+fn parse(output: &[u8], hits: &mut Vec<Hit>, context: bool) -> bool {
+    let output = String::from_utf8_lossy(output);
+    let mut remaining = output.as_ref();
+    let mut previous = None;
+    while let Some((file, rest)) = remaining.split_once('\0') {
+        let Some((line, rest)) = rest.split_once('\0') else {
+            break;
         };
+        let (text, next) = rest.split_once('\n').unwrap_or((rest, ""));
+        remaining = next;
         let Ok(line) = line.parse() else { continue };
+        // Git inserts "--\n" between context groups, but it can also start a filename.
+        let file = if context && previous.is_some_and(|path| path != file) {
+            file.strip_prefix("--\n").unwrap_or(file)
+        } else {
+            file
+        };
+        previous = Some(file);
         if hits.len() >= MAX_HITS {
             return true;
         }
@@ -95,7 +107,7 @@ fn scan_repo(label: String, target: Target, path: String, trust: &Path) -> RepoS
     let mut hits = Vec::new();
     let result = grep(&runner, &path, &routes).and_then(|routes| {
         let calls = grep(&runner, &path, &calls)?;
-        Ok(parse(&routes, &mut hits) || parse(&calls, &mut hits))
+        Ok(parse(&routes, &mut hits, false) || parse(&calls, &mut hits, true))
     });
     let (truncated, error) = match result {
         Ok(truncated) => (truncated, None),
@@ -114,17 +126,39 @@ fn scan_repo(label: String, target: Target, path: String, trust: &Path) -> RepoS
     }
 }
 
+pub(crate) type Repo = (String, Target, String);
+
 /// The open workspace's repositories as (label, target, checkout path).
-pub fn repos(workspace: &Workspace) -> Result<Vec<(String, Target, String)>, String> {
+pub fn repos(workspace: &Workspace) -> Result<Vec<Repo>, String> {
     if workspace.stack_name.is_some() {
         return stack::repos(workspace);
     }
-    let path = workspace.root.to_string_lossy().into_owned();
-    let label = workspace
-        .root
+    Ok(vec![checkout_repo(&workspace.root)?])
+}
+
+pub(crate) fn checkout_repo(root: &Path) -> Result<Repo, String> {
+    let path = root.to_string_lossy().into_owned();
+    let label = root
         .file_name()
         .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
-    Ok(vec![(label, Target::Local, path)])
+    // Run Git inside WSL or on the SSH machine, where the checkout's owner and config live.
+    if let Some((distro, linux)) = crate::remote_server::wsl_location(root) {
+        return Ok((label, Target::Wsl { distro }, linux));
+    }
+    if let Some((target, linux)) = crate::remote_server::ssh_workspace::target_for(root)? {
+        return Ok((label, target, linux));
+    }
+    Ok((label, Target::Local, path))
+}
+
+#[tauri::command]
+pub async fn scan_api_map(
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Host>,
+) -> Result<Vec<RepoScan>, String> {
+    let workspace = host.lock()?.workspace()?.clone();
+    let trust = app_data(&app)?.join("ssh");
+    run_blocking(move || scan(&workspace, &trust)).await
 }
 
 /// Finds API routes, HTTP calls, and Tauri commands in each repository of the open workspace.
@@ -157,10 +191,12 @@ mod tests {
     #[test]
     fn parses_matches_and_context_lines() {
         let mut hits = Vec::new();
-        let output = b"src/a.ts\x0012\x00fetch('/x')\r\n--\nsrc/b.rs\x003\x00fn ping() {\n";
-        assert!(!parse(output, &mut hits));
-        assert_eq!(hits.len(), 2);
+        let output = b"src/a\nb.ts\x0012\x00fetch('/x')\r\n--\n--\nb.rs\x003\x00fn ping() {\n--\nb.rs\x004\x00}\n";
+        assert!(!parse(output, &mut hits, true));
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].file, "src/a\nb.ts");
         assert_eq!((hits[0].line, hits[0].text.as_str()), (12, "fetch('/x')"));
-        assert_eq!((hits[1].file.as_str(), hits[1].line), ("src/b.rs", 3));
+        assert_eq!((hits[1].file.as_str(), hits[1].line), ("--\nb.rs", 3));
+        assert_eq!((hits[2].file.as_str(), hits[2].line), ("--\nb.rs", 4));
     }
 }

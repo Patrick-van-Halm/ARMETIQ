@@ -50,7 +50,7 @@ const splitLines = (text) => {
 // A ranged read with line numbers, so answers cite lines without counting. Pi's closing
 // "[... Use offset=N ...]" note stays unnumbered.
 export function numberRange(text, offset = 1) {
-  const note = /\n\n(\[[^\n]*\])$/.exec(text);
+  const note = /\n\n(\[(?:Showing lines \d+-\d+ of \d+(?: \(50(?:\.0)? ?KB limit\))?|\d+ more lines in file)\. Use offset=\d+ to continue\.\])$/.exec(text);
   const body = note ? text.slice(0, note.index) : text;
   return `${numbered(splitLines(body), offset)}${note ? `\n\n${note[1]}` : ""}`;
 }

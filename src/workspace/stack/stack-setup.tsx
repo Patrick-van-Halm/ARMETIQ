@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { FolderPlus, Globe } from "lucide-react";
+import { FolderPlus, Globe, Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { OptionSelect } from "@/components/option-select";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
 import { Label } from "@/components/ui/label";
@@ -10,15 +9,17 @@ import { InlineError } from "../../components/ui/inline-error";
 import { Modal } from "../../components/ui/modal";
 import { errorText } from "../../engine/pi-events";
 import { favoriteFolders, recentFolders } from "../recent-folders";
+import { connectionId } from "../remote/ssh-connections";
 import { displayPath, folderName } from "../workspace-sidebar";
 import {
   memberKey,
   type Stack,
   type StackMember,
   sshOptions,
-  type Target,
 } from "./stack-members";
+import { type RemoteOption, StackRemoteBrowser } from "./stack-remote-browser";
 import { StackRepoList } from "./stack-repo-list";
+import { StackSshDialog } from "./stack-ssh-dialog";
 
 const maxRepos = 20;
 const local = (path: string): StackMember => ({
@@ -62,10 +63,11 @@ export function StackSetup({
   );
   const [name, setName] = useState("");
   const [distros, setDistros] = useState<string[] | null>(null);
-  const [ssh] = useState(sshOptions);
+  const [ssh, setSsh] = useState(sshOptions);
+  const [sshDialog, setSshDialog] = useState(false);
+  // A newly connected server remounts the browser with that connection chosen.
+  const [preferredRemote, setPreferredRemote] = useState("");
   const [remoteOpen, setRemoteOpen] = useState(false);
-  const [remoteChoice, setRemoteChoice] = useState("");
-  const [remotePath, setRemotePath] = useState("");
   const [pending, setPending] = useState<"save" | "browse" | "open" | null>(
     null,
   );
@@ -73,7 +75,7 @@ export function StackSetup({
   const [error, setError] = useState<string | null>(null);
   const chosen = repos.filter((repo) => selected.has(memberKey(repo)));
   const full = chosen.length >= maxRepos;
-  const remotes: { value: string; label: string; target: Target }[] = [
+  const remotes: RemoteOption[] = [
     ...(distros ?? []).map((distro) => ({
       value: `wsl:${distro}`,
       label: `WSL · ${distro}`,
@@ -85,8 +87,6 @@ export function StackSetup({
       target,
     })),
   ];
-  const remote =
-    remotes.find(({ value }) => value === remoteChoice) ?? remotes[0];
 
   useEffect(() => {
     let current = true;
@@ -139,15 +139,6 @@ export function StackSetup({
       setPending(null);
       requestAnimationFrame(() => trigger.focus());
     }
-  }
-
-  function addRemote() {
-    const path = remotePath.trim();
-    if (!remote) return;
-    if (!path.startsWith("/"))
-      return setError("Enter an absolute path starting with a slash (/).");
-    addRepos([{ target: remote.target, path }]);
-    setRemotePath("");
   }
 
   // Disabling the form while it works drops keyboard focus, which would block a retry.
@@ -252,52 +243,31 @@ export function StackSetup({
             </div>
 
             {remoteOpen &&
-              (remotes.length ? (
-                <div className="flex flex-wrap items-end gap-2">
-                  <div className="block min-w-40 flex-1 space-y-1">
-                    <Label htmlFor="stack-connection">Connection</Label>
-                    <OptionSelect
-                      id="stack-connection"
-                      value={remote?.value ?? ""}
-                      options={remotes}
-                      onValueChange={setRemoteChoice}
-                    />
-                  </div>
-                  <div className="block min-w-40 flex-1 space-y-1">
-                    <Label htmlFor="stack-repository-path">
-                      Repository path
-                    </Label>
-                    <Input
-                      id="stack-repository-path"
-                      placeholder="/home/user/repository"
-                      value={remotePath}
-                      autoComplete="off"
-                      spellCheck={false}
-                      onChange={(event) => {
-                        setError(null);
-                        setRemotePath(event.target.value);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" && !event.ctrlKey) {
-                          event.preventDefault();
-                          addRemote();
-                        }
-                      }}
-                    />
-                  </div>
+              (distros && remotes.length ? (
+                <StackRemoteBrowser
+                  key={preferredRemote}
+                  remotes={remotes}
+                  initialChoice={preferredRemote}
+                  onAdd={(member) => addRepos([member])}
+                  onNewSsh={() => setSshDialog(true)}
+                />
+              ) : distros ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm text-muted-foreground">
+                    No WSL or saved SSH connections yet.
+                  </p>
                   <Button
+                    data-stack-new-ssh=""
                     variant="outline"
-                    disabled={!remotePath.trim()}
-                    onClick={addRemote}
+                    size="sm"
+                    onClick={() => setSshDialog(true)}
                   >
-                    Add
+                    <Plus aria-hidden="true" /> Connect SSH server…
                   </Button>
                 </div>
               ) : (
                 <p role="status" className="text-sm text-muted-foreground">
-                  {distros
-                    ? "No remote connections yet. Connect one through Open Remote first."
-                    : "Looking for WSL…"}
+                  Looking for WSL…
                 </p>
               ))}
 
@@ -352,6 +322,16 @@ export function StackSetup({
           </div>
         </div>
       </form>
+      {sshDialog && (
+        <StackSshDialog
+          onClose={() => setSshDialog(false)}
+          onConnected={(entry) => {
+            setSsh(sshOptions());
+            setPreferredRemote(connectionId(entry));
+            setSshDialog(false);
+          }}
+        />
+      )}
     </Modal>
   );
 }

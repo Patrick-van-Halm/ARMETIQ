@@ -12,11 +12,22 @@ import type {
 } from "../engine/pi-events";
 import { formatEffort, type ModelSettings } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
+import { openFileLink } from "../workspace/files/file-links";
+import { ChangeSummary } from "../workspace/files/git-changes";
+import { ImageViewerProvider } from "./image-viewer";
 import { Markdown } from "./lazy-markdown";
 import type { MentionContext } from "./mention-editor";
 import { MessageMeta } from "./message-meta";
-import { activityEnd } from "./reply-stats";
-import { SubagentGroup } from "./subagent-group";
+import { replyChanges } from "./reply-changes";
+import {
+  activityEnd,
+  formatDuration,
+  idleAfter,
+  THOUGHT_GRACE_MS,
+  toolStart,
+  useRunClock,
+} from "./reply-stats";
+import { SubagentGroup, type SubagentItem } from "./subagent-group";
 import { ToolGroup } from "./tool-calls";
 import {
   type MentionCheckout,
@@ -28,8 +39,10 @@ import { PendingSteers, UserMessage } from "./user-message";
 type Segment =
   | { kind: "text"; id: string; text: string }
   | { kind: "progress"; id: string; text: string }
-  | { kind: "tools" | "subagents"; id: string; items: ToolActivity[] }
-  | { kind: "answers"; id: string; item: ToolActivity };
+  | { kind: "tools"; id: string; items: ToolActivity[] }
+  | { kind: "subagents"; id: string; items: SubagentItem[] }
+  | { kind: "answers"; id: string; item: ToolActivity }
+  | { kind: "thought"; id: string; ms: number };
 
 type Block =
   | { kind: "user"; message: ChatMessage }
@@ -50,19 +63,26 @@ type Block =
 function toBlocks(items: TimelineItem[]): Block[] {
   const blocks: Block[] = [];
   // Each subagent shows as one row per reply, however many calls continue it.
-  let runs = new Map<string, { items: ToolActivity[]; index: number }>();
+  let runs = new Map<string, { items: SubagentItem[]; index: number }>();
   let since: number | undefined;
+  // When the agent went idle, and the segment index where that thinking belongs.
+  let idle: number | undefined;
+  let idleAt = 0;
   for (const item of items) {
     if (item.kind === "message" && item.role === "user") {
       blocks.push({ kind: "user", message: item });
       runs = new Map();
       since = item.sentAt;
+      idle = idleAfter(idle, item);
+      idleAt = 0;
       continue;
     }
     if (item.kind === "compaction") {
       const previous = blocks.at(-1);
       if (previous?.kind === "assistant") since = previous.lastAt ?? since;
       blocks.push({ kind: "compaction", marker: item });
+      idle = undefined;
+      idleAt = 0;
       continue;
     }
     let block = blocks.at(-1);
@@ -84,7 +104,34 @@ function toBlocks(items: TimelineItem[]): Block[] {
       block.firstAt ??= at;
       block.lastAt = Math.max(block.lastAt ?? at, at);
     }
+    if (item.kind === "tool") {
+      const start = toolStart(item);
+      const gap = start !== undefined && idle !== undefined ? start - idle : 0;
+      // Thinking precedes any text the model wrote before this call.
+      if (gap >= THOUGHT_GRACE_MS)
+        block.segments.splice(idleAt, 0, {
+          kind: "thought",
+          id: `thought:${item.id}`,
+          ms: gap,
+        });
+      idle = idleAfter(idle, item);
+    }
     const last = block.segments.at(-1);
+    // Calls now return at once and the worker's reply arrives later as a report; both join the subagent rows.
+    if (
+      item.kind === "subagent-report" ||
+      (item.kind === "tool" &&
+        ((item.name === "subagent" &&
+          (item.delegation || !item.subagent?.transcript.length)) ||
+          (item.name === "repo_work" && item.delegation)))
+    ) {
+      if (last?.kind === "subagents") last.items.push(item);
+      else
+        block.segments.push({ kind: "subagents", id: item.id, items: [item] });
+      if (item.kind === "subagent-report") idle = idleAfter(idle, item);
+      idleAt = block.segments.length;
+      continue;
+    }
     if (item.kind === "message") {
       block.author = item.author ?? block.author;
       if (item.text.trim()) {
@@ -98,9 +145,13 @@ function toBlocks(items: TimelineItem[]): Block[] {
     } else if (item.answers?.length) {
       block.segments.push({ kind: "answers", id: item.id, item });
     } else {
-      const kind = item.name === "subagent" ? "subagents" : "tools";
+      const kind =
+        item.name === "subagent" || item.name === "repo_work"
+          ? "subagents"
+          : "tools";
+      // Each repo_work call starts a fresh worker, so only subagents continue a run.
       const runId =
-        kind === "subagents"
+        item.name === "subagent"
           ? (item.subagent?.id ??
             (typeof item.args?.id === "string" ? item.args.id : undefined))
           : undefined;
@@ -110,17 +161,20 @@ function toBlocks(items: TimelineItem[]): Block[] {
         const first = earlier.items[earlier.index];
         earlier.items[earlier.index] = {
           ...item,
-          args: first?.args ?? item.args,
+          args: (first?.kind === "tool" && first.args) || item.args,
         };
         continue;
       }
-      let segmentItems: ToolActivity[];
+      let segmentItems: SubagentItem[];
       if (last?.kind === kind) {
         last.items.push(item);
         segmentItems = last.items;
-      } else {
+      } else if (kind === "subagents") {
         segmentItems = [item];
         block.segments.push({ kind, id: item.id, items: segmentItems });
+      } else {
+        segmentItems = [item];
+        block.segments.push({ kind, id: item.id, items: [item] });
       }
       if (runId)
         runs.set(runId, {
@@ -128,6 +182,7 @@ function toBlocks(items: TimelineItem[]): Block[] {
           index: segmentItems.length - 1,
         });
     }
+    if (item.kind === "tool") idleAt = block.segments.length;
   }
   return blocks;
 }
@@ -135,6 +190,16 @@ function toBlocks(items: TimelineItem[]): Block[] {
 function lastUserSentAt(blocks: Block[]) {
   const last = blocks.at(-1);
   return last?.kind === "user" ? last.message.sentAt : undefined;
+}
+
+/** Live time since the agent last went idle, in the status line. */
+function ThinkingTime({ since }: { since: number }) {
+  const now = useRunClock(true) ?? since;
+  return (
+    <span className="tabular-nums">
+      {formatDuration(Math.max(0, now - since))}
+    </span>
+  );
 }
 
 function authorLabel(
@@ -193,7 +258,10 @@ function AssistantReply({
   stats,
   running = false,
   runningSince,
+  root,
 }: {
+  /** Workspace root, so changed files show relative paths. */
+  root?: string | undefined;
   author: AssistantAuthor | null | undefined;
   segments: Segment[];
   liveText?: string | undefined;
@@ -205,6 +273,23 @@ function AssistantReply({
   runningSince?: number | undefined;
 }) {
   const start = stats?.since ?? stats?.firstAt ?? runningSince;
+  const toast = useToast();
+  const changes = useMemo(
+    () =>
+      replyChanges(
+        segments.flatMap((segment): ToolActivity[] =>
+          segment.kind === "tools"
+            ? segment.items
+            : segment.kind === "subagents"
+              ? segment.items.filter(
+                  (item): item is ToolActivity => item.kind === "tool",
+                )
+              : [],
+        ),
+        root,
+      ),
+    [segments, root],
+  );
   return (
     <article className="min-w-0 space-y-2 py-0.5">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3">
@@ -237,6 +322,13 @@ function AssistantReply({
             </p>
             <Markdown text={segment.text} />
           </div>
+        ) : segment.kind === "thought" ? (
+          <p
+            key={segment.id}
+            className="text-xs text-muted-foreground tabular-nums"
+          >
+            Thought for {formatDuration(segment.ms)}
+          </p>
         ) : segment.kind === "answers" ? (
           <Answers key={segment.id} item={segment.item} />
         ) : segment.kind === "subagents" ? (
@@ -250,6 +342,19 @@ function AssistantReply({
           <Markdown text={liveText} />
         </div>
       )}
+      <ChangeSummary
+        files={changes}
+        className=""
+        onOpenFile={(path) => {
+          const error = openFileLink(path);
+          if (error)
+            toast.show({
+              id: `open-file:${path}`,
+              tone: "error",
+              message: error,
+            });
+        }}
+      />
     </article>
   );
 }
@@ -312,27 +417,34 @@ export function ConversationTranscript({
   needsProvider,
   workspaceButton,
   newButton,
+  oneOffButton,
   connectButton,
   tour,
   mentionCheckouts,
   onOpenSession,
   onOpenFile,
+  onEditSteer,
+  onSendSteersNow,
 }: {
   state: ReturnType<typeof usePiWorkspace>["state"];
+  onEditSteer: (id: string) => void;
+  onSendSteersNow: () => void;
   liveText: string;
   emptyConversation: boolean;
   needsProvider: boolean;
   workspaceButton: ReactNode;
   newButton: ReactNode;
+  oneOffButton: ReactNode;
   connectButton: ReactNode;
   tour: ReactNode;
-  /** Checkouts whose saved sessions sent mentions can name; null when unavailable. */
-  mentionCheckouts: MentionCheckout[] | null;
+  /** Repository checkouts whose saved sessions sent mentions can name. */
+  mentionCheckouts: MentionCheckout[];
   /** Opens a session, switching workspace when needed; resolves to an error message. */
   onOpenSession: (
     id: string,
     checkout: string,
     mainRoot: string,
+    stackName: string | null,
   ) => Promise<string | undefined>;
   onOpenFile: ((path: string) => void) | undefined;
 }) {
@@ -359,6 +471,10 @@ export function ConversationTranscript({
         }
       : null);
   const blocks = useMemo(() => toBlocks(state.items), [state.items]);
+  const thinkingSince = useMemo(
+    () => state.items.reduce<number | undefined>(idleAfter, undefined),
+    [state.items],
+  );
   const skills = modelSettings?.skills;
   const currentId = session?.id;
   const toast = useToast();
@@ -378,7 +494,12 @@ export function ConversationTranscript({
       openSession: (id: string) => {
         const saved = known.get(id);
         if (!saved || id === currentId) return;
-        void onOpenSession(id, saved.root, saved.mainRoot).then((failure) => {
+        void onOpenSession(
+          id,
+          saved.root,
+          saved.mainRoot,
+          saved.stackName,
+        ).then((failure) => {
           if (failure)
             toast.show({
               id: `open-session:${id}`,
@@ -413,14 +534,19 @@ export function ConversationTranscript({
         <EmptyConversation title="Restoring workspace…">
           Reopening your last checkout.
         </EmptyConversation>
-      ) : !workspace ? (
+      ) : !workspace && !session && operation !== "start" ? (
         <EmptyConversation
-          title="Open a project folder"
-          action={workspaceButton}
+          title="Start a conversation"
+          action={
+            <div className="flex flex-wrap justify-center gap-2">
+              {workspaceButton}
+              {oneOffButton}
+            </div>
+          }
           tour={tour}
         >
-          Choose a project folder for ARMETIQ. If it isn’t a Git repository,
-          ARMETIQ will set one up.
+          Open a project folder for files and saved sessions, or ask a quick
+          question without saving the conversation.
         </EmptyConversation>
       ) : !session ? (
         <EmptyConversation
@@ -459,106 +585,121 @@ export function ConversationTranscript({
           </EmptyConversation>
         ) : (
           <EmptyConversation
-            title="What are we building?"
+            title={workspace ? "What are we building?" : "What’s on your mind?"}
             tour={tour}
             promptReady={session.ready}
           >
-            Describe a task or ask about this project.
+            {workspace
+              ? "Describe a task or ask about this project."
+              : "This conversation isn’t saved. It ends when you start another session or open a project."}
           </EmptyConversation>
         )
       ) : (
-        <div
-          ref={observeMessages}
-          className="mx-auto max-w-3xl px-4 py-5 sm:px-6"
-        >
-          {!connecting && firstBlock > 0 && (
-            <div className="mb-4 flex justify-center">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => showOlder(true)}
-              >
-                Show older messages
-              </Button>
-            </div>
-          )}
+        <ImageViewerProvider items={state.items} root={workspace?.root}>
           <div
-            ref={log}
-            role="log"
-            aria-label="Messages and tool activity"
-            className="space-y-3"
+            ref={observeMessages}
+            className="mx-auto max-w-3xl px-4 py-5 sm:px-6"
           >
-            {blocks
-              .slice(firstBlock)
-              .map((block, index) =>
-                block.kind === "compaction" ? (
-                  <CompactionDivider
-                    key={`compaction:${block.marker.id}`}
-                    marker={block.marker}
-                  />
-                ) : block.kind === "user" ? (
-                  <UserMessage
-                    key={`user:${block.message.id}`}
-                    message={block.message}
-                    mentions={mentions}
-                  />
-                ) : (
-                  <AssistantReply
-                    key={`reply:${block.id}`}
-                    author={
-                      block.author ??
-                      (run &&
-                      firstBlock + index === blocks.length - 1 &&
-                      state.items
-                        .slice(run.firstItem)
-                        .some(({ id }) => id === block.id)
-                        ? liveAuthor
-                        : null)
-                    }
-                    segments={block.segments}
-                    stats={block}
-                    running={Boolean(
-                      run &&
+            {!connecting && firstBlock > 0 && (
+              <div className="mb-4 flex justify-center">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => showOlder(true)}
+                >
+                  Show older messages
+                </Button>
+              </div>
+            )}
+            <div
+              ref={log}
+              role="log"
+              aria-label="Messages and tool activity"
+              className="space-y-3"
+            >
+              {blocks
+                .slice(firstBlock)
+                .map((block, index) =>
+                  block.kind === "compaction" ? (
+                    <CompactionDivider
+                      key={`compaction:${block.marker.id}`}
+                      marker={block.marker}
+                    />
+                  ) : block.kind === "user" ? (
+                    <UserMessage
+                      key={`user:${block.message.id}`}
+                      message={block.message}
+                      mentions={mentions}
+                    />
+                  ) : (
+                    <AssistantReply
+                      key={`reply:${block.id}`}
+                      author={
+                        block.author ??
+                        (run &&
                         firstBlock + index === blocks.length - 1 &&
                         state.items
                           .slice(run.firstItem)
-                          .some(({ id }) => id === block.id),
-                    )}
-                    liveText={
-                      firstBlock + index === blocks.length - 1
-                        ? liveText
-                        : undefined
-                    }
+                          .some(({ id }) => id === block.id)
+                          ? liveAuthor
+                          : null)
+                      }
+                      segments={block.segments}
+                      stats={block}
+                      running={Boolean(
+                        run &&
+                          firstBlock + index === blocks.length - 1 &&
+                          state.items
+                            .slice(run.firstItem)
+                            .some(({ id }) => id === block.id),
+                      )}
+                      liveText={
+                        firstBlock + index === blocks.length - 1
+                          ? liveText
+                          : undefined
+                      }
+                      models={modelSettings?.models}
+                      root={workspace?.root}
+                    />
+                  ),
+                )}
+              {(liveText || (run && liveAuthor)) &&
+                blocks.at(-1)?.kind !== "assistant" && (
+                  <AssistantReply
+                    author={liveAuthor}
+                    segments={[]}
+                    liveText={liveText}
+                    running={Boolean(run)}
+                    runningSince={lastUserSentAt(blocks)}
                     models={modelSettings?.models}
                   />
-                ),
-              )}
-            {(liveText || (run && liveAuthor)) &&
-              blocks.at(-1)?.kind !== "assistant" && (
-                <AssistantReply
-                  author={liveAuthor}
-                  segments={[]}
-                  liveText={liveText}
-                  running={Boolean(run)}
-                  runningSince={lastUserSentAt(blocks)}
-                  models={modelSettings?.models}
+                )}
+              <PendingSteers
+                state={state}
+                mentions={mentions}
+                onEdit={onEditSteer}
+                onSendNow={onSendSteersNow}
+              />
+            </div>
+            <p
+              role="status"
+              className="flex items-center gap-2 text-xs text-muted-foreground not-empty:mt-3"
+            >
+              {activity === "Thinking…" && (
+                <span
+                  aria-hidden="true"
+                  className="size-1.5 rounded-full bg-primary motion-safe:animate-pulse"
                 />
               )}
-            <PendingSteers state={state} mentions={mentions} />
+              {activity}
+              {activity === "Thinking…" &&
+                thinkingSince !== undefined &&
+                Number.isFinite(thinkingSince) && (
+                  <ThinkingTime since={thinkingSince} />
+                )}
+            </p>
           </div>
-          <p
-            role="status"
-            className="flex items-center gap-2 text-xs text-muted-foreground not-empty:mt-3"
-          >
-            {activity === "Thinking…" && (
-              <span
-                aria-hidden="true"
-                className="size-1.5 rounded-full bg-primary motion-safe:animate-pulse"
-              />
-            )}
-            {activity}
-          </p>
-        </div>
+        </ImageViewerProvider>
       )}
     </section>
   );

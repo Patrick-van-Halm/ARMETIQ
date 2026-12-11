@@ -7,6 +7,7 @@ import {
   LoaderCircle,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { HoverCard } from "@/components/ui/hover-card";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
 import { Label } from "@/components/ui/label";
@@ -174,17 +175,18 @@ export function ProviderSignIn({
                       className="size-3 shrink-0 text-muted-foreground"
                     />
                   )}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={!canGoBack}
-                    aria-label={`Change ${name}: ${entry.label}`}
-                    title={`Change ${name}: ${entry.label}`}
-                    onClick={() => void pi.goBackProviderAuth(entry.stage)}
-                    className="min-w-0 truncate px-1.5 font-normal text-muted-foreground"
-                  >
-                    {entry.label}
-                  </Button>
+                  <HoverCard content={`Change ${name}: ${entry.label}`}>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={!canGoBack}
+                      aria-label={`Change ${name}: ${entry.label}`}
+                      onClick={() => void pi.goBackProviderAuth(entry.stage)}
+                      className="min-w-0 truncate px-1.5 font-normal text-muted-foreground"
+                    >
+                      {entry.label}
+                    </Button>
+                  </HoverCard>
                 </li>
               );
             })}

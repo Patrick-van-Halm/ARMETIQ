@@ -12,7 +12,7 @@ export function useAppHotkeys({
   toggleConsole,
   toggleSettings,
   toggleFolderMenu,
-  openTodos,
+  toggleTodos,
   newSession,
 }: {
   blocked: boolean;
@@ -24,7 +24,7 @@ export function useAppHotkeys({
   toggleConsole: (() => void) | undefined;
   toggleSettings: () => void;
   toggleFolderMenu: () => void;
-  openTodos: () => void;
+  toggleTodos: () => void;
   newSession: () => void;
 }) {
   const onKey = useEffectEvent((event: KeyboardEvent) => {
@@ -56,13 +56,13 @@ export function useAppHotkeys({
       if (!event.repeat) toggleConsole();
     } else if (key === "t") {
       event.preventDefault();
-      if (!event.repeat) openTodos();
+      if (!event.repeat) toggleTodos();
     } else if (!canSwitch) {
       return;
     } else if (key === "o") {
       event.preventDefault();
       if (!event.repeat) toggleFolderMenu();
-    } else if (key === "n" && hasWorkspace) {
+    } else if (key === "n") {
       event.preventDefault();
       if (!event.repeat) newSession();
     }

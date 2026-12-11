@@ -117,15 +117,23 @@ export function ConversationError({
                     void pi.startSession(
                       startError.args.sessionId,
                       startError.args.checkout,
-                      { temporary: startError.args.temporary },
+                      {
+                        temporary: startError.args.temporary,
+                        oneOff: startError.args.oneOff,
+                      },
                     );
                 },
               }
             : disconnected && session
               ? {
-                  label: "Reopen session",
+                  label: pi.state.workspace
+                    ? "Reopen session"
+                    : "Start new session",
                   disabled: !canSwitch,
-                  onClick: () => void pi.startSession(session.id),
+                  onClick: () => {
+                    if (pi.state.workspace) void pi.startSession(session.id);
+                    else void pi.newSession();
+                  },
                 }
               : undefined
         }

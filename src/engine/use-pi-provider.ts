@@ -15,6 +15,22 @@ import {
 } from "./pi-workspace-state";
 
 const lastProviderKey = "armetiq:last-provider";
+const lastModelKey = "armetiq:last-model";
+
+function readLastModel(): { provider: string; id: string } | null {
+  let stored: unknown;
+  try {
+    stored = JSON.parse(desktopPreferences.read(lastModelKey) ?? "null");
+  } catch {
+    return null;
+  }
+  if (!stored || typeof stored !== "object") return null;
+  const provider: unknown = "provider" in stored ? stored.provider : undefined;
+  const id: unknown = "id" in stored ? stored.id : undefined;
+  return typeof provider === "string" && typeof id === "string"
+    ? { provider, id }
+    : null;
+}
 
 export function usePiProvider(
   state: Model,
@@ -26,9 +42,9 @@ export function usePiProvider(
       const state = readState();
       const { session } = state;
       if (!session?.connected || !session.ready || !canUseSession(state))
-        return;
+        return false;
       let { modelSettings } = state;
-      if (change && !modelSettings) return;
+      if (change && !modelSettings) return false;
       update((s) => ({
         ...s,
         operation: "settings",
@@ -41,17 +57,26 @@ export function usePiProvider(
           change ? { change } : undefined,
         );
         const lastProvider = desktopPreferences.read(lastProviderKey);
-        if (!change) {
+        const lastModel = readLastModel();
+        if (!change && !modelSettings.activeAgentId) {
           const { active, models } = modelSettings;
           const activeAvailable = models.some(
             ({ provider, id }) =>
               provider === active?.provider && id === active.id,
           );
-          const useDefaults = !session.resumed && !state.items.length;
+          // A session without messages has no model choice of its own yet.
+          const useDefaults = !state.items.length;
+          // The last picked model decides the provider while it is still available.
+          const lastUsedProvider = models.some(
+            ({ provider, id }) =>
+              provider === lastModel?.provider && id === lastModel.id,
+          )
+            ? lastModel?.provider
+            : lastProvider;
           const preferred =
             !activeAvailable ||
-            (useDefaults && active?.provider !== lastProvider)
-              ? models.find((model) => model.provider === lastProvider)
+            (useDefaults && active?.provider !== lastUsedProvider)
+              ? models.find((model) => model.provider === lastUsedProvider)
               : undefined;
           const next = preferred ?? (!activeAvailable ? models[0] : undefined);
           const current = activeAvailable ? active : null;
@@ -60,10 +85,18 @@ export function usePiProvider(
             targetProvider && useDefaults
               ? readProviderDefaults()[targetProvider]
               : undefined;
+          // An explicit provider default wins; otherwise reuse the last picked model.
+          const remembered =
+            useDefaults || next
+              ? (saved?.model ??
+                (lastModel && lastModel.provider === targetProvider
+                  ? lastModel.id
+                  : undefined))
+              : saved?.model;
           const target =
             models.find(
               (model) =>
-                model.provider === targetProvider && model.id === saved?.model,
+                model.provider === targetProvider && model.id === remembered,
             ) ??
             next ??
             current;
@@ -86,6 +119,7 @@ export function usePiProvider(
         const { active } = modelSettings;
         if (
           active &&
+          !modelSettings.activeAgentId &&
           (change?.kind === "model" || !lastProvider) &&
           modelSettings.models.some(
             ({ provider, id }) =>
@@ -93,6 +127,16 @@ export function usePiProvider(
           )
         ) {
           desktopPreferences.write(lastProviderKey, active.provider);
+        }
+        if (
+          active &&
+          !modelSettings.activeAgentId &&
+          (change?.kind === "model" || !lastModel)
+        ) {
+          desktopPreferences.write(
+            lastModelKey,
+            JSON.stringify({ provider: active.provider, id: active.id }),
+          );
         }
       } catch (error) {
         modelSettingsError = `${change ? "Could not change" : "Could not load"} model settings: ${errorText(error, "No model settings were returned.")}`;
@@ -120,6 +164,7 @@ export function usePiProvider(
             : { ...s, operation: null },
         );
       }
+      return !modelSettingsError && readState().session === session;
     },
     [readState, update],
   );

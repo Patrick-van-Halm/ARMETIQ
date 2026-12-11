@@ -219,6 +219,7 @@ fn start(
             root: workspace.root.clone(),
             main_root: workspace.main_root.clone(),
             dir,
+            one_off: false,
             process_id,
             process,
         },

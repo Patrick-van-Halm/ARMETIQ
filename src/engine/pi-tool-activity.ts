@@ -2,12 +2,12 @@ import {
   errorText,
   readAskAnswers,
   readDuration,
-  readSubagent,
   readToolOutput,
   record,
   type TimelineItem,
   type ToolActivity,
 } from "./pi-events";
+import { readSubagent } from "./subagent-events";
 
 function readActivity(
   event: Record<string, unknown>,

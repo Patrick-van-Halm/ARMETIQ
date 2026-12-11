@@ -1,6 +1,7 @@
 import { Folder } from "lucide-react";
 import { type KeyboardEvent, useId } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
+import { ExtendingText } from "@/components/ui/extending-text";
 import { displayPath } from "../../display-path";
 import { folderName } from "../workspace-sidebar";
 import { memberKey, type StackMember, targetLabel } from "./stack-members";
@@ -50,7 +51,6 @@ export function StackRepoList({
           <label
             key={key}
             htmlFor={`${rowId}-${index}`}
-            title={displayPath(repo.path)}
             className="flex min-w-0 cursor-pointer items-center gap-2.5 px-2.5 py-1.5 hover:bg-accent/60 has-disabled:cursor-default has-disabled:opacity-50"
           >
             <Checkbox
@@ -68,11 +68,11 @@ export function StackRepoList({
               <span className="block truncate text-sm font-medium">
                 {folderName(repo.path)}
               </span>
-              <span className="block truncate font-mono text-[0.7rem] text-muted-foreground">
+              <ExtendingText className="font-mono text-[0.7rem] text-muted-foreground">
                 {repo.target.kind === "local"
                   ? displayPath(repo.path)
                   : `${targetLabel(repo.target)} · ${repo.path}`}
-              </span>
+              </ExtendingText>
             </span>
           </label>
         );

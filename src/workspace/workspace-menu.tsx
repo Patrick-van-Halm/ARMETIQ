@@ -10,6 +10,7 @@ import {
 import { Command, CommandInput } from "@/components/ui/command";
 import { InlineError } from "../components/ui/inline-error";
 import { errorText } from "../engine/pi-events";
+import { GitInitPrompt, needsGitInit } from "./git-init-prompt";
 import {
   favoriteFolders,
   folderAccessTimes,
@@ -30,6 +31,7 @@ export function WorkspaceMenu({
   anchor,
   currentPath,
   openFolder,
+  onOneOff,
   onOpenRemote,
   onOpenStacks,
   onOpenStack,
@@ -39,7 +41,8 @@ export function WorkspaceMenu({
 }: {
   anchor: HTMLElement;
   currentPath: string | null;
-  openFolder: (folder: string) => Promise<string | null>;
+  openFolder: (folder: string, initGit?: boolean) => Promise<string | null>;
+  onOneOff: () => void;
   onOpenRemote: () => void;
   onOpenStacks: () => void;
   onOpenStack: (id: string) => Promise<string | null>;
@@ -60,6 +63,7 @@ export function WorkspaceMenu({
     message: string;
     folder: string | null;
   } | null>(null);
+  const [gitInit, setGitInit] = useState<string | null>(null);
 
   useAnchoredPosition(menu, anchor);
 
@@ -74,6 +78,7 @@ export function WorkspaceMenu({
     setQuery("");
     setActiveFolder(null);
     setFailure(null);
+    setGitInit(null);
     search.current?.focus({ preventScroll: true });
   }, [anchor, closing]);
 
@@ -128,23 +133,55 @@ export function WorkspaceMenu({
     }
     setBusy(true);
     setFailure(null);
+    setGitInit(null);
     const stackId = folder.startsWith(stackRowPrefix)
       ? folder.slice(stackRowPrefix.length)
       : null;
     const message = await (stackId ? onOpenStack(stackId) : openFolder(folder));
-    if (message) {
-      setFailure({ message, folder: stackId ? null : folder });
-      setBusy(false);
-    } else {
-      setBusy(false);
-      onClose();
-    }
+    finish(message, stackId ? null : folder, true);
+  }
+
+  /** Closes after a successful open, or shows why it failed. */
+  function finish(
+    message: string | null,
+    folder: string | null,
+    listed: boolean,
+  ) {
+    setBusy(false);
+    if (!message) onClose();
+    else if (folder && needsGitInit(message)) setGitInit(folder);
+    else setFailure({ message, folder: listed ? folder : null });
+  }
+
+  async function initializeGit() {
+    if (busy || !gitInit) return;
+    setBusy(true);
+    const message = await openFolder(gitInit, true);
+    setGitInit(null);
+    finish(message, null, false);
+    if (message) search.current?.focus();
+  }
+
+  function cancelGitInit() {
+    setGitInit(null);
+    search.current?.focus();
+  }
+
+  function removeRecent(folder: string) {
+    const index = rows.findIndex((row) => row.folder === folder);
+    const next = rows[index + 1] ?? rows[index - 1];
+    forgetFolder(folder);
+    setFolders(recentFolders());
+    setFavorites(favoriteFolders());
+    setAccessTimes(folderAccessTimes());
+    setActiveFolder(next?.folder ?? null);
   }
 
   async function browseLocal() {
     if (busy) return;
     setBusy(true);
     setFailure(null);
+    setGitInit(null);
     let folder: string | null;
     try {
       folder = await invoke<string | null>("browse_workspace_folder");
@@ -160,14 +197,7 @@ export function WorkspaceMenu({
       setBusy(false);
       return;
     }
-    const message = await openFolder(folder);
-    if (message) {
-      setFailure({ message, folder: null });
-      setBusy(false);
-    } else {
-      setBusy(false);
-      onClose();
-    }
+    finish(await openFolder(folder), folder, false);
   }
 
   function openRemote() {
@@ -206,6 +236,21 @@ export function WorkspaceMenu({
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.nativeEvent.isComposing) return;
     const key = event.key.toLowerCase();
+    if (
+      key === "delete" &&
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !busy &&
+      activeRow &&
+      !activeRow.stack &&
+      !activeRow.favorite
+    ) {
+      event.preventDefault();
+      removeRecent(activeRow.folder);
+      return;
+    }
     if (!event.altKey && !event.metaKey) {
       if (key === "d" && event.ctrlKey) {
         event.preventDefault();
@@ -233,6 +278,10 @@ export function WorkspaceMenu({
     if (key === "escape") {
       event.preventDefault();
       if (busy) return;
+      if (gitInit) {
+        cancelGitInit();
+        return;
+      }
       if (query) {
         setQuery("");
         setActiveFolder(null);
@@ -278,6 +327,7 @@ export function WorkspaceMenu({
         <CommandInput
           ref={search}
           aria-label="Search folders and stacks"
+          aria-keyshortcuts="Control+D Shift+Delete"
           placeholder="Search folders and stacks…"
           readOnly={busy}
           value={query}
@@ -296,6 +346,7 @@ export function WorkspaceMenu({
             onActivate={setActiveFolder}
             onOpen={(folder) => void open(folder)}
             onToggleFavorite={toggleActiveFavorite}
+            onRemove={removeRecent}
           />
         ) : (
           <p role="status" className="px-3 py-3 text-sm text-muted-foreground">
@@ -305,6 +356,15 @@ export function WorkspaceMenu({
           </p>
         )}
       </Command>
+      {gitInit && (
+        <div className="shrink-0 px-2 pb-2">
+          <GitInitPrompt
+            busy={busy}
+            onInit={() => void initializeGit()}
+            onCancel={cancelGitInit}
+          />
+        </div>
+      )}
       {failure && (
         <div className="shrink-0 px-2 pb-2">
           <InlineError
@@ -315,10 +375,7 @@ export function WorkspaceMenu({
                 ? {
                     label: "Remove from list",
                     onClick: () => {
-                      if (failure.folder) forgetFolder(failure.folder);
-                      setFolders(recentFolders());
-                      setFavorites(favoriteFolders());
-                      setActiveFolder(null);
+                      if (failure.folder) removeRecent(failure.folder);
                       setFailure(null);
                       search.current?.focus();
                     },
@@ -335,6 +392,7 @@ export function WorkspaceMenu({
         busy={busy}
         onLocal={() => void browseLocal()}
         onRemote={openRemote}
+        onOneOff={onOneOff}
         onNewStack={newStack}
       />
     </div>

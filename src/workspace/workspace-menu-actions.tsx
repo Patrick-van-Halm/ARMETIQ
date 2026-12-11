@@ -1,4 +1,4 @@
-import { FolderOpen, Globe, Layers } from "lucide-react";
+import { FolderOpen, Globe, Layers, Plus } from "lucide-react";
 import { Kbd } from "@/components/ui/kbd";
 import { Button } from "../components/ui/button";
 
@@ -9,11 +9,13 @@ export function WorkspaceMenuActions({
   onLocal,
   onRemote,
   onNewStack,
+  onOneOff,
 }: {
   busy: boolean;
   onLocal: () => void;
   onRemote: () => void;
   onNewStack: () => void;
+  onOneOff: () => void;
 }) {
   return (
     <div className="grid shrink-0 grid-cols-2 gap-2 border-t border-border p-2">
@@ -45,6 +47,14 @@ export function WorkspaceMenuActions({
         onClick={onNewStack}
       >
         <Layers aria-hidden="true" /> New stack <Kbd>Alt+S</Kbd>
+      </Button>
+      <Button
+        variant="outline"
+        disabled={busy}
+        className="col-span-2"
+        onClick={onOneOff}
+      >
+        <Plus aria-hidden="true" /> Start one-off session
       </Button>
     </div>
   );

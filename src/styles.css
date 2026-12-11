@@ -61,6 +61,13 @@
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
   --animate-step-in: step-in 180ms ease-out;
+  --animate-extend: extend 150ms ease-out;
+
+  @keyframes extend {
+    from {
+      clip-path: inset(0 100% 0 0 round 0.375rem);
+    }
+  }
 
   @keyframes step-in {
     from {
@@ -73,6 +80,26 @@
 /* Toasts sit above the composer so they never cover the message box. */
 body:has(#prompt) {
   --toast-bottom: 8.5rem;
+}
+
+/* Shows the time left on a toast that closes itself. Sonner pauses its timer
+   while the stack is expanded on hover, so the bar pauses too. */
+[data-sonner-toast][data-styled="true"].toast-timed {
+  background-image: linear-gradient(var(--primary), var(--primary));
+  background-position: bottom left;
+  background-repeat: no-repeat;
+  background-size: 100% 2px;
+  animation: toast-progress var(--toast-duration) linear forwards;
+}
+
+[data-sonner-toast][data-styled="true"].toast-timed[data-expanded="true"] {
+  animation-play-state: paused;
+}
+
+@keyframes toast-progress {
+  to {
+    background-size: 0% 2px;
+  }
 }
 
 .workspace-menu {
@@ -117,6 +144,12 @@ body:has(#prompt) {
 
   :focus-visible {
     @apply outline-2 outline-offset-2 outline-ring;
+  }
+
+  /* Radix wraps hover cards in a sized positioning div; let clicks pass
+     through it to the controls the card covers, even while it fades out. */
+  [data-radix-popper-content-wrapper]:has(> [data-hover-card]) {
+    pointer-events: none;
   }
 
   ::selection {

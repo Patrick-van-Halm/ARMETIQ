@@ -22,15 +22,15 @@ export function useErrorToasts(
   pi: ReturnType<typeof usePiWorkspace>,
   {
     setupScreen,
-    settingsOpen,
-  }: { setupScreen: boolean; settingsOpen: boolean },
+    conversationVisible,
+  }: { setupScreen: boolean; conversationVisible: boolean },
 ) {
   const { show, dismiss } = useToast();
   const { state } = pi;
   const { session, notice } = state;
   const disconnected = Boolean(session && !session.connected);
   const conversationShowsErrors =
-    !settingsOpen && Boolean(session && !session.setup);
+    conversationVisible && Boolean(session && !session.setup);
   const sessionMessage =
     setupScreen || conversationShowsErrors
       ? null

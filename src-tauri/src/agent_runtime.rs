@@ -363,7 +363,7 @@ pub fn prune(app_data: &Path) {
     }
 }
 
-fn run(command: &mut Command, timeout: Duration) -> Result<String, String> {
+pub(crate) fn run(command: &mut Command, timeout: Duration) -> Result<String, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

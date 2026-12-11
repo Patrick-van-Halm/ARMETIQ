@@ -16,6 +16,7 @@ pub(crate) fn restart_sessions(app: &AppHandle, executable: &Path) -> Result<usi
             state
                 .sessions
                 .iter()
+                .filter(|(_, session)| !session.one_off)
                 .map(|(id, session)| (id.clone(), session.process_id.clone()))
                 .collect::<Vec<_>>(),
             state.provider_setup.as_ref().map(|(id, _)| id.clone()),
