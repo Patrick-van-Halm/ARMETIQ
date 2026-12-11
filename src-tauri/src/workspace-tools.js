@@ -29,7 +29,7 @@ function registerGit(pi, cwd) {
     name: "git",
     exposure: exposure("git"),
     label: "Git",
-    description: "Read-only Git: status (branch/upstream), diff (staged/ref), log, show.",
+    description: "Read-only Git: status (branch, upstream, ahead/behind), diff (staged/ref), log, show.",
     promptSnippet: "Repository status, diffs and history",
     parameters: Type.Object({
       action: Type.Union([Type.Literal("status"), Type.Literal("diff"), Type.Literal("log"), Type.Literal("show")]),

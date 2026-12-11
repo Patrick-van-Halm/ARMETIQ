@@ -23,6 +23,7 @@ import { ripgrepOptions, searchWithRipgrep, workspacePath } from "./ripgrep-opti
 import { clipScriptOutput, plainCodemodeResult } from "./codemode-output.js";
 import { enclosingBlocks } from "./enclosing-blocks.js";
 import { registerFileTools } from "./file-tools.js";
+import { shellLookup, shellLookupReason } from "./shell-lookup.js";
 import { registerWorkspaceTools } from "./workspace-tools.js";
 import { exposure } from "./tool-exposure.js";
 import { redactTranscriptText } from "./transcript-redaction.js";
@@ -35,11 +36,6 @@ const condenseAfterChars = 6_000;
 const exactDiagnostic = /\bTS\d{4}:|^\s*(?:error\[E\d+\]|(?:error|warning):|diagnostic\s*[:=])|\b\S+\.(?:[cm]?[jt]sx?|rs)(?::\d+|\(\d+)|\bCommand exited with code \d+/i;
 const testSummary = /^\s*(?:not ok\b|# (?:tests|pass|fail|cancelled|skipped|todo)\s+\d+|(?:Test Suites|Tests|Snapshots):)/i;
 const signalLine = /\b(errors?|warnings?|failed|failures?|fatal|panic|panicked|exception|traceback)\b|^\s*at .+:\d+/i;
-
-// A lone file-viewing command, optionally after cd. Pipes, redirects, and substitutions are left alone.
-const fileView = /^\s*(?:cd\s+[^;&|]+&&\s*)?(?:cat|head|tail|nl|more|less|Get-Content|gc|sed\s+-n\s+\S+)(?:\s+[^\s|;&<>`$()]+)+\s*$/i;
-
-export const isFileView = (command) => typeof command === "string" && fileView.test(command);
 
 const textOf = (content) =>
   content.every((block) => block.type === "text") ? content.map((block) => block.text).join("") : null;
@@ -262,9 +258,8 @@ export default function (pi) {
   const isFileChange = (name) => name === "edit" || name === "write";
 
   pi.on("tool_call", async (event, ctx) => {
-    if (isShell(event.toolName) && isFileView(event.input?.command)) {
-      return { block: true, reason: "Use the read tool to view files (offset and limit for ranges), not a shell command." };
-    }
+    const lookup = isShell(event.toolName) ? shellLookup(event.input?.command) : undefined;
+    if (lookup) return { block: true, reason: shellLookupReason(lookup) };
     if (!checker || (isShell(event.toolName) && event.parentToolCallId)) return undefined;
     // A failed baseline must never block the user's change.
     try {
