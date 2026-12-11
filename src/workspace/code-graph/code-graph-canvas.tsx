@@ -9,6 +9,7 @@ import {
   type NodeProps,
   type OnMove,
   type OnSelectionChangeFunc,
+  Panel,
   Position,
   ReactFlow,
 } from "@xyflow/react";
@@ -25,18 +26,24 @@ import { useCallback, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ExtendingText } from "@/components/ui/extending-text";
 import { openWebLink } from "../../browser/web-links";
+import { BoundaryChip } from "./boundary-chip";
 import type { buildCodeGraph } from "./code-graph-model";
 import type { GraphContextItem } from "./graph-context";
 
 type Graph = Pick<ReturnType<typeof buildCodeGraph>, "nodes" | "edges">;
 type GraphNode = Graph["nodes"][number];
-type FlowNode = Node<{ node: GraphNode }, "code">;
+type FlowNode = Node<
+  { node: GraphNode; onFocusItem: (id: string) => void },
+  "code"
+>;
 
 const fitOptions = {
   padding: { top: "24px", right: "24px", bottom: "24px", left: "56px" },
   maxZoom: 0.82,
   minZoom: 0.025,
 } as const;
+// Above this, only project-to-project links stay visible until a card is hovered or selected.
+const DENSE_EDGES = 40;
 const hiddenHandle = { opacity: 0, pointerEvents: "none" } as const;
 const handles = (["source", "target"] as const).flatMap((type) =>
   ([Position.Left, Position.Right] as const).map((position) => (
@@ -51,14 +58,21 @@ const handles = (["source", "target"] as const).flatMap((type) =>
   )),
 );
 
-function FileNode({ data: { node }, selected }: NodeProps<FlowNode>) {
+function FileNode({
+  data: { node, onFocusItem },
+  selected,
+}: NodeProps<FlowNode>) {
   if (node.kind === "boundary") {
     return (
-      <div
-        className="size-1 rounded-full bg-muted-foreground"
-        aria-hidden="true"
-      >
+      <div>
         {handles}
+        {node.boundary && (
+          <BoundaryChip
+            label={node.label}
+            boundary={node.boundary}
+            onFocusItem={onFocusItem}
+          />
+        )}
       </div>
     );
   }
@@ -134,31 +148,76 @@ export function CodeGraphCanvas({
   onOpenFolder,
   onSelectionChange,
   onMoveEnd,
+  onFocusItem,
+  focusRequest,
 }: {
   graph: Graph;
   onOpenFolder?: (id: string) => void;
+  onFocusItem: (id: string) => void;
+  /** A new object selects its id, even when the same item is requested again. */
+  focusRequest?: { id: string } | undefined;
   onSelectionChange: (items: GraphContextItem[]) => void;
   onMoveEnd: OnMove;
 }) {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
-  const nodes: FlowNode[] = graph.nodes.map((node) => ({
-    selected: selected.has(node.id),
-    selectable: node.kind !== "boundary",
-    focusable: node.kind !== "boundary",
-    className: "nopan",
-    id: node.id,
-    type: "code",
-    data: { node },
-    position: { x: node.column * 216, y: node.row * 84 },
-    ariaLabel:
-      node.kind === "folder"
-        ? `${node.label}, folder, ${node.fileCount} files. Enter to open.`
-        : `${node.label}, ${node.kind}${node.subtitle ? `, ${node.subtitle}` : ""}${node.kind === "repository" ? ". Enter to zoom in." : ""}`,
-  }));
+  const [hovered, setHovered] = useState<string | null>(null);
+  const [handledRequest, setHandledRequest] = useState(focusRequest);
+  if (focusRequest !== handledRequest) {
+    setHandledRequest(focusRequest);
+    if (focusRequest) setSelected(new Set([focusRequest.id]));
+  }
+  // Nodes are rebuilt each render; pass back measured sizes so edges keep their anchors.
+  const [measured, setMeasured] = useState<
+    ReadonlyMap<string, { width: number; height: number }>
+  >(() => new Map());
+  const kinds = new Map(graph.nodes.map(({ id, kind }) => [id, kind]));
+  const dense = graph.edges.length > DENSE_EDGES;
+  const active = new Set(selected);
+  if (hovered) active.add(hovered);
+  const touchesActive = ({ source, target }: Graph["edges"][number]) =>
+    active.has(source) || active.has(target);
+  const shownEdges = dense
+    ? graph.edges.filter(
+        (edge) =>
+          touchesActive(edge) ||
+          (kinds.get(edge.source) === "repository" &&
+            kinds.get(edge.target) === "repository"),
+      )
+    : graph.edges;
+  const related = new Set(active);
+  for (const edge of shownEdges) {
+    if (!touchesActive(edge)) continue;
+    related.add(edge.source);
+    related.add(edge.target);
+  }
+  const dimNodes = dense && active.size > 0;
+  const nodes: FlowNode[] = graph.nodes.map((node) => {
+    const size = measured.get(node.id);
+    return {
+      selected: selected.has(node.id),
+      selectable: node.kind !== "boundary",
+      focusable: node.kind !== "boundary",
+      className: "nopan transition-opacity",
+      ...(dimNodes && !related.has(node.id) && { style: { opacity: 0.3 } }),
+      ...(size && { measured: size }),
+      id: node.id,
+      type: "code",
+      data: { node, onFocusItem },
+      position: { x: node.column * 216, y: node.row * 84 },
+      ariaLabel:
+        node.kind === "folder"
+          ? `${node.label}, folder, ${node.fileCount} files. Enter to open.`
+          : `${node.label}, ${node.kind}${node.subtitle ? `, ${node.subtitle}` : ""}${node.kind === "repository" ? ". Enter to zoom in." : ""}`,
+    };
+  });
   const columns = new Map(graph.nodes.map(({ id, column }) => [id, column]));
-  const edges: Edge[] = graph.edges.map((edge) => {
+  const edges: Edge[] = shownEdges.map((edge) => {
     const source = columns.get(edge.source) ?? 0;
     const target = columns.get(edge.target) ?? 0;
+    const stroke =
+      dimNodes && touchesActive(edge)
+        ? "var(--primary)"
+        : "var(--muted-foreground)";
     return {
       id: edge.id,
       source: edge.source,
@@ -170,9 +229,9 @@ export function CodeGraphCanvas({
       selectable: false,
       markerEnd: {
         type: MarkerType.ArrowClosed,
-        color: "var(--muted-foreground)",
+        color: stroke,
       },
-      style: { stroke: "var(--muted-foreground)", strokeWidth: 1.5 },
+      style: { stroke, strokeWidth: 1.5 },
       labelStyle: { fill: "var(--foreground)", fontSize: 11 },
       labelBgStyle: { fill: "var(--card)" },
       labelBgPadding: [4, 2],
@@ -195,6 +254,16 @@ export function CodeGraphCanvas({
   );
 
   function selectNodes(changes: NodeChangeset<FlowNode>) {
+    const sizes = changes.getByType("dimensions");
+    if (sizes.length) {
+      setMeasured((previous) => {
+        const next = new Map(previous);
+        for (const { id, dimensions } of sizes) {
+          if (dimensions) next.set(id, dimensions);
+        }
+        return next;
+      });
+    }
     const selection = changes.getByType("select");
     if (!selection.length) return;
     setSelected((previous) => {
@@ -229,6 +298,8 @@ export function CodeGraphCanvas({
       selectionKeyCode="Shift"
       multiSelectionKeyCode={["Control", "Meta"]}
       onSelectionChange={handleSelection}
+      onNodeMouseEnter={(_, { id }) => setHovered(id)}
+      onNodeMouseLeave={() => setHovered(null)}
       onNodeDoubleClick={(_, { data: { node } }) => {
         if (node.kind === "folder" || node.kind === "repository")
           onOpenFolder?.(node.id);
@@ -236,6 +307,14 @@ export function CodeGraphCanvas({
     >
       <Background gap={20} size={1} />
       <Controls showInteractive={false} showFitView={false} />
+      {dense && !active.size && (
+        <Panel
+          position="bottom-right"
+          className="pointer-events-none rounded-md bg-background/90 px-2 py-1 text-xs text-muted-foreground"
+        >
+          Hover or select a card to see its connections
+        </Panel>
+      )}
     </ReactFlow>
   );
 }

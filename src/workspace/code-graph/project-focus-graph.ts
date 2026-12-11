@@ -10,9 +10,11 @@ type Bounds = { left: number; top: number; right: number; bottom: number };
 
 const COLUMN_WIDTH = 216;
 const ROW_HEIGHT = 84;
-const STUB_SIZE = 4;
+// Boundary chips match BoundaryChip's w-40 h-7 in flow units.
+const CHIP_WIDTH = 160;
+const CHIP_HEIGHT = 28;
 const STUB_INSET = 16;
-const STUB_SPACING = 32;
+const STUB_SPACING = 36;
 const PROJECT_CENTER_Y = 28;
 
 export function buildProjectFocusGraph(
@@ -45,40 +47,53 @@ export function buildProjectFocusGraph(
     })),
   ];
   const edges = [...detail.edges];
-  const kinds = new Map(overview.nodes.map(({ id, kind }) => [id, kind]));
+  const peers = new Map(overview.nodes.map((node) => [node.id, node]));
   const insetX = Math.min(STUB_INSET, (bounds.right - bounds.left) / 4);
   const insetY = Math.min(STUB_INSET, (bounds.bottom - bounds.top) / 4);
   const top = bounds.top + insetY;
-  const bottom = Math.max(top, bounds.bottom - insetY - STUB_SIZE);
+  const bottom = Math.max(top, bounds.bottom - insetY - CHIP_HEIGHT);
   for (const direction of ["incoming", "outgoing"] as const) {
     const incoming = direction === "incoming";
-    const groups = new Map<string, string[]>();
+    const groups = new Map<
+      string,
+      {
+        descriptions: string[];
+        items: NonNullable<CodeNode["boundary"]>["peers"];
+      }
+    >();
     for (const edge of overview.edges) {
       if ((incoming ? edge.target : edge.source) !== projectId) continue;
       const peer = incoming ? edge.source : edge.target;
       if (peer === projectId) continue;
-      const kind = kinds.get(peer);
+      const node = peers.get(peer);
+      const kind = node?.kind;
       const group =
         kind === "api" ? "API" : kind === "repository" ? "project" : kind;
-      if (group !== "API" && group !== "project" && group !== "package")
+      if (
+        !node ||
+        (group !== "API" && group !== "project" && group !== "package")
+      )
         continue;
-      const descriptions = groups.get(group);
-      if (descriptions) descriptions.push(edge.description);
-      else groups.set(group, [edge.description]);
+      const entry = groups.get(group) ?? { descriptions: [], items: [] };
+      entry.descriptions.push(edge.description);
+      entry.items.push({ id: node.id, label: node.label, kind: node.kind });
+      groups.set(group, entry);
     }
 
     if (!groups.size) continue;
     const x = incoming
       ? bounds.left + insetX
-      : bounds.right - insetX - STUB_SIZE;
+      : bounds.right - insetX - CHIP_WIDTH;
     const gaps = Math.max(1, groups.size - 1);
     const spacing = Math.min(STUB_SPACING, (bottom - top) / gaps);
     const span = (groups.size - 1) * spacing;
-    const center = project.row * ROW_HEIGHT + PROJECT_CENTER_Y - STUB_SIZE / 2;
+    const center =
+      project.row * ROW_HEIGHT + PROJECT_CENTER_Y - CHIP_HEIGHT / 2;
     let y = Math.max(top, Math.min(center - span / 2, bottom - span));
-    for (const [group, descriptions] of groups) {
+    for (const [group, { descriptions, items }] of groups) {
       const id = `boundary:${projectId}${direction}:${group}`;
       const count = descriptions.length;
+      items.sort((a, b) => a.label.localeCompare(b.label));
       const label = `${count} ${group}${count === 1 ? "" : "s"} ${direction}`;
       nodes.push({
         id,
@@ -86,6 +101,7 @@ export function buildProjectFocusGraph(
         label,
         detail: [label, ...descriptions].join("\n"),
         fileCount: 0,
+        boundary: { direction, peers: items },
         column: x / COLUMN_WIDTH,
         row: y / ROW_HEIGHT,
       });
@@ -93,7 +109,8 @@ export function buildProjectFocusGraph(
         id: `${id}:edge`,
         source: incoming ? id : projectId,
         target: incoming ? projectId : id,
-        label,
+        // The chip shows this label; repeating it on the line adds clutter.
+        label: "",
         description: `${project.label}: ${label}`,
       });
       y += spacing;

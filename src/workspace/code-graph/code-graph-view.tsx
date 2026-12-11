@@ -1,5 +1,5 @@
 import { ReactFlowProvider } from "@xyflow/react";
-import { useMemo, useState } from "react";
+import { type KeyboardEvent, useMemo, useState } from "react";
 import { InlineError } from "@/components/ui/inline-error";
 import { ContractDetail } from "../api-map/api-map-detail";
 import type { Contract } from "../api-map/api-map-model";
@@ -19,6 +19,26 @@ type Props = {
   selected: GraphContextItem[];
 };
 type Graph = { nodes: CodeNode[]; edges: CodeEdge[] };
+
+function openOnEnter(
+  event: KeyboardEvent<HTMLElement>,
+  open: (id: string) => void,
+) {
+  if (
+    event.key !== "Enter" ||
+    event.ctrlKey ||
+    event.metaKey ||
+    !(event.target instanceof HTMLElement)
+  )
+    return;
+  const id =
+    event.target.querySelector<HTMLElement>("[data-code-folder]")?.dataset
+      .codeFolder;
+  if (!id) return;
+  event.preventDefault();
+  event.stopPropagation();
+  open(id);
+}
 
 function filterGraph(graph: Graph, filter: string) {
   if (!filter) return graph;
@@ -74,6 +94,7 @@ function WorkspaceView({ onSelectionChange, selected }: Props) {
   const { scans, error, scanning, refresh } = useCodeGraph();
   const api = useApiMap();
   const [query, setQuery] = useState("");
+  const [focusRequest, setFocusRequest] = useState<{ id: string }>();
   const overview = useMemo(
     () => buildWorkspaceGraph(scans, api.contracts),
     [scans, api.contracts],
@@ -130,31 +151,22 @@ function WorkspaceView({ onSelectionChange, selected }: Props) {
       if (camera.focus === id) return;
       camera.showProject(node);
     } else if (node.kind === "folder") {
-      camera.updateFocus(id);
+      camera.openFolder(id);
     }
+  }
+
+  function focusItem(id: string) {
+    const node = overview.nodes.find((node) => node.id === id);
+    if (!node) return;
+    if (node.kind !== "repository") setFocusRequest({ id });
+    camera.focusItem(node);
   }
 
   return (
     <section
       aria-label="Code graph"
       className="flex h-full w-full min-h-0 min-w-0 flex-col"
-      onKeyDownCapture={(event) => {
-        if (
-          event.key !== "Enter" ||
-          event.ctrlKey ||
-          event.metaKey ||
-          !(event.target instanceof HTMLElement)
-        )
-          return;
-        const id =
-          event.target.querySelector<HTMLElement>("[data-code-folder]")?.dataset
-            .codeFolder;
-        if (id) {
-          event.preventDefault();
-          event.stopPropagation();
-          openNode(id);
-        }
-      }}
+      onKeyDownCapture={(event) => openOnEnter(event, openNode)}
     >
       <WorkspaceGraphToolbar
         focus={camera.focus}
@@ -173,7 +185,7 @@ function WorkspaceView({ onSelectionChange, selected }: Props) {
           setQuery("");
           camera.showOverview();
         }}
-        onOpenFolder={camera.updateFocus}
+        onOpenFolder={camera.openFolder}
         onQueryChange={(next) => {
           setQuery(next);
           onSelectionChange([]);
@@ -201,8 +213,8 @@ function WorkspaceView({ onSelectionChange, selected }: Props) {
       )}
       <div
         ref={camera.frame}
-        className="relative min-h-0 flex-1"
-        aria-busy={loading}
+        className={`relative min-h-0 flex-1 transition-opacity duration-150 ease-out motion-reduce:transition-none ${camera.faded ? "opacity-0" : "opacity-100"}`}
+        aria-busy={loading || camera.faded}
       >
         {ready && (
           <CodeGraphCanvas
@@ -210,6 +222,8 @@ function WorkspaceView({ onSelectionChange, selected }: Props) {
             onOpenFolder={openNode}
             onSelectionChange={onSelectionChange}
             onMoveEnd={camera.onMoveEnd}
+            onFocusItem={focusItem}
+            focusRequest={focusRequest}
           />
         )}
         {loading && !ready && (

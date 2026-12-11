@@ -240,7 +240,7 @@ export default function (pi) {
         const reply = await invokeHelper(entry.member, "instructions", active);
         if (reply.isError) throw new Error(reply.text || "Could not read AGENTS.md.");
         if (reply.text.length > instructionsLimit) throw new Error("AGENTS.md exceeds the instruction limit.");
-        return delegate({ ...entry, instructions: reply.text, repo, addresses, lead: true }, prompt, ctx.model, level, active, run);
+        return delegate({ ...entry, instructions: reply.text, repo, addresses, members: [...repos.values()].map(({ member }) => member), lead: true }, prompt, ctx.model, level, active, run);
       })().then(
         (answer) => report("finished", answer),
         (error) => {

@@ -40,6 +40,7 @@ const INSTALL: &str = r#"
 set -eu
 umask 022
 version=$1 url=$2 sum=$3 size=$4
+case $(uname -s) in Linux) ;; *) exit 25 ;; esac
 root="$HOME/.armetiq-server"
 dest="$root/pi-v$version"
 ready() { [ ! -L "$1" ] && [ -f "$1/pi" ] && [ -x "$1/pi" ] && [ "$("$1/pi" --version 2>/dev/null)" = "$version" ]; }
@@ -57,6 +58,7 @@ prune() {
     find "$root" -maxdepth 1 -name '.stage.*' -mmin +1440 -exec rm -rf -- {} + 2>/dev/null
 }
 if ready "$dest"; then prune || :; printf '%s\n' "$dest/pi"; exit 0; fi
+if [ -z "$url" ]; then uname -m; exit 30; fi
 mkdir -p "$root"
 stage=$(mktemp -d "$root/.stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -112,34 +114,27 @@ fn prepare(app_data: &Path, target: &Target) -> Result<Prepared, String> {
     if matches!(target, Target::Local) {
         return Err("Choose a WSL or SSH target for the ARMETIQ server.".into());
     }
-    let version = installer::installed_version(app_data)?
+    let installed_version = installer::installed_version(app_data)?
         .ok_or("Install the Pi engine in ARMETIQ before connecting to a remote machine.")?;
     let runner = Runner {
         target,
         trust_dir: &app_data.join("ssh"),
     };
-    let machine = runner.run(None, &["uname", "-sm"])?;
-    let machine = String::from_utf8_lossy(&machine.stdout);
-    let machine = machine
-        .trim()
-        .strip_prefix("Linux ")
-        .ok_or("The ARMETIQ server needs a Linux remote machine.")?;
-    let archive = installer::linux_archive(&version, machine)?;
-    let version = version.to_string();
-    let size = archive.size.to_string();
-    let output = runner.run_with_timeout(
-        &[
-            "sh",
-            "-c",
-            INSTALL,
-            "armetiq",
-            &version,
-            &archive.url,
-            &archive.sha256,
-            &size,
-        ],
-        INSTALL_TIMEOUT,
-    )?;
+    let version = installed_version.to_string();
+    let run = |url: &str, sum: &str, size: &str| {
+        runner.run_with_timeout(
+            &["sh", "-c", INSTALL, "armetiq", &version, url, sum, size],
+            INSTALL_TIMEOUT,
+        )
+    };
+    let output = run("", "", "")?;
+    let output = if output.status.code() == Some(30) {
+        let machine = String::from_utf8_lossy(&output.stdout);
+        let archive = installer::linux_archive(&installed_version, machine.trim())?;
+        run(&archive.url, &archive.sha256, &archive.size.to_string())?
+    } else {
+        output
+    };
     let failure = match output.status.code() {
         Some(0) => None,
         Some(20) => Some(
@@ -151,6 +146,7 @@ fn prepare(app_data: &Path, target: &Target) -> Result<Prepared, String> {
         }
         Some(23) => Some("Install sha256sum (coreutils) on the remote machine, then try again."),
         Some(24) => Some("The Pi engine couldn't be unpacked or started on the remote machine."),
+        Some(25) => Some("The ARMETIQ server needs a Linux remote machine."),
         _ => Some(
             "Could not install the Pi engine on the remote machine. Check free disk space and permissions in your home folder.",
         ),

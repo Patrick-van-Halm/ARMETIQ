@@ -9,6 +9,7 @@ import { outputStyle } from "./output-style.js";
 import { runPiWorker } from "./pi-rpc-worker.js";
 import { registerSkillReader } from "./skill-reading.js";
 import { workerPullRequestEvidence } from "./stack-task-state.js";
+import { nestedMemberBlock } from "./stack-worker-scope.js";
 import { registerTranscriptRedaction } from "./transcript-redaction.js";
 import { nameSubagent, onWorkerRecord, settleName } from "./subagent-runtime.js";
 
@@ -129,7 +130,7 @@ async function workerProcess({ member, skills }, signal) {
 }
 
 // Runs one task in a fresh repo worker. A lead can start subagents on the same repo; they cannot.
-export async function delegate(assignment, prompt, model, level, signal, run) {
+export async function delegate({ members, ...assignment }, prompt, model, level, signal, run) {
   const readEvidence = workerPullRequestEvidence();
   const publish = run.onUsage;
   const workerId = assignment.lead ? "lead" : `lead/${assignment.subagent}`;
@@ -139,6 +140,13 @@ export async function delegate(assignment, prompt, model, level, signal, run) {
   let outOfBandUsage = false;
   publish?.({ workerId, phase: "started" });
   try {
+    if (assignment.lead && members?.length > 1) {
+      const reply = await invokeHelper(assignment.member, "nestedmembers", signal, members);
+      if (reply.isError) throw new Error(reply.text || "Could not determine stack checkout scope.");
+      assignment.nestedMembers = JSON.parse(reply.text).map(({ path, member, gitlink }) => ({
+        path, address: assignment.addresses[member], gitlink,
+      })).sort((a, b) => b.path.length - a.path.length);
+    }
     return await runPiWorker({
       ...await workerProcess(assignment, signal),
       // Lets the worker's browser and research requests reach the caller's UI (`run.ui`).
@@ -186,7 +194,7 @@ export async function delegate(assignment, prompt, model, level, signal, run) {
   }
 }
 
-export function invokeHelper(member, action, signal, patterns) {
+export function invokeHelper(member, action, signal, payload) {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new Error("Stack work was cancelled."));
     const exe = helperExecutable();
@@ -208,7 +216,7 @@ export function invokeHelper(member, action, signal, patterns) {
       }
     });
     child.stdin.on("error", () => child.kill());
-    child.stdin.end(JSON.stringify({ member, action, ...(patterns && { patterns }) }));
+    child.stdin.end(JSON.stringify({ member, action, ...(action === "nestedmembers" ? { members: payload } : { patterns: payload }) }));
   });
 }
 
@@ -242,10 +250,16 @@ export default function (pi) {
     },
   });
   pi.on("input", () => assignment ? { action: "continue" } : { action: "handled" });
+  pi.on("tool_call", (event, ctx) => {
+    if (assignment?.nestedMembers?.length) return nestedMemberBlock(event, ctx.cwd, assignment.nestedMembers);
+  });
   pi.on("before_agent_start", (event) => ({
     systemPrompt: `ARMETIQ ${assignment.lead ? "lead worker" : `subagent ${assignment.subagent} of the lead worker`} for ${JSON.stringify(assignment.repo)}. ` +
       "Use the workspace tools only in the assigned checkout. Use bash for shell commands. " +
       "No credential file access. " +
+      (assignment.nestedMembers?.length
+        ? `Nested paths ${JSON.stringify(assignment.nestedMembers.map(({ path, address }) => ({ path, address })))} belong to the listed addresses; use HANDOFF TO instead of reading or editing them. `
+        : "") +
       (assignment.lead
         ? `Stack addresses: ${JSON.stringify(assignment.addresses)}. ` +
           "If blocked on another repo, stop with a checkpoint and HANDOFF TO <repo address>: <specific question>. Address replies to the sender. " +

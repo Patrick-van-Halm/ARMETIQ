@@ -209,6 +209,12 @@ pub fn build(
             })
             .and_then(|()| {
                 std::fs::write(
+                    scratch.join("stack-worker-scope.js"),
+                    include_str!("stack-worker-scope.js"),
+                )
+            })
+            .and_then(|()| {
+                std::fs::write(
                     scratch.join("stack-contracts.js"),
                     include_str!("stack-contracts.js"),
                 )

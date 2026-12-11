@@ -14,6 +14,7 @@ mod registry_dependencies;
 mod relationships;
 
 pub(crate) use agent::dispatch_helper;
+pub(crate) use relationships::nested_members;
 
 const MAX_FILES: usize = 20_000;
 const MAX_HITS: usize = 12_000;
@@ -298,7 +299,7 @@ mod tests {
         .unwrap();
         fs::write(
             parent.join("package.json"),
-            r#"{"workspaces":["dependencies/**"],"devDependencies":{"alias":"npm:@team/shared@^1"},"dependencies":{"external-example":"^1.0.0"}}"#,
+            r#"{"workspaces":["dependencies/**","packages/*","!packages/skip"],"devDependencies":{"alias":"npm:@team/shared@^1"},"dependencies":{"external-example":"^1.0.0"}}"#,
         )
         .unwrap();
         fs::write(
@@ -307,6 +308,41 @@ mod tests {
         )
         .unwrap();
         fs::write(child.join("package.json"), r#"{"name":"@team/shared"}"#).unwrap();
+        for folder in ["packages/vendor", "packages/skip", "unlisted/copy"] {
+            fs::create_dir_all(parent.join(folder)).unwrap();
+            fs::write(
+                parent.join(folder).join("package.json"),
+                r#"{"name":"@team/shared","version":"0.1.0"}"#,
+            )
+            .unwrap();
+        }
+        let gitlink = "160000,1234567890123456789012345678901234567890,dependencies/@team/shared";
+        assert!(
+            runner
+                .git(
+                    parent.to_str().unwrap(),
+                    &["update-index", "--add", "--cacheinfo", gitlink]
+                )
+                .unwrap()
+                .status
+                .success()
+        );
+        let repos = [&parent, &child].map(|root| {
+            (
+                root.file_name().unwrap().to_string_lossy().into_owned(),
+                Target::Local,
+                root.to_string_lossy().into_owned(),
+            )
+        });
+        let nested = nested_members(repos.to_vec(), 0, temp.path()).unwrap();
+        assert_eq!(
+            serde_json::to_value(nested).unwrap(),
+            serde_json::json!([
+                { "path": "dependencies/@team/shared", "member": 1, "gitlink": true },
+                { "path": "packages/vendor", "member": 1, "gitlink": false }
+            ])
+        );
+
         let mut scans = [parent, child].map(|root| {
             let label = root.file_name().unwrap().to_string_lossy().into_owned();
             scan_repo(

@@ -13,6 +13,11 @@ export type CodeNode = GraphContextItem & {
   fileCount: number;
   subtitle?: string;
   packageUrl?: string;
+  /** Set on boundary nodes: the items this project links to beyond the view. */
+  boundary?: {
+    direction: "incoming" | "outgoing";
+    peers: { id: string; label: string; kind: CodeNode["kind"] }[];
+  };
   column: number;
   row: number;
 };

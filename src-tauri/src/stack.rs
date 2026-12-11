@@ -327,9 +327,11 @@ pub(crate) fn manifest_repos(
     checkout: &Path,
     manifest: &Path,
 ) -> Result<Vec<(String, Target, String)>, String> {
-    let main = if manifest == checkout.join(STACK) {
+    // The host canonicalizes the manifest (`\\?\` on Windows); the session cwd is not.
+    let canonical = fs::canonicalize(checkout).map_err(|e| error("Could not open checkout", e))?;
+    let main = if manifest == canonical.join(STACK) {
         checkout
-    } else if manifest == checkout.join(GROUP) {
+    } else if manifest == canonical.join(GROUP) {
         checkout
             .parent()
             .and_then(Path::parent)
@@ -652,6 +654,7 @@ pub fn manifest(workspace: &Workspace) -> PathBuf {
 #[serde(rename_all = "lowercase")]
 enum Action {
     Instructions,
+    NestedMembers,
     Checkout,
     Search,
 }
@@ -661,6 +664,7 @@ struct ToolRequest {
     member: Member,
     action: Action,
     patterns: Option<Vec<String>>,
+    members: Option<Vec<Member>>,
 }
 
 fn instructions(member: &Member, runner: &Runner<'_>) -> Result<String, String> {
@@ -712,6 +716,21 @@ fn tool(request: ToolRequest, trust: &Path) -> Result<(String, bool), String> {
     };
     match request.action {
         Action::Instructions => Ok((instructions(&member, &runner)?, false)),
+        Action::NestedMembers => {
+            let members = request.members.ok_or("Missing stack members.")?;
+            let source = members
+                .iter()
+                .position(|entry| {
+                    entry.target == request.member.target
+                        && same_path(&entry.target, &entry.path, &request.member.path)
+                })
+                .ok_or("Worker checkout is not in this stack.")?;
+            let nested = crate::code_graph::nested_members(member_repos(members), source, trust)?;
+            Ok((
+                serde_json::to_string(&nested).map_err(|e| e.to_string())?,
+                false,
+            ))
+        }
         Action::Search => crate::stack_search::search(&runner, &member.path, request.patterns),
         Action::Checkout if matches!(member.target, Target::Local) => Ok((member.path, false)),
         Action::Checkout => Err("Choose a local stack checkout.".into()),

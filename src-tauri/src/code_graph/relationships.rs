@@ -12,6 +12,10 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+mod worker_scope;
+
+pub(crate) use worker_scope::nested_members;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub(super) enum Kind {
     Submodule,
@@ -49,7 +53,7 @@ pub(super) struct ExternalPackage {
 }
 
 fn external_packages(
-    manifests: &BTreeMap<&str, String>,
+    manifests: &BTreeMap<String, String>,
     git: impl Fn(&[&str]) -> Option<String>,
 ) -> Vec<ExternalPackage> {
     let read_lock = |pathspec| {
@@ -74,7 +78,7 @@ fn external_packages(
         packages.extend(npm_dependencies::parse(text, lockfile.as_deref()));
     }
     for (name, ecosystem) in ecosystems::MANIFESTS {
-        if let Some(text) = manifests.get(name) {
+        if let Some(text) = manifests.get(*name) {
             let lockfile = match ecosystem {
                 Ecosystem::Cargo => read_lock(":(top,literal)Cargo.lock"),
                 Ecosystem::Go | Ecosystem::Python => None,
@@ -174,13 +178,7 @@ impl Metadata {
         files: &[String],
         stack: bool,
     ) -> (Self, Vec<ExternalPackage>) {
-        let git = |args: &[&str]| {
-            let output = runner.git(root, args).ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            String::from_utf8(output.stdout).ok()
-        };
+        let git = |args: &[&str]| git_text(runner, root, args);
         let has = |path| files.iter().any(|file| file == path);
         let origin = stack
             .then(|| git(&["config", "--null", "--get", "remote.origin.url"]))
@@ -206,45 +204,14 @@ impl Metadata {
             .filter(|name| has(name))
             .map(|name| format!(":(top,literal){name}"))
             .collect();
-        let package_files = if pathspecs.is_empty() {
-            None
-        } else {
-            let args: Vec<_> = [
-                "grep",
-                "--untracked",
-                "--no-color",
-                "--no-textconv",
-                "--no-line-number",
-                "-H",
-                "-z",
-                "-I",
-                "-e",
-                "^",
-                "--",
-            ]
-            .into_iter()
-            .chain(pathspecs.iter().map(String::as_str))
-            .collect();
-            git(&args)
-        };
-        let mut manifests = BTreeMap::<_, String>::new();
-        for (file, line) in package_files
-            .as_deref()
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|row| row.split_once('\0'))
-        {
-            let content = manifests.entry(file).or_default();
-            content.push_str(line);
-            content.push('\n');
-        }
+        let manifests = read_manifests(git, &pathspecs);
         let package = manifests
             .get("package.json")
             .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok());
         let packages = ecosystems::MANIFESTS
             .iter()
             .filter_map(|(name, ecosystem)| {
-                let package = ecosystems::parse(*ecosystem, manifests.get(name)?)?;
+                let package = ecosystems::parse(*ecosystem, manifests.get(*name)?)?;
                 Some(((*ecosystem).into(), package))
             })
             .collect();
@@ -298,6 +265,53 @@ impl Metadata {
             Pattern::new(path).ok().map(|pattern| (include, pattern))
         })
     }
+}
+
+fn git_text(runner: &Runner<'_>, root: &str, args: &[&str]) -> Option<String> {
+    let output = runner.git(root, args).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+fn read_manifests(
+    git: impl Fn(&[&str]) -> Option<String>,
+    pathspecs: &[String],
+) -> BTreeMap<String, String> {
+    let package_files = if pathspecs.is_empty() {
+        None
+    } else {
+        let args: Vec<_> = [
+            "grep",
+            "--untracked",
+            "--no-color",
+            "--no-textconv",
+            "--no-line-number",
+            "-H",
+            "-z",
+            "-I",
+            "-e",
+            "^",
+            "--",
+        ]
+        .into_iter()
+        .chain(pathspecs.iter().map(String::as_str))
+        .collect();
+        git(&args)
+    };
+    let mut manifests = BTreeMap::<String, String>::new();
+    for (file, line) in package_files
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|row| row.split_once('\0'))
+    {
+        let content = manifests.entry(file.to_owned()).or_default();
+        content.push_str(line);
+        content.push('\n');
+    }
+    manifests
 }
 
 fn parse_submodules(config: &str) -> Vec<Submodule> {
@@ -366,53 +380,70 @@ fn add(links: &mut Vec<Relationship>, repo: usize, kind: Kind) {
     }
 }
 
-fn links_for(scans: &[RepoScan], source: usize) -> Vec<Relationship> {
-    let parent = &scans[source];
-    let path = |value: &str| {
+fn relative_checkout(parent: &RepoScan, child: &RepoScan) -> Option<String> {
+    if parent.target != child.target {
+        return None;
+    }
+    let normalize = |value: &str| {
         if parent.metadata.windows {
-            value.replace('\\', "/")
+            value.replace('\\', "/").to_ascii_lowercase()
         } else {
             value.to_owned()
         }
     };
-    let root = path(&parent.path);
-    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let prefix = format!("{}/", normalize(&parent.path).trim_end_matches('/'));
+    let path = normalize(&child.path);
+    let relative = path.strip_prefix(&prefix)?;
+    (!relative.is_empty()).then(|| {
+        // Keep the original casing in the prompt and Git pathspecs.
+        child.path[child.path.len() - relative.len()..]
+            .replace(if parent.metadata.windows { '\\' } else { '/' }, "/")
+    })
+}
+
+fn workspace_matches(patterns: &[(bool, Pattern)], relative: &str) -> bool {
+    patterns.iter().fold(false, |matched, (include, pattern)| {
+        if pattern.matches_with(
+            relative,
+            MatchOptions {
+                require_literal_separator: true,
+                require_literal_leading_dot: true,
+                ..MatchOptions::new()
+            },
+        ) {
+            *include
+        } else {
+            matched
+        }
+    })
+}
+
+fn checkout_links(scans: &[RepoScan], source: usize, mut emit: impl FnMut(usize, Kind, &str)) {
+    let parent = &scans[source];
     let candidates: Vec<_> = scans
         .iter()
         .enumerate()
         .filter(|(index, scan)| *index != source && !scan.files.is_empty())
-        .map(|(index, scan)| {
-            let relative = (scan.target == parent.target)
-                .then(|| path(&scan.path))
-                .and_then(|full| full.strip_prefix(&prefix).map(str::to_owned));
-            (index, scan, relative)
-        })
+        .map(|(index, scan)| (index, scan, relative_checkout(parent, scan)))
         .collect();
-    let mut links = Vec::new();
     let patterns: Vec<_> = parent.metadata.workspace_patterns().collect();
-    let workspace_matches = |relative: &str| {
-        patterns.iter().fold(false, |matched, (include, pattern)| {
-            if pattern.matches_with(
-                relative,
-                MatchOptions {
-                    require_literal_separator: true,
-                    require_literal_leading_dot: true,
-                    ..MatchOptions::new()
-                },
-            ) {
-                *include
-            } else {
-                matched
-            }
-        })
-    };
     for (index, scan, relative) in &candidates {
-        if scan.metadata.package.is_some() && relative.as_deref().is_some_and(workspace_matches) {
-            add(&mut links, *index, Kind::Workspace);
+        if let Some(path) = relative
+            .as_deref()
+            .filter(|path| workspace_matches(&patterns, path))
+            && scan.metadata.package.is_some()
+        {
+            emit(*index, Kind::Workspace, path);
         }
     }
     for module in &parent.metadata.submodules {
         let module_path = module.path.trim_start_matches("./").trim_end_matches('/');
+        if module_path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        {
+            continue;
+        }
         let exact = candidates
             .iter()
             .find(|(_, _, relative)| relative.as_deref() == Some(module_path));
@@ -428,12 +459,17 @@ fn links_for(scans: &[RepoScan], source: usize) -> Vec<Relationship> {
             matching.next().is_none().then_some(only)
         });
         if let Some((index, scan, _)) = matched {
-            add(&mut links, *index, Kind::Submodule);
-            if scan.metadata.package.is_some() && workspace_matches(module_path) {
-                add(&mut links, *index, Kind::Workspace);
+            emit(*index, Kind::Submodule, module_path);
+            if scan.metadata.package.is_some() && workspace_matches(&patterns, module_path) {
+                emit(*index, Kind::Workspace, module_path);
             }
         }
     }
+}
+
+fn links_for(scans: &[RepoScan], source: usize) -> Vec<Relationship> {
+    let mut links = Vec::new();
+    checkout_links(scans, source, |repo, kind, _| add(&mut links, repo, kind));
     links
 }
 
