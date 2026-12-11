@@ -238,6 +238,10 @@ test("independent leads overlap without letting later work bypass an exclusive t
   assert.match((await run.steer(repo, "Priority changed")).content[0].text, /Multiple leads/);
   backendLead.acceptPrompt();
   assert.equal((await run.steer(repo, "Prioritize API compatibility", backend)).isError, false);
+  const repeat = await run.start({ repo, prompt: " review the  BACKEND", parallel: true });
+  assert.equal(repeat.isError, true);
+  assert.match(repeat.content[0].text, new RegExp(`${backend}\\) is already running.*do not start it again`));
+  assert.equal(workers.size, 2, "a repeated pending assignment must not start another worker");
   assert.deepEqual(frontendLead.messages, []);
   assert.deepEqual(backendLead.messages, ["Prioritize API compatibility"]);
 

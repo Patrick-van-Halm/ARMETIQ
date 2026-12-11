@@ -253,9 +253,12 @@ export default function (pi) {
   pi.on("tool_call", (event, ctx) => {
     if (assignment?.nestedMembers?.length) return nestedMemberBlock(event, ctx.cwd, assignment.nestedMembers);
   });
-  pi.on("before_agent_start", (event) => ({
-    systemPrompt: `ARMETIQ ${assignment.lead ? "lead worker" : `subagent ${assignment.subagent} of the lead worker`} for ${JSON.stringify(assignment.repo)}. ` +
-      "Use the workspace tools only in the assigned checkout. Use bash for shell commands. " +
+  // A section keeps Pi's base prompt (working directory, tool guidelines) and the batching rules
+  // token-tools.js adds; replacing the whole prompt dropped them and workers fell back to bash.
+  pi.on("before_agent_start", (event) => {
+    event.systemPromptOptions.sections ??= {};
+    event.systemPromptOptions.sections.armetiq_worker = `ARMETIQ ${assignment.lead ? "lead worker" : `subagent ${assignment.subagent} of the lead worker`} for ${JSON.stringify(assignment.repo)}. ` +
+      "Use the workspace tools only in the assigned checkout, which is the working directory; do not prefix commands with cd to it. " +
       "No credential file access. " +
       (assignment.nestedMembers?.length
         ? `Nested paths ${JSON.stringify(assignment.nestedMembers.map(({ path, address }) => ({ path, address })))} belong to the listed addresses; use HANDOFF TO instead of reading or editing them. `
@@ -269,9 +272,8 @@ export default function (pi) {
       "Summarize findings, changes and checks, not transcripts.\n\n" +
       `${outputStyle}\n\n` +
       `Root AGENTS.md for this checkout only:\n${assignment.instructions || "(none)"}` +
-            (assignment.skills?.length ? `\n\nOutline applicable skills with read_skill, then read relevant sections and prerequisites. Batch independent skill calls with codemode. Enabled skills: ${JSON.stringify(assignment.skills.map(({ name }, index) => ({ id: index + 1, name })))}` : "") +
-      (event.systemPromptOptions?.sections?.armetiq_more_tools ? `\n\n${event.systemPromptOptions.sections.armetiq_more_tools}` : ""),
-  }));
+      (assignment.skills?.length ? `\n\nOutline applicable skills with read_skill, then read relevant sections and prerequisites. Batch independent skill calls with codemode. Enabled skills: ${JSON.stringify(assignment.skills.map(({ name }, index) => ({ id: index + 1, name })))}` : "");
+  });
 
   registerSkillReader(pi, (id) => {
     const skills = assignment?.skills;

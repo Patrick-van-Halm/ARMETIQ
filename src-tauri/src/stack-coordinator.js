@@ -160,6 +160,12 @@ export default function (pi) {
       const addresses = [...repos.keys()];
       const label = repo.replace(/^\d+:/, "");
       // The lead runs in the background, so one repo's handoff reaches the coordinator while others work.
+      // Repeating a pending assignment word for word restarts work the original is still doing.
+      const assignment = prompt.replace(/\s+/g, " ").trim().toLowerCase();
+      const repeated = [...(tasksByRepo.get(repo)?.values() ?? [])].find((task) => task.assignment === assignment);
+      if (repeated) {
+        return toolResult(`${repo} (${repeated.id}) is already ${repeated.started ? "running" : "queued"} with this assignment. Its report arrives as a message; do not start it again. Use repo_steer with this ID to change it.`, true);
+      }
       const controller = new AbortController();
       const tasks = tasksByRepo.get(repo) ?? new Map();
       tasksByRepo.set(repo, tasks);
@@ -167,7 +173,7 @@ export default function (pi) {
       const previous = [...tasks.values()].filter((task) => !parallel || !task.parallel).map((task) => task.done);
       const level = pi.getThinkingLevel();
       const id = randomUUID();
-      const task = { id, parallel, started: false };
+      const task = { id, parallel, started: false, assignment };
       const queuedAt = Date.now();
       let startedAt;
       let lastProgressAt;
