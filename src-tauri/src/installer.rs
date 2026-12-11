@@ -1,7 +1,7 @@
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -188,18 +188,60 @@ fn latest_release(client: &Client) -> Result<Release, String> {
 }
 
 /// A Linux engine archive pinned to `version`: its URL, size and SHA-256 from the release.
+#[derive(Deserialize, Serialize)]
 pub struct LinuxArchive {
     pub url: String,
     pub size: u64,
     pub sha256: String,
 }
 
-pub fn linux_archive(version: &Version, machine: &str) -> Result<LinuxArchive, String> {
+/// Release assets are immutable per tag, so the metadata is saved in app data. Cold installs on
+/// many remotes then share one GitHub API call; the remote still verifies size and SHA-256.
+pub fn linux_archive(
+    app_data: &Path,
+    version: &Version,
+    machine: &str,
+) -> Result<LinuxArchive, String> {
     let name = match machine {
         "x86_64" | "amd64" => "pi-linux-x64.tar.gz",
         "aarch64" | "arm64" => "pi-linux-arm64.tar.gz",
         _ => return Err("The remote machine's processor isn't supported. ARMETIQ server needs x64 or ARM64 Linux.".into()),
     };
+    let cache = app_data
+        .join("pi-linux-archives")
+        .join(format!("v{version}-{name}.json"));
+    if let Some(archive) = cached_archive(&cache, version, name) {
+        return Ok(archive);
+    }
+    let archive = fetch_linux_archive(version, name)?;
+    // A failed cache write only costs a later API call.
+    let _ = save_archive(&cache, &archive);
+    Ok(archive)
+}
+
+fn cached_archive(cache: &Path, version: &Version, name: &str) -> Option<LinuxArchive> {
+    let archive: LinuxArchive = serde_json::from_slice(&fs::read(cache).ok()?).ok()?;
+    let valid = archive.url == format!("{RELEASE_DOWNLOAD}/v{version}/{name}")
+        && (1..=MAX_ARCHIVE).contains(&archive.size)
+        && archive.sha256.len() == 64
+        && archive
+            .sha256
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    valid.then_some(archive)
+}
+
+fn save_archive(cache: &Path, archive: &LinuxArchive) -> Result<(), String> {
+    let dir = cache.parent().ok_or("No cache folder.")?;
+    fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|error| error.to_string())?;
+    serde_json::to_writer(&mut file, archive).map_err(|error| error.to_string())?;
+    // Concurrent starts write identical contents, so replacing an existing file is safe.
+    file.persist(cache).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn fetch_linux_archive(version: &Version, name: &str) -> Result<LinuxArchive, String> {
     let client = download_client()?;
     let release = fetch_release(&client, &format!("{RELEASE_TAG_API}/v{version}"))?;
     if &release.version()? != version {
@@ -531,6 +573,31 @@ pub(crate) fn publish(_: &Path, _: &Path) -> io::Result<()> {
 mod tests {
     use super::entry_path;
     use std::path::Path;
+
+    #[test]
+    fn linux_archive_cache_is_used_only_when_it_matches_the_pinned_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("archive.json");
+        let version = semver::Version::new(1, 2, 3);
+        let name = "pi-linux-x64.tar.gz";
+        let archive = super::LinuxArchive {
+            url: format!("{}/v1.2.3/{name}", super::RELEASE_DOWNLOAD),
+            size: 42,
+            sha256: "a".repeat(64),
+        };
+        assert!(super::cached_archive(&cache, &version, name).is_none());
+        super::save_archive(&cache, &archive).unwrap();
+        let hit = super::cached_archive(&cache, &version, name).unwrap();
+        assert_eq!(
+            (hit.url, hit.size, hit.sha256),
+            (archive.url, 42, "a".repeat(64))
+        );
+        // Another version, another asset or a tampered digest falls back to fetching.
+        assert!(super::cached_archive(&cache, &semver::Version::new(1, 2, 4), name).is_none());
+        assert!(super::cached_archive(&cache, &version, "pi-linux-arm64.tar.gz").is_none());
+        std::fs::write(&cache, r#"{"url":"x","size":42,"sha256":"zz"}"#).unwrap();
+        assert!(super::cached_archive(&cache, &version, name).is_none());
+    }
 
     #[test]
     fn archive_assets_cannot_escape_or_alias_windows_paths() {

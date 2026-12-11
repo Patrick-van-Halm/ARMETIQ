@@ -32,7 +32,7 @@ const fakeWorker = moduleUrl(`
   }
 `);
 // Pi normally supplies TypeBox. This harness dispatches already validated tool arguments.
-const schemas = moduleUrl("export const Type = { Object: (value) => value, String: (value) => value, Optional: (value) => value, Boolean: () => ({}) };");
+const schemas = moduleUrl("export const Type = new Proxy({}, { get: () => (value) => value ?? {} });");
 const imports = registerHooks({
   resolve(specifier, context, next) {
     if (context.parentURL === coordinator && specifier === "./stack-worker.js") return next(fakeWorker, context);
@@ -242,7 +242,9 @@ test("independent leads overlap without letting later work bypass an exclusive t
   assert.deepEqual(backendLead.messages, ["Prioritize API compatibility"]);
 
   await assertReport(run, "Review the frontend", frontend);
-  assert.equal((await run.steer(repo, "Finished lead", frontend)).isError, true);
+  const late = await run.steer(repo, "Finished lead", frontend);
+  assert.equal(late.isError, true);
+  assert.match(late.content[0].text, /already finished.*do not restart/, "a late steer says the task already reported");
   assert.equal((await run.steer(repo, "One lead remains")).isError, false);
   assert.equal(workers.size, 2, "one active reader must still block the writer");
   await assertReport(run, "Review the backend", backend);

@@ -105,6 +105,8 @@ export default function (pi) {
   // Running and queued repo workers, so the run stays open until each reports and Stop can end them.
   const jobs = new Set();
   const tasksByRepo = new Map();
+  // Final status by task ID, so a late steer is told the task already reported.
+  const ended = new Map();
   const deliver = reportDelivery(pi, {
     working: () => jobs.size > 0,
     stopAll: () => {
@@ -127,6 +129,9 @@ export default function (pi) {
         return toolResult(`${repo}: Multiple leads are running. Specify a task ID: ${active.map((task) => task.id).join(", ")}.`, true);
       }
       const steer = (id ? active.find((task) => task.id === id) : active[0])?.steer;
+      if (!steer && ended.has(id)) {
+        return toolResult(`${repo}: Task ${id} already ${ended.get(id)}, so it cannot be steered. Its report has arrived or arrives as a message; do not restart it for this.`, true);
+      }
       if (!steer) return toolResult(`${repo}: No running lead is ready to steer.`, true);
       try {
         const reply = await steer(message);
@@ -214,6 +219,7 @@ export default function (pi) {
       if (signal?.aborted || steered) onAbort();
       else signal?.addEventListener("abort", onAbort, { once: true });
       const report = (status, answer) => {
+        ended.set(id, status);
         tasks.delete(id);
         if (!tasks.size) tasksByRepo.delete(repo);
         jobs.delete(controller);
