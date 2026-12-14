@@ -19,6 +19,33 @@ pub struct Workspace {
     pub stack_name: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stack_repos: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stack_members: Vec<StackMember>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StackMember {
+    label: String,
+    root: PathBuf,
+    path: String,
+    environment: String,
+}
+
+impl Workspace {
+    pub(crate) fn load_stack_members(&mut self) -> Result<(), String> {
+        self.stack_members = crate::stack::file_repos(self)?
+            .into_iter()
+            .map(|(label, target, path)| {
+                Ok(StackMember {
+                    root: crate::stack::virtual_member_root(&target, &path)?,
+                    label,
+                    path,
+                    environment: crate::stack::target_label(&target),
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -465,6 +492,7 @@ fn resolve(path: &Path, missing: MissingRepo) -> Result<Workspace, String> {
         linked,
         stack_name: None,
         stack_repos: Vec::new(),
+        stack_members: Vec::new(),
     })
 }
 
@@ -851,7 +879,12 @@ mod tests {
         checked_git(&main, &["worktree", "add", "--detach", "linked"]).unwrap();
         assert!(restore(&data).unwrap().is_none());
         remember(&data, &main_workspace, Some("previous-session")).unwrap();
-        remember(&data, &open(&linked, true).unwrap(), Some("selected-session")).unwrap();
+        remember(
+            &data,
+            &open(&linked, true).unwrap(),
+            Some("selected-session"),
+        )
+        .unwrap();
 
         let (restored, session_id) = restore(&data).unwrap().unwrap();
         assert_eq!(session_id.as_deref(), Some("selected-session"));

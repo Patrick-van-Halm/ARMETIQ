@@ -14,7 +14,9 @@ import {
 export const subagentNotice = "armetiq-subagent:";
 const reportType = "armetiq-subagent";
 
-function readStatus(value: unknown): SubagentStatus | undefined {
+export function readSubagentStatus(
+  value: unknown,
+): Exclude<SubagentStatus, "Awaiting report" | "Interrupted"> | undefined {
   switch (value) {
     case "queued":
       return "Queued";
@@ -53,7 +55,7 @@ function readNestedSubagentCall(value: unknown): SubagentEntry["nested"] {
   };
 }
 
-function readRun(value: unknown): SubagentRun | undefined {
+export function readWorkerRun(value: unknown): SubagentRun | undefined {
   const run = record(value);
   if (
     typeof run?.id !== "string" ||
@@ -69,7 +71,7 @@ function readRun(value: unknown): SubagentRun | undefined {
     const nested = readNestedSubagentCall(entry.nested);
     const subagent =
       entry.role === "tool" && entry.subagent !== undefined
-        ? readRun(entry.subagent)
+        ? readWorkerRun(entry.subagent)
         : undefined;
     if (
       entry.nested !== undefined &&
@@ -106,12 +108,22 @@ function readRun(value: unknown): SubagentRun | undefined {
 /** The worker a `subagent` tool result names, and whether the call started, answered or followed up with it. */
 export function readSubagent(
   result: unknown,
-): Pick<ToolActivity, "subagent" | "delegation"> {
+): Pick<
+  ToolActivity,
+  "subagent" | "delegation" | "stackRepo" | "replayedTaskId"
+> {
   const details = record(record(result)?.details);
-  const subagent = readRun(details?.subagent);
+  const subagent = readWorkerRun(details?.subagent);
   const action = details?.action;
+  const { stackRepo, taskId } = details ?? {};
   return {
     ...(subagent && { subagent }),
+    ...(typeof stackRepo === "string" && stackRepo && { stackRepo }),
+    ...(action === "replayed" &&
+      typeof taskId === "string" &&
+      taskId && {
+        replayedTaskId: taskId,
+      }),
     ...((action === "started" ||
       action === "answered" ||
       action === "followed-up") && { delegation: action }),
@@ -123,9 +135,9 @@ export function readSubagentReport(value: unknown): SubagentReport | undefined {
   const message = record(value);
   if (message?.customType !== reportType) return undefined;
   const details = record(message.details);
-  const run = readRun(details?.subagent);
+  const run = readWorkerRun(details?.subagent);
   const report = record(details?.report);
-  const status = readStatus(report?.status);
+  const status = readSubagentStatus(report?.status);
   if (
     !run ||
     !status ||
@@ -139,9 +151,13 @@ export function readSubagentReport(value: unknown): SubagentReport | undefined {
   return {
     kind: "subagent-report",
     id:
-      typeof message.id === "string" && message.id
-        ? message.id
-        : crypto.randomUUID(),
+      run.repo && status !== "Waiting"
+        ? `stack-report:${run.id}`
+        : typeof details?.attemptId === "string" && details.attemptId
+          ? `worker-report:${details.attemptId}:${status}`
+          : typeof message.id === "string" && message.id
+            ? message.id
+            : crypto.randomUUID(),
     status,
     text: report.text,
     durationMs: readDuration(report.durationMs),
@@ -150,6 +166,28 @@ export function readSubagentReport(value: unknown): SubagentReport | undefined {
       typeof timestamp === "string" ? Date.parse(timestamp) : timestamp,
     ),
   };
+}
+
+export function interruptWorkers(workers: LiveSubagent[]): LiveSubagent[] {
+  return workers.map((worker) =>
+    worker.status === "Running" ||
+    worker.status === "Queued" ||
+    worker.status === "Waiting" ||
+    worker.status === "Awaiting report" ||
+    (worker.repo && !worker.reported && worker.status !== "Interrupted")
+      ? { ...worker, status: "Interrupted" }
+      : worker,
+  );
+}
+
+export function upsertSubagent(
+  subagents: LiveSubagent[],
+  next: LiveSubagent,
+): LiveSubagent[] {
+  const index = subagents.findIndex(({ id }) => id === next.id);
+  return index < 0
+    ? [...subagents, next]
+    : subagents.map((item, i) => (i === index ? next : item));
 }
 
 /** Merges a live worker snapshot from a notice into the status list. */
@@ -163,19 +201,41 @@ export function applySubagentNotice(
   } catch {
     return subagents;
   }
-  const run = readRun(value);
+  const run = readWorkerRun(value);
   const data = record(value);
-  const status = readStatus(data?.status);
+  const status = readSubagentStatus(data?.status);
   if (!run || !status) return subagents;
-  const next: LiveSubagent = {
-    ...run,
-    status,
-    task: typeof data?.task === "string" ? data.task : "",
-    startedAt: readTimestamp(data?.startedAt),
-    lastProgressAt: readTimestamp(data?.lastProgressAt),
-    result: typeof data?.result === "string" ? data.result : undefined,
+  const previous = run.repo
+    ? subagents.find(({ id }) => id === run.id)
+    : undefined;
+  if (
+    previous &&
+    (previous.status === "Finished" ||
+      previous.status === "Failed" ||
+      previous.status === "Stopped" ||
+      previous.status === "Timed out") &&
+    (status === "Queued" || status === "Running")
+  )
+    return subagents;
+  const updatedAt = readTimestamp(data?.updatedAt);
+  const offset = updatedAt === undefined ? 0 : Date.now() - updatedAt;
+  const localTime = (value: unknown) => {
+    const time = readTimestamp(value);
+    return time === undefined ? undefined : time + offset;
   };
-  return subagents.some(({ id }) => id === next.id)
-    ? subagents.map((item) => (item.id === next.id ? next : item))
-    : [...subagents, next];
+  return upsertSubagent(subagents, {
+    ...previous,
+    ...run,
+    transcript: run.transcript.length
+      ? run.transcript
+      : (previous?.transcript ?? []),
+    status: previous?.reported ? previous.status : status,
+    task: typeof data?.task === "string" ? data.task : (previous?.task ?? ""),
+    startedAt: localTime(data?.startedAt) ?? previous?.startedAt,
+    lastProgressAt: localTime(data?.lastProgressAt) ?? previous?.lastProgressAt,
+    result:
+      previous?.result ??
+      (typeof data?.result === "string" ? data.result : undefined),
+    callId: typeof data?.callId === "string" ? data.callId : previous?.callId,
+  });
 }

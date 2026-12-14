@@ -1,35 +1,28 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, Minus, Plus } from "lucide-react";
+import { Minus, Plus } from "lucide-react";
 import { Tabs } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { HoverCard } from "@/components/ui/hover-card";
-import { RevealLabel } from "@/components/ui/reveal-label";
-import { isSshFolder } from "@/display-path";
-import { displayPath } from "../workspace-sidebar";
+import { remoteFolder } from "@/display-path";
+import {
+  type Confirmation,
+  ConsoleConfirmDialog,
+} from "./console-confirm-dialog";
+import {
+  type ConsoleTab,
+  isLive,
+  MAX_TABS,
+  readConsoleLayout,
+  type TerminalStatus,
+  terminalDirectory,
+  writeConsoleLayout,
+} from "./console-layout";
+import { ConsoleNewTab, type ShellProfile } from "./console-new-tab";
 import { ConsoleTabItem } from "./console-tab-item";
 import type { ConsoleRun, ConsoleTask } from "./console-task";
 import { ConsoleTerminal } from "./console-terminal";
 import { useConsoleZoom } from "./use-console-zoom";
-
-const MAX_TABS = 16;
-
-type ShellProfile = { id: string; label: string };
-
-type ConsoleTab = {
-  id: string;
-  cwd: string;
-  number: number;
-  profile: string;
-  task?: ConsoleTask;
-  name?: string;
-};
 
 function zoomTarget(tab: ConsoleTab) {
   return tab.task ? `task:${tab.task.kind}` : `shell:${tab.profile}`;
@@ -37,37 +30,70 @@ function zoomTarget(tab: ConsoleTab) {
 
 /** WSL and SSH folders always open a shell on that machine. */
 function remoteShell(cwd: string | undefined) {
-  if (isSshFolder(cwd)) return "SSH";
-  if (/^\\\\(\?\\UNC\\)?(wsl\.localhost|wsl\$)\\/i.test(cwd ?? ""))
-    return "WSL";
-  return null;
+  return cwd ? remoteFolder(cwd)?.kind.toUpperCase() : undefined;
 }
 
-function makeTab(cwd: string, number: number, profile = "default"): ConsoleTab {
-  return { id: crypto.randomUUID(), cwd, number, profile };
+function makeTab(
+  cwd: string,
+  number: number,
+  profile = "default",
+  task?: ConsoleTask,
+): ConsoleTab {
+  return {
+    id: crypto.randomUUID(),
+    cwd,
+    number,
+    profile,
+    ...(task ? { task } : {}),
+    ...newSession(),
+  };
+}
+
+function newSession() {
+  return {
+    session: crypto.randomUUID(),
+    status: "starting" as const,
+    unread: false,
+  };
+}
+
+function publishTerminalCount(root: string, count: number) {
+  window.dispatchEvent(
+    new CustomEvent("armetiq:terminal-count", { detail: { root, count } }),
+  );
 }
 
 export default function ConsolePane({
   cwd,
   onHide,
   run,
+  visible = true,
 }: {
   cwd: string | undefined;
   onHide: () => void;
   run: ConsoleRun | undefined;
+  visible?: boolean;
 }) {
-  const [tabs, setTabs] = useState<ConsoleTab[]>(() => {
-    if (run) return [{ ...run, number: 1, profile: "default" }];
-    return cwd ? [makeTab(cwd, 1)] : [];
+  const [layout] = useState(() => {
+    const saved = cwd ? readConsoleLayout(cwd) : undefined;
+    return saved ?? { tabs: cwd && !run ? [makeTab(cwd, 1)] : [], selected: 0 };
   });
-  const [selected, setSelected] = useState(tabs[0]?.id ?? "");
-  const [handledRun, setHandledRun] = useState(run);
+  const [tabs, setTabs] = useState(layout.tabs);
+  const [selected, setSelected] = useState(
+    tabs[layout.selected]?.id ?? tabs[0]?.id ?? "",
+  );
+  const [handledRun, setHandledRun] = useState<ConsoleRun>();
   const [limitReached, setLimitReached] = useState(false);
-  const [nextNumber, setNextNumber] = useState(tabs.length + 1);
+  const [nextNumber, setNextNumber] = useState(
+    () => Math.max(0, ...layout.tabs.map((tab) => tab.number)) + 1,
+  );
   if (handledRun !== run) {
     setHandledRun(run);
     if (run && tabs.length < MAX_TABS) {
-      setTabs([...tabs, { ...run, number: nextNumber, profile: "default" }]);
+      setTabs([
+        ...tabs,
+        { ...makeTab(run.cwd, nextNumber, "default", run.task), id: run.id },
+      ]);
       setNextNumber(nextNumber + 1);
       setSelected(run.id);
     } else if (run) {
@@ -82,6 +108,25 @@ export default function ConsolePane({
   const canAddTab = Boolean(cwd) && tabs.length < MAX_TABS;
   const [profiles, setProfiles] = useState<ShellProfile[]>();
   const [profileError, setProfileError] = useState(false);
+  const [confirmation, setConfirmation] = useState<Confirmation>();
+  const [pending, setPending] = useState(false);
+  const [problem, setProblem] = useState("");
+  const liveCount = tabs.filter((tab) => isLive(tab.status)).length;
+
+  useEffect(() => {
+    if (cwd) writeConsoleLayout(cwd, tabs, selected);
+  }, [cwd, tabs, selected]);
+
+  useEffect(() => {
+    if (cwd) publishTerminalCount(cwd, liveCount);
+  }, [cwd, liveCount]);
+
+  useEffect(
+    () => () => {
+      if (cwd) publishTerminalCount(cwd, 0);
+    },
+    [cwd],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -98,8 +143,17 @@ export default function ConsolePane({
     };
   }, []);
 
-  function selectTab(id: string) {
+  function markSelected(id: string) {
     setSelected(id);
+    setTabs((current) =>
+      current.map((tab) =>
+        tab.id === id && tab.unread ? { ...tab, unread: false } : tab,
+      ),
+    );
+  }
+
+  function selectTab(id: string) {
+    markSelected(id);
     requestAnimationFrame(() => {
       const trigger = list.current?.querySelector<HTMLButtonElement>(
         `[data-console-tab="${id}"]`,
@@ -126,7 +180,7 @@ export default function ConsolePane({
   function closeTab(id: string) {
     const index = tabs.findIndex((tab) => tab.id === id);
     if (index < 0) return;
-    setTabs(tabs.filter((tab) => tab.id !== id));
+    setTabs((current) => current.filter((tab) => tab.id !== id));
     setLimitReached(false);
     if (id !== selected) {
       selectTab(selected);
@@ -141,6 +195,58 @@ export default function ConsolePane({
     }
   }
 
+  function updateStatus(
+    tabId: string,
+    session: string,
+    status: TerminalStatus,
+  ) {
+    const unread =
+      (status === "failed" || status === "finished") &&
+      (!visible || selected !== tabId);
+    setTabs((current) =>
+      current.map((tab) =>
+        tab.id === tabId && tab.session === session
+          ? { ...tab, status, unread }
+          : tab,
+      ),
+    );
+  }
+
+  function replay(tab: ConsoleTab) {
+    setTabs((current) =>
+      current.map((item) =>
+        item.id === tab.id ? { ...item, ...newSession() } : item,
+      ),
+    );
+  }
+
+  function request(tab: ConsoleTab, operation: Confirmation["operation"]) {
+    setProblem("");
+    if (isLive(tab.status)) setConfirmation({ tab, operation });
+    else if (operation === "close") closeTab(tab.id);
+    else replay(tab);
+  }
+
+  async function confirm() {
+    if (!confirmation || pending) return;
+    const { tab, operation } = confirmation;
+    if (operation === "close") {
+      closeTab(tab.id);
+      setConfirmation(undefined);
+      return;
+    }
+    setPending(true);
+    try {
+      await invoke("terminal_close", { id: tab.session });
+      replay(tab);
+      setConfirmation(undefined);
+    } catch (error) {
+      setProblem(`Could not restart terminal: ${String(error)}`);
+    } finally {
+      setPending(false);
+    }
+  }
+
   return (
     <section
       ref={pane}
@@ -150,7 +256,7 @@ export default function ConsolePane({
     >
       <Tabs.Root
         value={selected}
-        onValueChange={setSelected}
+        onValueChange={markSelected}
         className="flex h-full flex-col"
       >
         <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border bg-card px-2">
@@ -168,7 +274,9 @@ export default function ConsolePane({
                 <ConsoleTabItem
                   key={tab.id}
                   id={tab.id}
-                  directory={displayPath(tab.cwd)}
+                  directory={terminalDirectory(tab.cwd, tab.profile)}
+                  status={tab.status}
+                  unread={Boolean(tab.unread)}
                   label={
                     tab.name ??
                     title ??
@@ -176,73 +284,19 @@ export default function ConsolePane({
                   }
                   active={tab.id === selected}
                   onRename={(name) => renameTab(tab.id, name)}
-                  onClose={() => closeTab(tab.id)}
+                  onClose={() => request(tab, "close")}
                 />
               );
             })}
           </Tabs.List>
-          <div className="flex shrink-0 items-center">
-            <Button
-              ref={addButton}
-              size="icon-xs"
-              variant="ghost"
-              disabled={!canAddTab}
-              aria-label="New terminal tab"
-              onClick={() => addTab()}
-              className="group/reveal relative hover:z-10 focus-visible:z-10"
-            >
-              <RevealLabel className="pr-9">
-                {remoteShell(cwd)
-                  ? `New ${remoteShell(cwd)} terminal tab`
-                  : "New terminal tab with the default shell"}
-              </RevealLabel>
-              <Plus aria-hidden="true" className="relative" />
-            </Button>
-            {!remoteShell(cwd) && (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    size="icon-xs"
-                    variant="ghost"
-                    disabled={!canAddTab}
-                    aria-label="Choose a shell"
-                    className="group/reveal relative hover:z-10 focus-visible:z-10"
-                  >
-                    <RevealLabel className="pr-9">
-                      Choose a shell for a new tab
-                    </RevealLabel>
-                    <ChevronDown aria-hidden="true" className="relative" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent
-                  side="top"
-                  align="end"
-                  className="min-w-44"
-                >
-                  {profiles?.map((profile) => (
-                    <DropdownMenuItem
-                      key={profile.id}
-                      onSelect={() => addTab(profile.id)}
-                    >
-                      {profile.label}
-                    </DropdownMenuItem>
-                  ))}
-                  {!profiles?.length && (
-                    <p
-                      role="status"
-                      className="px-2 py-1.5 text-xs text-muted-foreground"
-                    >
-                      {profileError
-                        ? "Could not load shells."
-                        : profiles
-                          ? "No shells detected."
-                          : "Finding shells…"}
-                    </p>
-                  )}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            )}
-          </div>
+          <ConsoleNewTab
+            addButton={addButton}
+            canAddTab={canAddTab}
+            remote={remoteShell(cwd)}
+            profiles={profiles}
+            profileError={profileError}
+            onAdd={addTab}
+          />
           <div className="flex-1" />
           {active && (
             <HoverCard
@@ -262,20 +316,28 @@ export default function ConsolePane({
               </Button>
             </HoverCard>
           )}
-          <Button
-            size="icon-xs"
-            variant="ghost"
-            aria-label="Hide terminal"
-            aria-keyshortcuts="Control+`"
-            onClick={onHide}
-            className="group/reveal relative hover:z-10 focus-visible:z-10"
+          <HoverCard
+            content={
+              <>
+                Hide terminal{" "}
+                <span className="font-normal text-muted-foreground">
+                  Ctrl+`
+                </span>
+              </>
+            }
+            align="end"
           >
-            <RevealLabel className="pr-9">
-              Hide terminal{" "}
-              <span className="font-normal text-muted-foreground">Ctrl+`</span>
-            </RevealLabel>
-            <Minus aria-hidden="true" className="relative" />
-          </Button>
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label="Hide terminal"
+              aria-keyshortcuts="Control+`"
+              onClick={onHide}
+              className="relative"
+            >
+              <Minus aria-hidden="true" />
+            </Button>
+          </HoverCard>
         </div>
         {limitReached && (
           <p role="status" className="px-3 py-1 text-xs text-muted-foreground">
@@ -290,7 +352,13 @@ export default function ConsolePane({
             className="flex min-h-0 flex-1 flex-col pt-1.5 pl-2 data-[state=inactive]:hidden"
           >
             <ConsoleTerminal
-              id={tab.id}
+              key={tab.session ?? tab.id}
+              id={tab.session}
+              status={tab.status}
+              onReplay={() => request(tab, "restart")}
+              onStatus={(session, status) =>
+                updateStatus(tab.id, session, status)
+              }
               cwd={tab.cwd}
               profile={tab.profile}
               task={tab.task}
@@ -313,6 +381,15 @@ export default function ConsolePane({
           </div>
         )}
       </Tabs.Root>
+      {confirmation && (
+        <ConsoleConfirmDialog
+          confirmation={confirmation}
+          pending={pending}
+          problem={problem}
+          onCancel={() => setConfirmation(undefined)}
+          onConfirm={() => void confirm()}
+        />
+      )}
     </section>
   );
 }

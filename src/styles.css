@@ -22,6 +22,8 @@
   --destructive: oklch(0.7 0.17 25);
   --success: oklch(0.78 0.15 155);
   --warning: oklch(0.82 0.14 80);
+  /* Pairs with --primary in two-part meters, such as the 5-hour usage ring. */
+  --secondary-accent: oklch(0.74 0.15 295);
   --border: oklch(0.27 0.008 255);
   --input: oklch(0.32 0.01 255);
   --ring: oklch(0.82 0.13 200);
@@ -50,6 +52,7 @@
   --color-destructive: var(--destructive);
   --color-success: var(--success);
   --color-warning: var(--warning);
+  --color-secondary-accent: var(--secondary-accent);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
@@ -125,8 +128,25 @@ body:has(#prompt) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .workspace-menu {
-    animation: none;
+  :root *,
+  :root *::before,
+  :root *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+    scroll-behavior: auto;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+  }
+  button:disabled {
+    color: GrayText;
+  }
+  [aria-selected="true"] {
+    outline: 1px solid Highlight;
   }
 }
 

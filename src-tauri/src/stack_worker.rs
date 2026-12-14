@@ -44,6 +44,7 @@ pub(crate) fn prepare_worker(
                 fs::copy(&path, dir.join(entry.file_name()))?;
             }
         }
+        fs::write(dir.join("ask-tool.js"), include_str!("ask-tool.js"))?;
         fs::write(
             dir.join("output-excerpts.js"),
             include_str!("output-excerpts.js"),
@@ -66,7 +67,7 @@ pub(crate) fn prepare_worker(
                 continue;
             };
             resource_discovery::external_mcp(app, Some(&cwd))
-                .write_local(&mcp_file(&mcp, &member)?)?;
+                .write_local(app, &mcp_file(&mcp, &member)?)?;
         } else {
             let imports = resource_discovery::external_mcp(app, cwd.as_deref());
             external_mcp::write_remote(app, imports, &mcp_file(&mcp, &member)?)?;
@@ -91,6 +92,9 @@ struct Launch {
     member: Member,
     args: Vec<String>,
     skills: Vec<PathBuf>,
+    #[serde(default)]
+    direct: bool,
+    conversation_id: Option<String>,
 }
 
 fn directory(name: &str) -> Option<PathBuf> {
@@ -181,6 +185,8 @@ fn relay() -> Result<(), String> {
         member,
         args,
         skills,
+        direct,
+        conversation_id,
     } = serde_json::from_slice(&line).map_err(|_| "Invalid stack worker request.")?;
     if matches!(member.target, Target::Local) {
         return Err("Choose a WSL or SSH checkout for the remote stack worker.".into());
@@ -212,27 +218,39 @@ fn relay() -> Result<(), String> {
     }
     command
         .args(args)
-        .env("ARMETIQ_VAULT_EXE", &executable)
-        .env("ARMETIQ_CREDENTIAL_DIR", app_data.join("credentials"))
-        .env("ARMETIQ_GRAPH_HELPER", &executable)
-        .env("ARMETIQ_GRAPH_TRUST_DIR", &trust)
-        .env("ARMETIQ_GRAPH_REPO", graph_repo)
         // The remote launcher replaces this value with the target's installation directory.
         .env("ARMETIQ_PI_INSTALL", &scratch)
-        .env(
-            "ARMETIQ_CONTEXT_LIMITS",
-            crate::context_limits::path(app_data),
-        )
-        .env("ARMETIQ_STACK_NATIVE", "lead")
         .env("ARMETIQ_SUBAGENT_ROLE", "worker");
+    if let Some(id) = conversation_id.and_then(|id| uuid::Uuid::parse_str(&id).ok()) {
+        command.env("ARMETIQ_CONVERSATION_ID", id.to_string()).env(
+            "ARMETIQ_PROCESS_OWNERS_DIR",
+            app_data.join("process-owners"),
+        );
+    }
+    if direct {
+        command.env("ARMETIQ_STACK_DIRECT_REMOTE", "1").env(
+            "PI_CODING_AGENT_DIR",
+            format!("/tmp/armetiq-checkout-{}", uuid::Uuid::new_v4()),
+        );
+    } else {
+        command
+            .env("ARMETIQ_VAULT_EXE", &executable)
+            .env("ARMETIQ_CREDENTIAL_DIR", app_data.join("credentials"))
+            .env("ARMETIQ_GRAPH_HELPER", &executable)
+            .env("ARMETIQ_GRAPH_TRUST_DIR", &trust)
+            .env("ARMETIQ_GRAPH_REPO", graph_repo)
+            .env(
+                "ARMETIQ_CONTEXT_LIMITS",
+                crate::context_limits::path(app_data),
+            )
+            .env("ARMETIQ_STACK_NATIVE", "lead");
+    }
     // Browser requests reach this PC's in-app browser through the coordinator.
     if cfg!(windows) {
         command.env("ARMETIQ_HOST_BROWSER", "1");
     }
-    // WSL reads this PC's memory store in place; over SSH it would only be an uploaded copy.
-    if matches!(member.target, Target::Wsl { .. }) {
-        command.env("ARMETIQ_MEMORY_DIR", app_data.join("memory"));
-    }
+    // WSL reads this PC's store in place; the SSH launcher substitutes its own remote store.
+    command.env("ARMETIQ_MEMORY_DIR", app_data.join("memory"));
     if let Some(speed_file) = env::var_os("ARMETIQ_SPEED_FILE") {
         command.env("ARMETIQ_SPEED_FILE", speed_file);
     }
@@ -249,8 +267,10 @@ fn relay() -> Result<(), String> {
     });
     let mut output = io::stdout().lock();
     let result = io::copy(&mut from_engine, &mut output).and_then(|_| output.flush());
-    if let Err(err) = result {
+    if direct || result.is_err() {
         child.stop();
+    }
+    if let Err(err) = result {
         return Err(format!("Could not relay stack worker output: {err}"));
     }
     Ok(())

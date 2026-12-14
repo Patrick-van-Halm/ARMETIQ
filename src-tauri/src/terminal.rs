@@ -166,6 +166,24 @@ pub async fn terminal_open(
     .map_err(|error| error.to_string())?
 }
 
+fn prepare_checkout(app: &AppHandle, cwd: &str) -> Result<(), String> {
+    let root = Path::new(cwd);
+    if crate::remote_server::ssh_location(root).is_none() {
+        return Ok(());
+    }
+    let workspace = app.state::<crate::Host>().lock()?.workspace.clone();
+    if let Some(stack) = workspace.filter(|workspace| workspace.stack_name.is_some()) {
+        for (_, target, path) in crate::stack::file_repos(&stack)? {
+            if crate::stack::virtual_member_root(&target, &path)? == root {
+                crate::remote_server::ssh_member_root(target, &path)?;
+                return Ok(());
+            }
+        }
+        return Err("Select an SSH repository in the current stack.".into());
+    }
+    Ok(())
+}
+
 fn local_cwd(cwd: &str) -> Result<&Path, String> {
     #[cfg(windows)]
     // Command Prompt and WSL need a drive path without the verbatim prefix.
@@ -190,6 +208,7 @@ fn open(
     size: PtySize,
     output: Channel<TerminalOutput>,
 ) -> Result<(), String> {
+    prepare_checkout(&app, cwd)?;
     let program = match remote::command(cwd, task)? {
         Some(program) => program,
         None => {
@@ -200,7 +219,7 @@ fn open(
             }
         }
     };
-    let label = task.map(Task::label);
+    let label = task.map_or("Shell", Task::label);
     let terminals = app.state::<Terminals>();
     let mut registry = terminals.registry();
     if registry.shutting_down {
@@ -256,14 +275,11 @@ fn open(
     async_runtime::spawn(async move {
         let status = waiter.await;
         let error = reader.await.unwrap_or_else(|error| Some(error.to_string()));
-        let error = error.or_else(|| {
-            let label = label?;
-            match status {
-                Ok(Ok(status)) if status.success() => None,
-                Ok(Ok(status)) => Some(format!("{label} failed: {status}.")),
-                Ok(Err(error)) => Some(format!("Could not get exit status: {error}")),
-                Err(error) => Some(error.to_string()),
-            }
+        let error = error.or_else(|| match status {
+            Ok(Ok(status)) if status.success() => None,
+            Ok(Ok(status)) => Some(format!("{label} failed: {status}.")),
+            Ok(Err(error)) => Some(format!("Could not get exit status: {error}")),
+            Err(error) => Some(error.to_string()),
         });
         let _ = output.send(TerminalOutput::Exit { error });
     });

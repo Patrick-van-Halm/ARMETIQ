@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { basename, win32 } from "node:path";
+import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { basename, isAbsolute, join, win32 } from "node:path";
 import { promisify } from "node:util";
 
 import { exposure } from "./tool-exposure.js";
@@ -57,6 +59,11 @@ function Find-Name([int]$processId) {
 }
 `;
 
+function runPowerShell(script, signal) {
+  const powershell = win32.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return run(powershell, ["-NoProfile", "-NonInteractive", "-Command", script], signal);
+}
+
 async function windowsStatus(target, signal) {
   if (!process.env.SystemRoot) return { state: "unavailable" };
   const lookup = target.pid !== undefined
@@ -89,8 +96,7 @@ async function windowsStatus(target, signal) {
     }
     ConvertTo-Json -InputObject $result -Compress
   `;
-  const powershell = win32.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  return JSON.parse(await run(powershell, ["-NoProfile", "-NonInteractive", "-Command", script], signal));
+  return JSON.parse(await runPowerShell(script, signal));
 }
 
 async function unixName(pid, signal) {
@@ -149,7 +155,124 @@ async function observe(target, signal) {
   }
 }
 
-function result(target, observation) {
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
+const maxAncestors = 16;
+
+async function windowsAncestry(pid, limit, signal) {
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $processId = ${pid}
+    $rows = for ($i = 0; $i -lt ${limit} -and $processId -gt 0; $i++) {
+      try {
+        $p = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $processId" -Property ProcessId,ParentProcessId,CreationDate,WorkingSetSize,UserModeTime,KernelModeTime
+      } catch { break }
+      if ($null -eq $p.CreationDate) { break }
+      $row = @{ pid = $p.ProcessId; start = $p.CreationDate.ToUniversalTime().Ticks.ToString() }
+      if ($i -eq 0) {
+        if ($null -ne $p.WorkingSetSize) { $row.residentMemoryBytes = $p.WorkingSetSize }
+        if ($null -ne $p.UserModeTime -and $null -ne $p.KernelModeTime) {
+          $row.cpuTimeMs = [Math]::Floor(($p.UserModeTime + $p.KernelModeTime) / 10000)
+        }
+      }
+      $row
+      $processId = $p.ParentProcessId
+    }
+    ConvertTo-Json -InputObject @($rows) -Compress
+  `;
+  return JSON.parse(await runPowerShell(script, signal));
+}
+
+const procText = (path, signal) => readFile(`/proc/${path}`, { encoding: "utf8", signal });
+
+async function linuxAncestry(pid, limit, signal) {
+  const bootId = (await procText("sys/kernel/random/boot_id", signal)).trim();
+  if (!uuid.test(bootId)) return [];
+  const rows = [];
+  for (let i = 0; i < limit && inRange(pid, maxPid); i++) {
+    // comm can contain whitespace and parentheses. The fields after its last ')' are fixed.
+    const stat = await procText(`${pid}/stat`, signal).catch(() => "");
+    if (!stat) break;
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const ticks = fields[19];
+    if (!/^\d+$/u.test(ticks ?? "")) break;
+    rows.push({ pid, start: `${bootId}:${ticks}` });
+    pid = Number(fields[1]);
+  }
+  return rows;
+}
+
+function ancestry(pid, limit, signal) {
+  return process.platform === "win32" ? windowsAncestry(pid, limit, signal) : linuxAncestry(pid, limit, signal);
+}
+
+async function registerOwner(dir, conversationId) {
+  await mkdir(dir, { mode: 0o700, recursive: true });
+  const stat = await lstat(dir);
+  if (!stat.isDirectory() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077)))) return false;
+  const [engine] = await ancestry(process.pid, 1);
+  if (!engine) return false;
+  const path = join(dir, String(process.pid));
+  const pending = join(dir, `${process.pid}-${randomUUID()}`);
+  try {
+    await writeFile(pending, `${engine.start} ${conversationId}`, { mode: 0o600, flag: "wx" });
+    await rename(pending, path);
+  } finally {
+    await rm(pending, { force: true });
+  }
+  process.once("exit", () => {
+    try { rmSync(path, { force: true }); } catch { /* Start identity still prevents reuse. */ }
+  });
+  return true;
+}
+
+async function readOwner(dir, pid, start, signal) {
+  const path = join(dir, String(pid));
+  try {
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.size !== start.length + 37) return undefined;
+    const [identity, id] = (await readFile(path, { encoding: "utf8", signal })).split(" ");
+    if (identity === start && uuid.test(id ?? "")) return id;
+  } catch {
+    // Engines can exit and remove the marker during the query.
+  }
+  return undefined;
+}
+
+async function linuxUsage(pid, signal) {
+  const [status, schedstat] = await Promise.all([
+    procText(`${pid}/status`, signal).catch(() => ""),
+    procText(`${pid}/schedstat`, signal).catch(() => ""),
+  ]);
+  const rss = status.match(/^VmRSS:\s+(\d+) kB$/mu)?.[1];
+  const cpu = schedstat.match(/^(\d+) /u)?.[1];
+  return { residentMemoryBytes: Number(rss) * 1024, cpuTimeMs: Math.floor(Number(cpu) / 1e6) };
+}
+
+async function findOwnership(dir, pid, signal) {
+  if (signal?.aborted) return undefined;
+  const rows = await ancestry(pid, maxAncestors, signal);
+  const target = rows[0];
+  let childStart;
+  for (const row of rows) {
+    if (!inRange(row.pid, maxPid)) break;
+    const started = BigInt(row.start.split(":").at(-1));
+    // A now-reused parent PID can be newer than its supposed child.
+    if (childStart !== undefined && started > childStart) break;
+    childStart = started;
+    const conversationId = await readOwner(dir, row.pid, row.start, signal);
+    if (!conversationId) continue;
+    const { residentMemoryBytes, cpuTimeMs } = process.platform === "linux" ? await linuxUsage(pid, signal) : target;
+    const [current] = await ancestry(pid, 1, signal);
+    if (current?.start !== target.start || signal?.aborted) return undefined;
+    const owner = { conversationId };
+    if (Number.isSafeInteger(residentMemoryBytes) && residentMemoryBytes >= 0) owner.residentMemoryBytes = residentMemoryBytes;
+    if (Number.isSafeInteger(cpuTimeMs) && cpuTimeMs >= 0) owner.cpuTimeMs = cpuTimeMs;
+    return owner;
+  }
+  return undefined;
+}
+
+function result(target, observation, owner) {
   const { state } = observation;
   const details = { ...target, state };
   const name = typeof observation.name === "string"
@@ -188,20 +311,37 @@ function result(target, observation) {
       text = `${subject}: status unavailable.`;
   }
   if (name && (state === "running" || (state === "listening" && details.pid))) details.name = name;
+  if (owner) {
+    const { conversationId, residentMemoryBytes, cpuTimeMs } = owner;
+    details.armetiq = owner;
+    text += ` ARMETIQ conversation (local attribution): ${conversationId}.`;
+    if (residentMemoryBytes !== undefined) text += ` Resident memory: ${residentMemoryBytes} bytes.`;
+    if (cpuTimeMs !== undefined) text += ` CPU time: ${cpuTimeMs} ms.`;
+  }
   return { content: [{ type: "text", text }], details };
 }
 
 export function registerProcessStatus(pi) {
+  const dir = process.env.ARMETIQ_PROCESS_OWNERS_DIR;
+  const conversationId = process.env.ARMETIQ_CONVERSATION_ID ?? basename(process.env.ARMETIQ_SESSION_DIR ?? "");
+  const registered = dir && isAbsolute(dir) && uuid.test(conversationId) &&
+    ["win32", "linux"].includes(process.platform) && registerOwner(dir, conversationId).catch(() => false);
   pi.registerTool({
     name: "process_status",
     exposure: exposure("process_status"),
     label: "Local process status",
-    description: "Read-only lookup of one local PID or one local TCP listening port. Supply exactly one of pid or port. Reports whether the process exists or the port has a listener, with the observed process name and PID when available. Does not connect to a port, show command lines, or change any process.",
+    description: "Read-only lookup of one local PID or one local TCP listening port. Supply exactly one of pid or port. Reports status, process name, and PID when available. May include local ARMETIQ conversation attribution and resource usage. Does not connect to a port, show command lines, or change any process.",
     promptSnippet: "Check one local process ID or find the owner of one listening TCP port",
     parameters,
     async execute(_id, input, signal) {
       const target = readTarget(input);
-      return result(target, await observe(target, signal));
+      const observation = await observe(target, signal);
+      const pid = target.pid ?? observation.pid;
+      const owner = (observation.state === "running" || observation.state === "listening") &&
+        inRange(pid, maxPid) && !signal?.aborted && await registered
+        ? await findOwnership(dir, pid, signal).catch(() => undefined)
+        : undefined;
+      return result(target, signal?.aborted ? { state: "cancelled" } : observation, owner);
     },
   });
 }

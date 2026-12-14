@@ -2,7 +2,7 @@ use std::{fs, io::ErrorKind, path::Path};
 
 use portable_pty::CommandBuilder;
 use serde_json::Value;
-use tauri::{WebviewWindow, async_runtime};
+use tauri::{Manager, WebviewWindow, async_runtime};
 
 use super::{local_cwd, require_main};
 
@@ -12,9 +12,12 @@ pub async fn package_scripts(
     cwd: String,
 ) -> Result<Option<Vec<String>>, String> {
     require_main(&window)?;
-    async_runtime::spawn_blocking(move || match super::remote::package_json(&cwd) {
-        Some(source) => source?.map(|source| names(&source, false)).transpose(),
-        None => scripts(local_cwd(&cwd)?),
+    async_runtime::spawn_blocking(move || {
+        super::prepare_checkout(window.app_handle(), &cwd)?;
+        match super::remote::package_json(&cwd) {
+            Some(source) => source?.map(|source| names(&source, false)).transpose(),
+            None => scripts(local_cwd(&cwd)?),
+        }
     })
     .await
     .map_err(|error| error.to_string())?

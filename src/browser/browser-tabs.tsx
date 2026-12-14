@@ -9,7 +9,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { ExtendingText } from "@/components/ui/extending-text";
 import { HoverCard } from "@/components/ui/hover-card";
-import { RevealLabel } from "@/components/ui/reveal-label";
 import {
   type BrowserTab,
   changeBrowserTab,
@@ -78,14 +77,16 @@ export function BrowserTabs({
   status,
   onError,
   onNewTab,
+  restoring,
 }: {
   tabs: BrowserTab[];
   status: ReactNode;
   onError: (message: string) => void;
   onNewTab: () => void;
+  restoring: boolean;
 }) {
   const list = useRef<HTMLDivElement>(null);
-  const run = (action: "new" | "switch" | "close", id?: number) =>
+  const run = (action: "switch" | "close", id: number) =>
     changeBrowserTab(action, id).catch((error: unknown) =>
       onError(typeof error === "string" ? error : "Could not change tabs."),
     );
@@ -187,34 +188,35 @@ export function BrowserTabs({
                 ) : null}
               </button>
             </HoverCard>
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              tabIndex={-1}
-              aria-label={`Close ${label(tab)}`}
-              disabled={tab.locked}
-              onClick={() => void run("close", tab.id)}
-              className="group/reveal relative shrink-0 hover:z-10 focus-visible:z-10"
-            >
-              <RevealLabel className="pr-9">Close tab</RevealLabel>
-              <X aria-hidden="true" className="relative" />
-            </Button>
+            <HoverCard content={"Close tab"} align="end">
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                tabIndex={-1}
+                aria-label={`Close ${label(tab)}`}
+                disabled={tab.locked}
+                onClick={() => void run("close", tab.id)}
+                className="relative shrink-0"
+              >
+                <X aria-hidden="true" />
+              </Button>
+            </HoverCard>
           </div>
         ))}
       </div>
       <div className="flex shrink-0 items-center px-1">
-        <Button
-          size="icon-xs"
-          variant="ghost"
-          aria-label="New tab"
-          onClick={() => {
-            void run("new").then(onNewTab);
-          }}
-          className="group/reveal relative hover:z-10 focus-visible:z-10"
-        >
-          <RevealLabel className="pr-9">New tab</RevealLabel>
-          <Plus aria-hidden="true" className="relative" />
-        </Button>
+        <HoverCard content={"New tab"} align="end">
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            aria-label="New tab"
+            disabled={restoring}
+            onClick={onNewTab}
+            className="relative"
+          >
+            <Plus aria-hidden="true" />
+          </Button>
+        </HoverCard>
       </div>
       <span
         role="status"

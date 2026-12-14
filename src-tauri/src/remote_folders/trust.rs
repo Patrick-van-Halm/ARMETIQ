@@ -6,6 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) const UNTRUSTED: &str =
+    "The SSH host key is not trusted. Verify its fingerprint before connecting.";
+
 pub(super) const TRUST_ERROR: &str =
     "Could not verify the SSH host key. Check the host and its known-hosts entries.";
 
@@ -74,6 +77,36 @@ impl Trust {
         Ok(lock)
     }
 
+    fn files(&self) -> Result<[PathBuf; 5], String> {
+        let user = env::home_dir().ok_or(TRUST_ERROR)?.join(".ssh");
+        let system = if cfg!(windows) {
+            PathBuf::from(env::var_os("ProgramData").ok_or(TRUST_ERROR)?).join("ssh")
+        } else {
+            PathBuf::from("/etc/ssh")
+        };
+        Ok([
+            self.app_file.clone(),
+            user.join("known_hosts"),
+            user.join("known_hosts2"),
+            system.join("ssh_known_hosts"),
+            system.join("ssh_known_hosts2"),
+        ])
+    }
+
+    pub(super) fn has_entries(&self, host: &str, port: u16) -> Result<bool, String> {
+        let _lock = self.lock()?;
+        let host = known_name(host, port);
+        for file in self.files()? {
+            if host_entries(&file, &host)?
+                .lines()
+                .any(|line| !line.trim().is_empty() && !line.starts_with('#'))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn verify(
         &self,
         host: &str,
@@ -82,26 +115,10 @@ impl Trust {
         key: &str,
     ) -> Result<(), String> {
         let _lock = self.lock()?;
-        let host = if port == 22 {
-            host.to_ascii_lowercase()
-        } else {
-            format!("[{}]:{port}", host.to_ascii_lowercase())
-        };
-        let user = env::home_dir().ok_or(TRUST_ERROR)?.join(".ssh");
-        let system = if cfg!(windows) {
-            PathBuf::from(env::var_os("ProgramData").ok_or(TRUST_ERROR)?).join("ssh")
-        } else {
-            PathBuf::from("/etc/ssh")
-        };
+        let host = known_name(host, port);
         let mut known = false;
         let mut trusted = false;
-        for file in [
-            self.app_file.clone(),
-            user.join("known_hosts"),
-            user.join("known_hosts2"),
-            system.join("ssh_known_hosts"),
-            system.join("ssh_known_hosts2"),
-        ] {
+        for file in self.files()? {
             let matches = host_entries(&file, &host)?;
             for line in matches.lines().filter(|line| !line.starts_with('#')) {
                 let mut fields = line.split_ascii_whitespace();
@@ -122,9 +139,7 @@ impl Trust {
             return Err("The SSH host key does not match the known key. Verify the server before changing its known-hosts entry.".into());
         }
         if !self.allow_new {
-            return Err(
-                "The SSH host key is not trusted. Test the connection before browsing.".into(),
-            );
+            return Err(UNTRUSTED.into());
         }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
@@ -136,6 +151,15 @@ impl Trust {
         let mut file = options.open(&self.app_file).map_err(|_| TRUST_ERROR)?;
         writeln!(file, "\n{host} {algorithm} {key}").map_err(|_| TRUST_ERROR)?;
         file.sync_all().map_err(|_| TRUST_ERROR.into())
+    }
+}
+
+fn known_name(host: &str, port: u16) -> String {
+    let host = host.to_ascii_lowercase();
+    if port == 22 {
+        host
+    } else {
+        format!("[{host}]:{port}")
     }
 }
 

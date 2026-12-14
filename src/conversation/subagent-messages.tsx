@@ -48,7 +48,9 @@ export function DelegationRow({ item }: { item: ToolActivity }) {
           ? "Failed"
           : status === "Running"
             ? "Sending…"
-            : actions[item.delegation ?? "started"]
+            : item.name === "repo_work" && item.delegation === "started"
+              ? "Returned before report"
+              : actions[item.delegation ?? "started"]
       }
       tone={failed ? "error" : status === "Running" ? "active" : "muted"}
     >
@@ -83,16 +85,19 @@ export function ReportRow({ item }: { item: SubagentReport }) {
         )
       }
     >
-      {/* The transcript ends with this report, so it replaces the plain text. */}
+      {/* Repository reports can add verified PR evidence not present in the transcript. */}
+      {run.repo || !run.transcript.length ? (
+        failed ? (
+          <p className="whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+            {text}
+          </p>
+        ) : (
+          <Markdown text={text} className="leading-5" />
+        )
+      ) : null}
       {run.transcript.length > 0 ? (
         <SubagentTranscript run={run} running={status === "Waiting"} />
-      ) : failed ? (
-        <p className="whitespace-pre-wrap wrap-anywhere text-muted-foreground">
-          {text}
-        </p>
-      ) : (
-        <Markdown text={text} className="leading-5" />
-      )}
+      ) : null}
     </SubagentRowView>
   );
 }

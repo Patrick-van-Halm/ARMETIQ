@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { constants, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { workspaceServers } from "./lsp-discovery.js";
 import { hasSolution } from "./lsp-roots.js";
@@ -40,11 +40,8 @@ function installCommand(step, finder, env) {
     case "npm": {
       const prefix = managedNpm(env);
       const args = ["install", "--prefix", prefix, "--no-audit", "--no-fund", "--ignore-scripts", step.package];
-      if (!windows) return program("npm") && { file: program("npm"), args, folder: prefix };
-      // npm.cmd needs a shell; run npm's JS entry point with node instead.
-      const node = program("node");
-      const cli = node && finder.outsideWorkspace(join(dirname(node), "node_modules", "npm", "bin", "npm-cli.js"), constants.R_OK);
-      return cli && { file: node, args: [cli, ...args], folder: prefix };
+      const npm = finder.npm(args);
+      return npm && { ...npm, folder: prefix };
     }
     case "dotnet":
       return program("dotnet") && { file: program("dotnet"), folder: managedDotnet(env), args: [

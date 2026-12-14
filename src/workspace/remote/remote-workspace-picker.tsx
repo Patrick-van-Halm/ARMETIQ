@@ -8,23 +8,38 @@ import {
   useState,
 } from "react";
 import { OptionSelect } from "@/components/option-select";
-import { Checkbox } from "@/components/ui/checkbox";
 import { ExtendingText } from "@/components/ui/extending-text";
-import { HoverCard } from "@/components/ui/hover-card";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "../../components/ui/button";
 import { InlineError } from "../../components/ui/inline-error";
 
 import { errorText } from "../../engine/pi-events";
+import { desktopPreferences } from "../../settings/desktop-preferences";
 import { GitInitPrompt, needsGitInit } from "../git-init-prompt";
+import { RemoteFolderPathForm } from "./remote-folder-path-form";
 import { type Folders, RemoteFolderResults } from "./remote-folder-results";
-
+import { RemoteOpenBar } from "./remote-open-bar";
+import { isConnectionComplete, sshTarget } from "./remote-targets";
+import { SavedConnectionSelect } from "./saved-connection-select";
 import {
   type SshConnection,
   SshConnectionFields,
 } from "./ssh-connection-fields";
-import { connectionId, connections, saveConnection } from "./ssh-connections";
+import {
+  connectionId,
+  connections,
+  removeConnection,
+  saveConnection,
+} from "./ssh-connections";
+import {
+  cancelRemoteBrowse,
+  type HostFingerprint,
+  inspectSshHost,
+  SshHostKey,
+  sshAddress,
+  trustSshHost,
+} from "./ssh-host-key";
+import { SshPasswordFields } from "./ssh-password-fields";
 
 export const emptyConnection: SshConnection = {
   host: "",
@@ -41,7 +56,7 @@ export function RemoteWorkspacePicker({
   open,
   draft,
   setDraft,
-  selection,
+  selection: suppliedSelection,
   setSelection,
   onOpenFolder,
 }: {
@@ -54,11 +69,21 @@ export function RemoteWorkspacePicker({
   setSelection: (selection: string) => void;
   onOpenFolder: (folder: string, initGit?: boolean) => Promise<string | null>;
 }) {
-  const [distro, setDistro] = useState(distros[0] ?? "");
+  const [distro, setDistro] = useState(() => {
+    const last = desktopPreferences.read("armetiq:last-wsl-distro");
+    return distros.find((name) => name === last) ?? distros[0] ?? "";
+  });
   const [password, setPassword] = useState("");
   const [remember, setRemember] = useState(false);
   const [promptPassword, setPromptPassword] = useState(false);
   const [saved, setSaved] = useState(connections);
+  const recent = saved[0];
+  const selection =
+    suppliedSelection || (recent ? connectionId(recent) : "new");
+  const [hostKey, setHostKey] = useState<HostFingerprint | null>(null);
+  const [forget, setForget] = useState(false);
+  const [progress, setProgress] = useState<string>();
+  const [canCancel, setCanCancel] = useState(false);
   const selected = saved.find((entry) => connectionId(entry) === selection);
   const connection = selected ?? draft;
   const useKey = connection.auth === "key";
@@ -73,19 +98,22 @@ export function RemoteWorkspacePicker({
   const [pending, setPending] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryPath, setRetryPath] = useState<string>();
   const [gitInit, setGitInit] = useState<string | null>(null);
   const request = useRef(0);
+  const cancellableRequest = useRef<string | null>(null);
+  useEffect(
+    () => () => {
+      request.current++;
+      cancelRemoteBrowse(cancellableRequest.current);
+    },
+    [],
+  );
   const section = useRef<HTMLElement>(null);
   const wasTested = useRef(false);
-  const complete = Boolean(
-    selection &&
-      (useKey || storedPassword || password.length > 0) &&
-      connection.host.trim() &&
-      connection.user.trim() &&
-      /^\d+$/.test(connection.port) &&
-      Number(connection.port) > 0 &&
-      Number(connection.port) <= 65535,
-  );
+  const complete =
+    Boolean(selection) &&
+    isConnectionComplete(connection, storedPassword || password.length > 0);
 
   const loadWslHome = useEffectEvent(() => void run("", "initial"));
   useEffect(() => {
@@ -109,8 +137,8 @@ export function RemoteWorkspacePicker({
   });
   useEffect(() => {
     // aislop-ignore-next-line react/set-state-in-effect -- clears the password when the dialog closes
-    if (!open && !useKey) clearPassword();
-  }, [open, useKey]);
+    if (!open) clearPassword();
+  }, [open]);
 
   // The control that had focus unmounts when the SSH form and summary swap.
   useEffect(() => {
@@ -124,12 +152,14 @@ export function RemoteWorkspacePicker({
   }, [tested]);
 
   function reset() {
-    request.current++;
+    cancelRequest();
     setPath("");
     setListing(null);
     setTested(false);
     setError(null);
     setGitInit(null);
+    setHostKey(null);
+    setForget(false);
     setPending(false);
   }
 
@@ -137,6 +167,7 @@ export function RemoteWorkspacePicker({
     folder: string,
     intent: "navigate" | "initial" | "test" = "navigate",
     name?: string,
+    acceptedKey?: HostFingerprint,
   ) {
     const test = intent === "test";
     if (
@@ -147,6 +178,8 @@ export function RemoteWorkspacePicker({
     )
       return;
     const id = ++request.current;
+    const requestId = name ? undefined : crypto.randomUUID();
+    cancellableRequest.current = requestId ?? null;
     if (test) {
       setTested(false);
       setListing(null);
@@ -161,27 +194,46 @@ export function RemoteWorkspacePicker({
         ? remember
         : null;
     setPending(true);
+    setRetryPath(undefined);
+    setCanCancel(!name && !acceptedKey);
     setError(null);
+    setHostKey(null);
     setGitInit(null);
+    setProgress(
+      test
+        ? "Checking SSH host identity…"
+        : name
+          ? "Creating remote folder…"
+          : "Loading remote folders…",
+    );
     const target =
       kind === "wsl"
         ? { kind, distro }
-        : {
-            kind,
-            host: connection.host.trim(),
-            port: Number(connection.port),
-            user: connection.user.trim(),
-            key: useKey ? connection.key || null : null,
+        : sshTarget(connection, {
             password: useKey || storedPassword ? null : password,
             stored_password: storedPassword,
             remember_password: rememberPassword,
-            trust_new_host: test,
-          };
+          });
     try {
+      if (test) {
+        if (acceptedKey) await trustSshHost(connection, acceptedKey);
+        else {
+          const key = await inspectSshHost(connection, requestId);
+          if (id !== request.current) return;
+          if (key) {
+            setHostKey(key);
+            return;
+          }
+        }
+        if (id !== request.current) return;
+        setProgress("Signing in to SSH…");
+        setCanCancel(true);
+      }
       const result = await invoke<Folders>(
         name ? "create_remote_folder" : "browse_remote_folders",
-        { target, path: folder, name },
+        { target, path: folder, name, requestId },
       );
+      if (id !== request.current) return;
       if (test) {
         const entry = {
           ...connection,
@@ -192,8 +244,10 @@ export function RemoteWorkspacePicker({
           stored: storedPassword || rememberPassword === true,
         };
         setSaved(saveConnection(entry));
+        setSelection(connectionId(entry));
+      } else if (kind === "wsl") {
+        desktopPreferences.write("armetiq:last-wsl-distro", distro);
       }
-      if (id !== request.current) return;
       if (test) setTested(true);
       if (test && rememberPassword === true && selected) {
         setPromptPassword(false);
@@ -204,7 +258,9 @@ export function RemoteWorkspacePicker({
       setFilter("");
     } catch (error) {
       if (id !== request.current) return;
-      if (test && storedPassword) setPromptPassword(true);
+      if (!name && !test) setRetryPath(folder);
+      if (test && storedPassword && /password|vault/i.test(String(error)))
+        setPromptPassword(true);
       setError(
         errorText(
           error,
@@ -214,7 +270,38 @@ export function RemoteWorkspacePicker({
         ),
       );
     } finally {
-      if (id === request.current) setPending(false);
+      if (id === request.current) {
+        cancellableRequest.current = null;
+        setPending(false);
+      }
+    }
+  }
+
+  function cancelRequest() {
+    request.current++;
+    cancelRemoteBrowse(cancellableRequest.current);
+    cancellableRequest.current = null;
+    setPending(false);
+    setError(null);
+  }
+
+  async function forgetConnection(entry: SshConnection) {
+    setPending(true);
+    setCanCancel(false);
+    setProgress("Removing saved connection…");
+    setError(null);
+    try {
+      if (entry.stored) await invoke("forget_ssh_password", sshAddress(entry));
+      setSaved(removeConnection(entry));
+      setSelection("new");
+      setDraft(emptyConnection);
+      setPassword("");
+      setPromptPassword(false);
+      setForget(false);
+    } catch (failure) {
+      setError(errorText(failure, "Could not remove the saved connection."));
+    } finally {
+      setPending(false);
     }
   }
 
@@ -232,6 +319,7 @@ export function RemoteWorkspacePicker({
     }
     const linuxPath = listing.folders.path.replace(/\/$/, "");
     setOpening(true);
+    setRetryPath(undefined);
     setError(null);
     setGitInit(null);
     try {
@@ -239,14 +327,7 @@ export function RemoteWorkspacePicker({
         kind === "wsl"
           ? `\\\\wsl.localhost\\${distro}${linuxPath.replaceAll("/", "\\")}`
           : await invoke<string>("open_ssh_folder", {
-              target: {
-                kind,
-                host: connection.host.trim(),
-                port: Number(connection.port),
-                user: connection.user.trim(),
-                key: useKey ? connection.key || null : null,
-                stored_password: !useKey,
-              },
+              target: sshTarget(connection, { stored_password: !useKey }),
               path: listing.folders.path,
             });
       const failure = await onOpenFolder(folder);
@@ -288,6 +369,10 @@ export function RemoteWorkspacePicker({
     }
   }
 
+  const location =
+    kind === "wsl"
+      ? `WSL · ${distro}`
+      : `SSH · ${connection.user}@${connection.host}:${connection.port}`;
   return (
     <section ref={section} aria-label="Remote folder" className="space-y-3">
       <p className="text-sm text-muted-foreground">
@@ -301,6 +386,7 @@ export function RemoteWorkspacePicker({
           <OptionSelect
             id="remote-distribution"
             value={distro}
+            disabled={pending || opening}
             options={distros.map((name) => ({ value: name, label: name }))}
             onValueChange={(value) => {
               reset();
@@ -311,7 +397,7 @@ export function RemoteWorkspacePicker({
       ) : tested ? (
         <div className="flex items-center gap-2 text-sm">
           <span role="status" className="shrink-0 text-success">
-            Connected
+            SSH connected
           </span>
           <ExtendingText className="min-w-0 flex-1 font-mono text-xs text-muted-foreground">
             {connection.user}@{connection.host}:{connection.port}
@@ -330,89 +416,79 @@ export function RemoteWorkspacePicker({
           }}
         >
           {saved.length > 0 && (
-            <div className="block space-y-1">
-              <Label htmlFor="remote-saved-connections">
-                Saved connections
-              </Label>
-              <OptionSelect
-                id="remote-saved-connections"
-                value={selection}
-                placeholder="Choose a connection"
-                options={[
-                  { value: "new", label: "New connection" },
-                  ...saved.map((entry) => ({
-                    value: connectionId(entry),
-                    label: `${entry.user}@${entry.host}:${entry.port} (${entry.auth === "key" ? "Key" : "Password"})`,
-                  })),
-                ]}
-                onValueChange={(value) => {
-                  reset();
-                  setSelection(value);
-                  setDraft(emptyConnection);
-                  setPassword("");
-                  setRemember(false);
-                  setPromptPassword(false);
-                }}
-              />
-            </div>
-          )}
-          {selection === "new" && (
-            <SshConnectionFields
-              connection={draft}
-              onChange={change}
-              onBrowseKey={() => void browseKey()}
-              onAuthChange={(checked) => {
+            <SavedConnectionSelect
+              saved={saved}
+              selection={selection}
+              selected={selected}
+              forget={forget}
+              pending={pending}
+              onSelect={(value) => {
                 reset();
+                setSelection(value);
+                setDraft(emptyConnection);
                 setPassword("");
                 setRemember(false);
-                setDraft((current) => ({
-                  ...current,
-                  auth: checked ? "key" : "password",
-                }));
+                setPromptPassword(false);
+              }}
+              onEdit={(entry) => {
+                reset();
+                setDraft({ ...entry, stored: false });
+                setSelection("new");
+                setPassword("");
+              }}
+              onAskForget={() => setForget(true)}
+              onForget={(entry) => void forgetConnection(entry)}
+              onCancelForget={() => setForget(false)}
+            />
+          )}
+          {selection === "new" && (
+            <fieldset disabled={pending}>
+              <SshConnectionFields
+                connection={draft}
+                onChange={change}
+                onBrowseKey={() => void browseKey()}
+                onAuthChange={(checked) => {
+                  reset();
+                  setPassword("");
+                  setRemember(false);
+                  setDraft((current) => ({
+                    ...current,
+                    auth: checked ? "key" : "password",
+                  }));
+                }}
+              />
+            </fieldset>
+          )}
+          {selection && !useKey && !storedPassword && (
+            <SshPasswordFields
+              password={password}
+              remember={remember}
+              pending={pending}
+              onPasswordChange={(value) => {
+                reset();
+                setPassword(value);
+              }}
+              onRememberChange={(value) => {
+                reset();
+                setRemember(value);
               }}
             />
           )}
-          {selection && !useKey && !storedPassword && (
-            <div className="space-y-2">
-              <div className="block space-y-1">
-                <Label htmlFor="remote-ssh-password">SSH password</Label>
-                <Input
-                  id="remote-ssh-password"
-                  type="password"
-                  autoComplete="off"
-                  value={password}
-                  onChange={(event) => {
-                    reset();
-                    setPassword(event.target.value);
-                  }}
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <Checkbox
-                  id="remote-remember-password"
-                  checked={remember}
-                  onCheckedChange={(checked) => {
-                    reset();
-                    setRemember(checked === true);
-                  }}
-                />
-                <Label
-                  htmlFor="remote-remember-password"
-                  className="font-normal"
-                >
-                  Remember password
-                </Label>
-              </div>
-            </div>
-          )}
           {selection && (
             <>
-              <p className="text-xs text-muted-foreground">
-                Connecting trusts a new server’s host key automatically. Only
-                connect to servers you trust.
-              </p>
+              {hostKey && (
+                <SshHostKey
+                  connection={connection}
+                  hostKey={hostKey}
+                  onTrust={() => void run("", "test", undefined, hostKey)}
+                  onCancel={() => setHostKey(null)}
+                />
+              )}
               <div className="flex justify-end">
-                <Button type="submit" disabled={!complete || pending}>
+                <Button
+                  type="submit"
+                  disabled={!complete || pending || hostKey !== null}
+                >
                   Connect
                 </Button>
               </div>
@@ -420,12 +496,34 @@ export function RemoteWorkspacePicker({
           )}
         </form>
       )}
-      {pending && (
-        <p role="status" className="text-sm text-muted-foreground">
-          Connecting…
-        </p>
+      {(pending || opening) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p role="status" className="text-sm text-muted-foreground">
+            {opening ? "Opening remote workspace…" : progress}{" "}
+            <span className="wrap-anywhere">{location}</span>
+          </p>
+          {pending && canCancel && (
+            <Button variant="outline" size="sm" onClick={cancelRequest}>
+              Cancel request
+            </Button>
+          )}
+        </div>
       )}
-      {error && <InlineError message={error} />}
+      {error && (
+        <InlineError
+          message={error}
+          detail={`${location}${(retryPath ?? path) ? ` · ${retryPath ?? path}` : ""}`}
+          action={
+            retryPath === undefined
+              ? undefined
+              : {
+                  label: "Retry listing",
+                  onClick: () => void run(retryPath),
+                  disabled: pending || opening,
+                }
+          }
+        />
+      )}
       {gitInit && (
         <GitInitPrompt
           busy={opening}
@@ -434,29 +532,12 @@ export function RemoteWorkspacePicker({
         />
       )}
       {(kind === "wsl" || tested) && (
-        <form
-          className="space-y-1"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!pending) void run(path);
-          }}
-        >
-          <Label htmlFor="remote-folder-path">Folder path</Label>
-          <Input
-            id="remote-folder-path"
-            value={path}
-            placeholder="Home folder"
-            aria-describedby="remote-folder-path-hint"
-            readOnly={pending}
-            onChange={(event) => setPath(event.target.value)}
-          />
-          <p
-            id="remote-folder-path-hint"
-            className="text-xs text-muted-foreground"
-          >
-            Press Enter to go to a path.
-          </p>
-        </form>
+        <RemoteFolderPathForm
+          path={path}
+          pending={pending}
+          onChange={setPath}
+          onSubmit={() => void run(path)}
+        />
       )}
       {listing && (
         <RemoteFolderResults
@@ -470,31 +551,13 @@ export function RemoteWorkspacePicker({
         />
       )}
       {(kind === "wsl" || tested) && listing && (
-        <div className="flex items-center gap-3 border-t border-border pt-3">
-          <p
-            role="status"
-            className="min-w-0 flex-1 text-xs text-muted-foreground"
-          >
-            {opening ? (
-              <HoverCard content={listing.folders.path}>
-                <span className="block truncate">{`Opening… The first time can take a minute while ARMETIQ sets up ${kind === "wsl" ? "WSL" : "the server"}.`}</span>
-              </HoverCard>
-            ) : (
-              <ExtendingText className="font-mono">
-                {listing.folders.path}
-              </ExtendingText>
-            )}
-          </p>
-          <HoverCard content="Open this folder (Ctrl+Enter)" align="end">
-            <Button
-              disabled={pending || opening}
-              aria-keyshortcuts="Control+Enter"
-              onClick={() => void openFolder()}
-            >
-              Open folder
-            </Button>
-          </HoverCard>
-        </div>
+        <RemoteOpenBar
+          kind={kind}
+          path={listing.folders.path}
+          opening={opening}
+          disabled={pending || opening}
+          onOpen={() => void openFolder()}
+        />
       )}
     </section>
   );

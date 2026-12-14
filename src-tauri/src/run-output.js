@@ -1,5 +1,21 @@
 // Cleans git and command output for the git and check tools: no headers, hashes or escape codes,
 // only what changed or failed.
+import { randomUUID } from "node:crypto";
+
+const checkoutLogs = new Map();
+const recentLogLimit = 64;
+
+// Recovery handles grant access only to logs issued by the current tool process.
+export function checkoutLogReference(path) {
+  if (process.env.ARMETIQ_STACK_DIRECT !== "1" || !path) return path;
+  const reference = `checkout-log-${randomUUID()}.txt`;
+  checkoutLogs.set(reference, path);
+  if (checkoutLogs.size > recentLogLimit) checkoutLogs.delete(checkoutLogs.keys().next().value);
+  return reference;
+}
+
+export const checkoutLogPath = (reference) => checkoutLogs.get(reference);
+
 export const list = (items, max = 12) => items.length > max ? `${items.slice(0, max).join(", ")}, +${items.length - max} more` : items.join(", ");
 
 const kinds = { M: "modified", A: "added", D: "deleted", R: "renamed", C: "copied", T: "type changed" };

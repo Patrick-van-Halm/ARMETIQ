@@ -12,6 +12,13 @@ import {
   SshConnectionFields,
 } from "../remote/ssh-connection-fields";
 import { saveConnection } from "../remote/ssh-connections";
+import {
+  cancelRemoteBrowse,
+  type HostFingerprint,
+  inspectSshHost,
+  SshHostKey,
+  trustSshHost,
+} from "../remote/ssh-host-key";
 
 /** Layered over stack setup: connects to a new SSH server and saves it for stacks. */
 export function StackSshDialog({
@@ -23,9 +30,14 @@ export function StackSshDialog({
 }) {
   const submitButton = useRef<HTMLButtonElement>(null);
   const connected = useRef(false);
+  const request = useRef<string | null>(null);
   const [draft, setDraft] = useState(emptyConnection);
   const [password, setPassword] = useState("");
   const [pending, setPending] = useState(false);
+  const [stage, setStage] = useState<"inspect" | "trust" | "sign-in">(
+    "inspect",
+  );
+  const [hostKey, setHostKey] = useState<HostFingerprint | null>(null);
   const [error, setError] = useState<string | null>(null);
   const useKey = draft.auth === "key";
   const port = Number(draft.port);
@@ -38,10 +50,14 @@ export function StackSshDialog({
       (useKey || password),
   );
 
-  async function connect() {
+  async function connect(acceptedKey?: HostFingerprint) {
     if (!complete || pending) return;
+    const requestId = crypto.randomUUID();
+    request.current = requestId;
+    setStage(acceptedKey ? "trust" : "inspect");
     setPending(true);
     setError(null);
+    setHostKey(null);
     // Stacks sign in again for every session, so a password is always saved.
     const entry: SshConnection = {
       ...draft,
@@ -52,7 +68,19 @@ export function StackSshDialog({
       stored: !useKey,
     };
     try {
+      if (acceptedKey) await trustSshHost(entry, acceptedKey);
+      else {
+        const key = await inspectSshHost(entry, requestId);
+        if (request.current !== requestId) return;
+        if (key) {
+          setHostKey(key);
+          return;
+        }
+      }
+      if (request.current !== requestId) return;
+      setStage("sign-in");
       await invoke("browse_remote_folders", {
+        requestId,
         target: {
           kind: "ssh",
           host: entry.host,
@@ -62,18 +90,30 @@ export function StackSshDialog({
           password: useKey ? null : password,
           stored_password: false,
           remember_password: useKey ? null : true,
-          trust_new_host: true,
         },
         path: "",
       });
+      if (request.current !== requestId) return;
       saveConnection(entry);
       connected.current = true;
       onConnected(entry);
     } catch (failure) {
+      if (request.current !== requestId) return;
       setError(errorText(failure, "Could not connect to this server."));
-      setPending(false);
       requestAnimationFrame(() => submitButton.current?.focus());
+    } finally {
+      if (request.current === requestId) {
+        request.current = null;
+        setPending(false);
+      }
     }
+  }
+
+  function cancel() {
+    cancelRemoteBrowse(request.current);
+    request.current = null;
+    setPending(false);
+    requestAnimationFrame(() => submitButton.current?.focus());
   }
 
   async function browseKey() {
@@ -110,7 +150,10 @@ export function StackSshDialog({
           void connect();
         }}
       >
-        <fieldset disabled={pending} className="min-w-0 space-y-3">
+        <fieldset
+          disabled={pending || hostKey !== null}
+          className="min-w-0 space-y-3"
+        >
           <SshConnectionFields
             connection={draft}
             onChange={(field, value) => {
@@ -149,22 +192,43 @@ export function StackSshDialog({
               </p>
             </div>
           )}
-          <p className="text-xs text-muted-foreground">
-            Connecting trusts a new server’s host key automatically. Only
-            connect to servers you trust.
-          </p>
         </fieldset>
-        {pending && (
-          <p role="status" className="text-sm text-muted-foreground">
-            Connecting…
-          </p>
+        {hostKey && (
+          <SshHostKey
+            connection={draft}
+            hostKey={hostKey}
+            onTrust={() => void connect(hostKey)}
+            onCancel={() => setHostKey(null)}
+          />
         )}
-        {error && <InlineError compact message={error} />}
+        {pending && (
+          <div className="flex items-center justify-between gap-2">
+            <p role="status" className="text-sm text-muted-foreground">
+              {stage === "inspect"
+                ? "Checking SSH host identity…"
+                : stage === "trust"
+                  ? "Verifying the fingerprint again…"
+                  : "Signing in to SSH…"}
+            </p>
+            {stage !== "trust" && (
+              <Button variant="outline" size="sm" onClick={cancel}>
+                Cancel request
+              </Button>
+            )}
+          </div>
+        )}
+        {error && (
+          <InlineError
+            compact
+            message={error}
+            detail={`${draft.user}@${draft.host}:${draft.port}`}
+          />
+        )}
         <div className="flex justify-end">
           <Button
             ref={submitButton}
             type="submit"
-            disabled={!complete || pending}
+            disabled={!complete || pending || hostKey !== null}
           >
             Connect
           </Button>

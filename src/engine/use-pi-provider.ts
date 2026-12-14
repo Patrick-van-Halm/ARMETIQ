@@ -115,6 +115,44 @@ export function usePiProvider(
               change: { kind: "model", provider, id, effort, speed },
             });
           }
+          if (target) {
+            const missing =
+              (active && !activeAvailable ? active.id : null) ??
+              (remembered &&
+              !models.some(
+                ({ provider, id }) =>
+                  provider === targetProvider && id === remembered,
+              )
+                ? remembered
+                : null);
+            modelSettings.choiceExplanation =
+              target.id === saved?.model
+                ? "Saved provider default"
+                : target.id === remembered
+                  ? "Most recently chosen model"
+                  : next
+                    ? "First available model"
+                    : "Model already selected by the Pi engine";
+            if (missing && missing !== target.id)
+              modelSettings.fallbackWarning = `${missing} is unavailable. ARMETIQ is using ${models.find(({ provider, id }) => provider === target.provider && id === target.id)?.name ?? target.id} instead.`;
+            else if (
+              !useDefaults &&
+              state.modelSettings?.fallbackWarning &&
+              activeAvailable
+            )
+              modelSettings.fallbackWarning =
+                state.modelSettings.fallbackWarning;
+          }
+        } else if (
+          change &&
+          change.kind !== "model" &&
+          change.kind !== "agent" &&
+          state.modelSettings?.choiceExplanation
+        ) {
+          modelSettings.choiceExplanation =
+            state.modelSettings.choiceExplanation;
+          if (state.modelSettings.fallbackWarning)
+            modelSettings.fallbackWarning = state.modelSettings.fallbackWarning;
         }
         const { active } = modelSettings;
         if (

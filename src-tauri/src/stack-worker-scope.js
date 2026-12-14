@@ -51,13 +51,16 @@ export function nestedMemberBlock({ toolName, input }, cwd, nestedMembers) {
     const edits = Array.isArray(input?.edits) ? input.edits : [];
     owner = [input?.path, ...more.map((path) => typeof path === "string" ? path.replace(/:\d+(-\d+)?$/, "") : path),
       ...edits.map((edit) => edit?.path)].map(ownerOf).find(Boolean);
-  } else if (toolName === "bash" && typeof input?.command === "string") {
-    const command = input.command;
-    const args = (command.match(/(?:"[^"]*"|'[^']*'|\\[ \t]|[^\s"'])+/g) ?? [])
+  } else if (["bash", "powershell", "check"].includes(toolName)) {
+    const literal = toolName === "check" && input?.command === undefined;
+    const command = literal ? "" : input?.command;
+    if (typeof command !== "string") return undefined;
+    const args = literal ? [input?.program, ...(input?.args ?? [])] : (command.match(/(?:"[^"]*"|'[^']*'|\\[ \t]|[^\s"'])+/g) ?? [])
       .map((arg) => arg.replace(/(['"])(.*?)\1/g, "$2").replace(/\\([ \t])/g, "$1"));
     const normalize = (value) => process.platform === "win32" ? value.replaceAll("\\", "/").toLowerCase() : value;
     const normalized = normalize(command);
-    const named = new Set(args.flatMap((arg) => arg.split(/[=;|&<>]/)).map(ownerOf).filter(Boolean));
+    const named = new Set(args.filter((arg) => typeof arg === "string").flatMap((arg) =>
+      literal ? [arg, arg.slice(arg.indexOf("=") + 1)] : arg.split(/[=;|&<>]/)).map(ownerOf).filter(Boolean));
     for (const member of nestedMembers) {
       const path = normalize(member.path).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       if (new RegExp("(^|[^\\w.-])" + path + "(?=$|[^\\w.-])").test(normalized)) named.add(member);

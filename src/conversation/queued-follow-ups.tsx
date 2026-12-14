@@ -8,10 +8,11 @@ import {
 } from "react";
 import { Button } from "../components/ui/button";
 import { HoverCard } from "../components/ui/hover-card";
-import { RevealLabel } from "../components/ui/reveal-label";
 import { Textarea } from "../components/ui/textarea";
+import { IMAGE_ONLY_PROMPT } from "../engine/chat-image";
 import { canCompose, type QueuedPrompt } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
+import { hasComposerContent } from "./composer-policy";
 
 type Pi = ReturnType<typeof usePiWorkspace>;
 
@@ -28,9 +29,12 @@ function EditFollowUp({
   position: number;
   onDone: (text: string | null) => void;
 }) {
-  const [text, setText] = useState(item.text);
+  const [text, setText] = useState(
+    item.images.length && item.text === IMAGE_ONLY_PROMPT ? "" : item.text,
+  );
   const input = useRef<HTMLTextAreaElement>(null);
-  const empty = !text.trim();
+  const empty = !hasComposerContent(text, item.images.length);
+  const savedText = text.trim() ? text : IMAGE_ONLY_PROMPT;
   // The user just chose Edit, so move straight into the text.
   useEffect(() => {
     input.current?.focus();
@@ -55,7 +59,7 @@ function EditFollowUp({
             !event.nativeEvent.isComposing
           ) {
             event.preventDefault();
-            if (!empty) onDone(text);
+            if (!empty) onDone(savedText);
           }
         }}
       />
@@ -77,7 +81,7 @@ function EditFollowUp({
             size="sm"
             aria-keyshortcuts="Enter"
             disabled={empty}
-            onClick={() => onDone(text)}
+            onClick={() => onDone(savedText)}
           >
             Save
           </Button>
@@ -199,34 +203,30 @@ export function QueuedFollowUps({
               data-index={index}
               className={`flex items-start gap-1 px-1 py-1 transition-colors ${dragging === id ? "bg-accent" : ""}`}
             >
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                data-grip={id}
-                className={`shrink-0 group/reveal relative hover:z-10 focus-visible:z-10 touch-none text-muted-foreground ${dragging === id ? "cursor-grabbing" : "cursor-grab"}`}
-                aria-label={`Reorder ${label}`}
-                aria-keyshortcuts="ArrowUp ArrowDown"
-                disabled={items.length < 2}
-                onKeyDown={(event) => moveByKey(event, id, index)}
-                onPointerDown={(event) => {
-                  if (event.button !== 0) return;
-                  event.currentTarget.setPointerCapture(event.pointerId);
-                  setDragging(id);
-                }}
-                onPointerMove={(event) => dragTo(event, id, index)}
-                onPointerUp={() => setDragging(null)}
-                onPointerCancel={() => setDragging(null)}
-                onLostPointerCapture={() => setDragging(null)}
-              >
-                <RevealLabel side="right" className="pl-9">
-                  Drag to reorder
-                  <span className="font-normal text-muted-foreground">
-                    ↑/↓ on focus
-                  </span>
-                </RevealLabel>
-                <GripVertical aria-hidden="true" className="relative" />
-              </Button>
+              <HoverCard content="Drag to reorder (↑/↓ on focus)" side="top">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  data-grip={id}
+                  className={`shrink-0 touch-none text-muted-foreground ${dragging === id ? "cursor-grabbing" : "cursor-grab"}`}
+                  aria-label={`Reorder ${label}`}
+                  aria-keyshortcuts="ArrowUp ArrowDown"
+                  disabled={items.length < 2}
+                  onKeyDown={(event) => moveByKey(event, id, index)}
+                  onPointerDown={(event) => {
+                    if (event.button !== 0) return;
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    setDragging(id);
+                  }}
+                  onPointerMove={(event) => dragTo(event, id, index)}
+                  onPointerUp={() => setDragging(null)}
+                  onPointerCancel={() => setDragging(null)}
+                  onLostPointerCapture={() => setDragging(null)}
+                >
+                  <GripVertical aria-hidden="true" />
+                </Button>
+              </HoverCard>
               {editing ? (
                 <EditFollowUp
                   item={item}
@@ -243,11 +243,13 @@ export function QueuedFollowUps({
               ) : (
                 <>
                   <div className="min-w-0 flex-1 py-1">
-                    <HoverCard content={text} side="top">
-                      <p className="line-clamp-2 text-sm wrap-anywhere">
-                        {text}
-                      </p>
-                    </HoverCard>
+                    {(!image || text !== IMAGE_ONLY_PROMPT) && (
+                      <HoverCard content={text} side="top">
+                        <p className="line-clamp-2 text-sm wrap-anywhere">
+                          {text}
+                        </p>
+                      </HoverCard>
+                    )}
                     {image && (
                       <span className="mt-0.5 inline-flex items-center gap-1 text-xs text-muted-foreground">
                         <ImageIcon className="size-3.5" aria-hidden="true" />
@@ -280,30 +282,31 @@ export function QueuedFollowUps({
                         </span>
                       </HoverCard>
                     )}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      className="group/reveal relative hover:z-10 focus-visible:z-10"
-                      data-edit={id}
-                      aria-label={`Edit ${label}`}
-                      disabled={Boolean(state.queueEdit)}
-                      onClick={() => pi.startQueueEdit(id)}
-                    >
-                      <RevealLabel className="pr-9">Edit</RevealLabel>
-                      <Pencil aria-hidden="true" className="relative" />
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      className="hover:text-destructive group/reveal relative hover:z-10 focus-visible:z-10"
-                      aria-label={`Remove ${label}`}
-                      onClick={() => pi.removeQueued(id)}
-                    >
-                      <RevealLabel className="pr-9">Remove</RevealLabel>
-                      <X aria-hidden="true" className="relative" />
-                    </Button>
+                    <HoverCard content="Edit" side="top">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        data-edit={id}
+                        aria-label={`Edit ${label}`}
+                        disabled={Boolean(state.queueEdit)}
+                        onClick={() => pi.startQueueEdit(id)}
+                      >
+                        <Pencil aria-hidden="true" />
+                      </Button>
+                    </HoverCard>
+                    <HoverCard content="Remove" side="top" align="end">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        className="hover:text-destructive"
+                        aria-label={`Remove ${label}`}
+                        onClick={() => pi.removeQueued(id)}
+                      >
+                        <X aria-hidden="true" />
+                      </Button>
+                    </HoverCard>
                   </div>
                 </>
               )}

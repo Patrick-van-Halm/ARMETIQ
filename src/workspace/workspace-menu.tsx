@@ -8,24 +8,36 @@ import {
   useState,
 } from "react";
 import { Command, CommandInput } from "@/components/ui/command";
-import { InlineError } from "../components/ui/inline-error";
+import { HoverCard } from "@/components/ui/hover-card";
+import { Button } from "../components/ui/button";
 import { errorText } from "../engine/pi-events";
-import { GitInitPrompt, needsGitInit } from "./git-init-prompt";
+import { needsGitInit } from "./git-init-prompt";
 import {
-  favoriteFolders,
-  folderAccessTimes,
+  clearRecentFolders,
   forgetFolder,
-  recentFolders,
+  relocateFolder,
+  removeRecentFolder,
   toggleFavorite,
 } from "./recent-folders";
 import type { Stack } from "./stack/stack-members";
+import {
+  clearRecentStacks,
+  forgetRecentStack,
+  toggleStackFavorite,
+} from "./stack-favorites";
 import { useAnchoredPosition } from "./use-anchored-position";
+import { useWorkspaceMenuData } from "./use-workspace-menu-data";
 import { WorkspaceMenuActions } from "./workspace-menu-actions";
 import {
   folderRows,
   stackRowPrefix,
   WorkspaceMenuList,
 } from "./workspace-menu-list";
+import {
+  type MenuFailure,
+  WorkspaceMenuNotices,
+} from "./workspace-menu-notices";
+import { WorkspaceMenuRename } from "./workspace-menu-rename";
 
 export function WorkspaceMenu({
   anchor,
@@ -52,55 +64,43 @@ export function WorkspaceMenu({
 }) {
   const menu = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
-  const [folders, setFolders] = useState(recentFolders);
-  const [favorites, setFavorites] = useState(favoriteFolders);
-  const [accessTimes, setAccessTimes] = useState(folderAccessTimes);
-  const [stacks, setStacks] = useState<Stack[]>([]);
   const [query, setQuery] = useState("");
+  const [editingStack, setEditingStack] = useState<Stack | null>(null);
   const [activeFolder, setActiveFolder] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState<{
-    message: string;
-    folder: string | null;
-  } | null>(null);
+  const [failure, setFailure] = useState<MenuFailure | null>(null);
   const [gitInit, setGitInit] = useState<string | null>(null);
+  const {
+    folders,
+    favorites,
+    accessTimes,
+    stacks,
+    setStacks,
+    stackPreferences,
+    setStackPreferences,
+    refreshFolders,
+  } = useWorkspaceMenuData(anchor, closing, (message) =>
+    setFailure({ message, folder: null }),
+  );
 
   useAnchoredPosition(menu, anchor);
 
-  // The menu stays mounted while it animates out, so reopening must reset it.
   // biome-ignore lint/correctness/useExhaustiveDependencies: also reset when the menu moves to another anchor
   useLayoutEffect(() => {
     if (closing) return;
     // aislop-ignore-next-line react/set-state-in-effect -- the menu stays mounted while animating out, so reopening resets it
-    setFolders(recentFolders());
-    setFavorites(favoriteFolders());
-    setAccessTimes(folderAccessTimes());
+    setEditingStack(null);
     setQuery("");
     setActiveFolder(null);
     setFailure(null);
     setGitInit(null);
-    search.current?.focus({ preventScroll: true });
   }, [anchor, closing]);
 
-  useEffect(() => {
-    if (closing) return;
-    let current = true;
-    void invoke<Stack[]>("list_stacks").then(
-      (items) => {
-        if (current) setStacks(items);
-      },
-      (error) => {
-        if (current)
-          setFailure({
-            message: errorText(error, "Could not load saved stacks."),
-            folder: null,
-          });
-      },
-    );
-    return () => {
-      current = false;
-    };
-  }, [closing]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refocus when the menu moves to another anchor
+  useLayoutEffect(() => {
+    if (!closing && !editingStack)
+      search.current?.focus({ preventScroll: true });
+  }, [anchor, closing, editingStack]);
 
   const finishWithoutAnimation = useEffectEvent(() => {
     if (!menu.current?.getAnimations().length) onExited();
@@ -170,14 +170,26 @@ export function WorkspaceMenu({
   function removeRecent(folder: string) {
     const index = rows.findIndex((row) => row.folder === folder);
     const next = rows[index + 1] ?? rows[index - 1];
-    forgetFolder(folder);
-    setFolders(recentFolders());
-    setFavorites(favoriteFolders());
-    setAccessTimes(folderAccessTimes());
+    const stack = rows[index]?.stack;
+    if (busy) return;
+    if (stack) {
+      setStackPreferences(forgetRecentStack(stack.id));
+    } else {
+      removeRecentFolder(folder);
+      refreshFolders();
+    }
     setActiveFolder(next?.folder ?? null);
   }
 
-  async function browseLocal() {
+  function clearRecents() {
+    clearRecentFolders();
+    setStackPreferences(clearRecentStacks());
+    refreshFolders();
+    setActiveFolder(null);
+    search.current?.focus();
+  }
+
+  async function browseLocal(previous?: string) {
     if (busy) return;
     setBusy(true);
     setFailure(null);
@@ -197,7 +209,16 @@ export function WorkspaceMenu({
       setBusy(false);
       return;
     }
-    finish(await openFolder(folder), folder, false);
+    const message = await openFolder(folder);
+    if (previous) {
+      if (!message) relocateFolder(previous, folder);
+      if (message) {
+        setFailure({ message, folder: previous });
+        setBusy(false);
+        return;
+      }
+    }
+    finish(message, folder, false);
   }
 
   function openRemote() {
@@ -212,7 +233,59 @@ export function WorkspaceMenu({
     onOpenStacks();
   }
 
-  const rows = folderRows(folders, favorites, query, stacks);
+  function startRename(stack: Stack) {
+    if (busy) return;
+    setFailure(null);
+    setGitInit(null);
+    setActiveFolder(`${stackRowPrefix}${stack.id}`);
+    setEditingStack(stack);
+  }
+
+  function cancelRename() {
+    setEditingStack(null);
+    setFailure(null);
+  }
+
+  async function renameStack(name: string) {
+    if (!editingStack || busy) return;
+    const { id, name: expectedName } = editingStack;
+    setBusy(true);
+    setFailure(null);
+    try {
+      const saved = await invoke<Pick<Stack, "id" | "name">>("rename_stack", {
+        id,
+        expectedName,
+        name,
+      });
+      setStacks(
+        (items) =>
+          items
+            ?.map((stack) =>
+              stack.id === saved.id ? { ...stack, name: saved.name } : stack,
+            )
+            .sort((a, b) => a.name.localeCompare(b.name)) ?? null,
+      );
+      // Keep the renamed row visible, even if it was hidden from recents.
+      setQuery((value) => (value.trim() ? saved.name : ""));
+      setEditingStack(null);
+    } catch (error) {
+      setFailure({
+        message: errorText(error, "Could not rename the saved stack."),
+        folder: null,
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const rows = folderRows(
+    folders,
+    favorites,
+    accessTimes,
+    query,
+    stacks ?? [],
+    stackPreferences,
+  );
   const chosenIndex = rows.findIndex((row) => row.folder === activeFolder);
   // Starting on the current folder makes Down, Enter return to the previous one.
   const activeIndex = !rows.length
@@ -228,14 +301,33 @@ export function WorkspaceMenu({
   const activeRow = rows[activeIndex];
 
   function toggleActiveFavorite(folder: string) {
-    if (folder.startsWith(stackRowPrefix)) return;
+    if (busy) return;
+    const stack = rows.find((row) => row.folder === folder)?.stack;
     setActiveFolder(folder);
-    setFavorites(toggleFavorite(folder));
+    if (stack) setStackPreferences(toggleStackFavorite(stack.id));
+    else {
+      toggleFavorite(folder);
+      refreshFolders();
+    }
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.nativeEvent.isComposing) return;
     const key = event.key.toLowerCase();
+    if (editingStack) {
+      if (key === "escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!busy) cancelRename();
+      }
+      return;
+    }
+    if (key === "f2" && !busy && activeRow?.stack) {
+      event.preventDefault();
+      event.stopPropagation();
+      startRename(activeRow.stack);
+      return;
+    }
     if (
       key === "delete" &&
       event.shiftKey &&
@@ -243,8 +335,7 @@ export function WorkspaceMenu({
       !event.altKey &&
       !event.metaKey &&
       !busy &&
-      activeRow &&
-      !activeRow.stack &&
+      activeRow?.recent &&
       !activeRow.favorite
     ) {
       event.preventDefault();
@@ -298,7 +389,7 @@ export function WorkspaceMenu({
     <div
       ref={menu}
       role="dialog"
-      aria-label="Open folder"
+      aria-label={editingStack ? "Rename stack" : "Open folder or stack"}
       aria-busy={busy}
       inert={closing}
       onAnimationEnd={(event) => {
@@ -317,84 +408,105 @@ export function WorkspaceMenu({
           onClose();
       }}
     >
-      <Command
-        shouldFilter={false}
-        loop
-        value={activeRow?.folder ?? ""}
-        onValueChange={setActiveFolder}
-        className="min-h-0 flex-1 rounded-none! bg-transparent p-0"
-      >
-        <CommandInput
-          ref={search}
-          aria-label="Search folders and stacks"
-          aria-keyshortcuts="Control+D Shift+Delete"
-          placeholder="Search folders and stacks…"
-          readOnly={busy}
-          value={query}
-          onValueChange={(value) => {
-            setQuery(value);
-            setActiveFolder(null);
-          }}
+      {editingStack ? (
+        <WorkspaceMenuRename
+          initialName={editingStack.name}
+          busy={busy}
+          error={failure?.message ?? null}
+          onSave={(name) => void renameStack(name)}
+          onCancel={cancelRename}
         />
-        {rows.length > 0 ? (
-          <WorkspaceMenuList
-            rows={rows}
-            activeFolder={activeRow?.folder ?? null}
-            currentPath={currentPath}
-            accessTimes={accessTimes}
-            busy={busy}
-            onActivate={setActiveFolder}
-            onOpen={(folder) => void open(folder)}
-            onToggleFavorite={toggleActiveFavorite}
-            onRemove={removeRecent}
+      ) : (
+        <Command
+          shouldFilter={false}
+          loop
+          value={activeRow?.folder ?? ""}
+          onValueChange={setActiveFolder}
+          className="min-h-0 flex-1 rounded-none! bg-transparent p-0"
+        >
+          <CommandInput
+            ref={search}
+            aria-label="Search folders and stacks"
+            aria-keyshortcuts="Control+D Shift+Delete F2"
+            placeholder="Search folders and stacks…"
+            readOnly={busy}
+            value={query}
+            onValueChange={(value) => {
+              setQuery(value);
+              setActiveFolder(null);
+            }}
           />
-        ) : (
-          <p role="status" className="px-3 py-3 text-sm text-muted-foreground">
-            {query.trim()
-              ? "No folders match your search."
-              : "Folders you open will appear here."}
-          </p>
-        )}
-      </Command>
-      {gitInit && (
-        <div className="shrink-0 px-2 pb-2">
-          <GitInitPrompt
-            busy={busy}
-            onInit={() => void initializeGit()}
-            onCancel={cancelGitInit}
-          />
-        </div>
+          {rows.length > 0 ? (
+            <WorkspaceMenuList
+              rows={rows}
+              activeFolder={activeRow?.folder ?? null}
+              currentPath={currentPath}
+              busy={busy}
+              onActivate={setActiveFolder}
+              onOpen={(folder) => void open(folder)}
+              onToggleFavorite={toggleActiveFavorite}
+              onRemove={removeRecent}
+              onRename={startRename}
+            />
+          ) : (
+            <p
+              role="status"
+              className="px-3 py-3 text-sm text-muted-foreground"
+            >
+              {stacks === null
+                ? "Loading saved stacks…"
+                : query.trim()
+                  ? "No folders or stacks match your search."
+                  : "Folders and stacks you open will appear here."}
+            </p>
+          )}
+        </Command>
       )}
-      {failure && (
-        <div className="shrink-0 px-2 pb-2">
-          <InlineError
-            compact
-            message={failure.message}
-            action={
-              failure.folder
-                ? {
-                    label: "Remove from list",
-                    onClick: () => {
-                      if (failure.folder) removeRecent(failure.folder);
-                      setFailure(null);
-                      search.current?.focus();
-                    },
-                  }
-                : undefined
-            }
-          />
-        </div>
-      )}
-      <span role="status" className="sr-only">
-        {busy ? "Opening folder…" : ""}
-      </span>
-      <WorkspaceMenuActions
+      <WorkspaceMenuNotices
         busy={busy}
-        onLocal={() => void browseLocal()}
-        onRemote={openRemote}
-        onOneOff={onOneOff}
-        onNewStack={newStack}
+        failure={editingStack ? null : failure}
+        gitInit={gitInit}
+        onInitGit={() => void initializeGit()}
+        onCancelGitInit={cancelGitInit}
+        onForgetFolder={(folder) => {
+          forgetFolder(folder);
+          refreshFolders();
+          setActiveFolder(null);
+          setFailure(null);
+          search.current?.focus();
+        }}
+        onLocate={(folder) => void browseLocal(folder)}
       />
+      {!editingStack &&
+        (folders.length > 0 ||
+          Object.values(stackPreferences.openedAt).some(
+            (time) => time > 0,
+          )) && (
+          <div className="flex justify-end px-2 pb-1">
+            <HoverCard content="Keeps favorites; clears only the recent list">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                onClick={clearRecents}
+              >
+                Clear recents
+              </Button>
+            </HoverCard>
+          </div>
+        )}
+      <span role="status" className="sr-only">
+        {busy ? (editingStack ? "Renaming stack…" : "Opening workspace…") : ""}
+      </span>
+      {!editingStack && (
+        <WorkspaceMenuActions
+          busy={busy}
+          onLocal={() => void browseLocal()}
+          onRemote={openRemote}
+          onOneOff={onOneOff}
+          onNewStack={newStack}
+        />
+      )}
     </div>
   );
 }

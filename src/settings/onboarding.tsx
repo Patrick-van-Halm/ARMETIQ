@@ -1,5 +1,5 @@
 import { LoaderCircle, Plug } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import logo from "../assets/logo.png";
 import { AnimatedHeight } from "../components/ui/animated-height";
 import { Button } from "../components/ui/button";
@@ -9,15 +9,25 @@ import {
   canConnectProvider,
 } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
-import { desktopPreferences } from "./desktop-preferences";
+import {
+  desktopPreferences,
+  subscribeDesktopPreferences,
+} from "./desktop-preferences";
 import { ProviderSignIn } from "./provider-sign-in";
 
 type Pi = ReturnType<typeof usePiWorkspace>;
 const tourKey = "armetiq:tour-complete";
 
+export function replayOnboarding() {
+  desktopPreferences.write(tourKey, "false");
+}
+
+const tourComplete = () => desktopPreferences.read(tourKey) === "true";
+
 export function useOnboarding(pi: Pi) {
-  const [complete, setComplete] = useState(
-    () => desktopPreferences.read(tourKey) === "true",
+  const complete = useSyncExternalStore(
+    subscribeDesktopPreferences,
+    tourComplete,
   );
   const { state, startProviderSetup } = pi;
   const { session, workspace, providerAvailable, startError } = state;
@@ -30,7 +40,6 @@ export function useOnboarding(pi: Pi) {
 
   const finishTour = useCallback(() => {
     desktopPreferences.write(tourKey, "true");
-    setComplete(true);
   }, []);
   const showTour = !complete && providerAvailable;
   const hasActiveSession = Boolean(session && !session.setup);
@@ -50,9 +59,13 @@ export function useOnboarding(pi: Pi) {
 export function ProviderSetup({
   pi,
   showProgress,
+  onBrowse,
+  browsing = false,
 }: {
   pi: Pi;
   showProgress: boolean;
+  onBrowse?: () => void;
+  browsing?: boolean;
 }) {
   const { state } = pi;
   const { listener, listenerError, session, startError, modelSettingsError } =
@@ -172,6 +185,16 @@ export function ProviderSetup({
             </div>
           </AnimatedHeight>
         </div>
+        {onBrowse && !state.providerAuth && (
+          <Button
+            className="mt-3"
+            variant="ghost"
+            disabled={browsing}
+            onClick={onBrowse}
+          >
+            Browse before connecting
+          </Button>
+        )}
       </section>
     </main>
   );

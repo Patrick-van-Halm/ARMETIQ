@@ -123,6 +123,19 @@ export function useMcpConfig() {
     );
   }
 
+  async function update(name: string, value: McpServer) {
+    if (!parsed || dirty)
+      return "Save or discard JSON edits before editing a server.";
+    const server = parsed.servers[name];
+    if (!isObject(server)) return "This server is no longer configured.";
+    return persist(
+      serialize(parsed.config, {
+        ...parsed.servers,
+        [name]: { ...server, ...value },
+      }),
+    );
+  }
+
   /** Saves immediately unless the JSON has unsaved edits. */
   function setEnabled(name: string, enabled: boolean) {
     if (!parsed) return;
@@ -177,6 +190,7 @@ export function useMcpConfig() {
     edit,
     persist,
     add,
+    update,
     setEnabled,
     setRunsOn,
     remove,

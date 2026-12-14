@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { basename, extname, join, relative, resolve } from "node:path";
-import { SymbolLookupError } from "./code-navigation.js";
+import { checkWorkspacePath, SymbolLookupError, workspacePathProblem } from "./code-navigation.js";
 import { inside } from "./lsp-roots.js";
 
 const testFile = /(^|\/)(__tests__|tests?|specs?)\/|[._-](test|spec|tests)\.[^/.]+$|(^|\/)test_[^/]+\.py$|_test\.(go|py|rb|exs?)$|Tests?\.(cs|java|kt|swift)$/i;
@@ -47,7 +47,7 @@ async function importGraph(navigator, cwd, changed, isTest, signal) {
       const next = [];
       for (const current of frontier) {
         for (const importer of await navigator.importers(current, signal).catch(() => [])) {
-          if (seen.has(importer)) continue;
+          if (seen.has(importer) || workspacePathProblem(importer)) continue;
           seen.add(importer);
           next.push(importer);
           const label = navigator.label(importer);
@@ -94,13 +94,15 @@ export async function affectedTests({ cwd, path, navigator, signal }) {
   if (path) {
     const file = resolve(cwd, path.replace(/^@/, ""));
     if (!inside(cwd, file)) throw new SymbolLookupError("Pass a file inside the workspace.");
+    checkWorkspacePath(file);
     changed = [relative(cwd, file).replaceAll("\\", "/")];
   } else {
     changed = changedPaths(await git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], signal));
+    changed = changed.filter((file) => !workspacePathProblem(join(cwd, file)));
     if (!changed.length) return "No changed files. Pass path to check one file.";
   }
   const files = (await git(cwd, ["ls-files", "-co", "--exclude-standard", "-z"], signal)).split("\0").filter(Boolean);
-  const tests = files.filter((file) => testFile.test(file));
+  const tests = files.filter((file) => testFile.test(file) && !workspacePathProblem(join(cwd, file)));
   const isTest = (file) => testFile.test(file);
   const direct = new Map(changed.filter(isTest).map((file) => [file, "changed"]));
   const graph = navigator ? await importGraph(navigator, cwd, changed, isTest, signal) : new Map();

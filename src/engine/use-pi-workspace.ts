@@ -5,9 +5,17 @@ import { browserAlwaysAllowed } from "@/browser/browser-always-allow";
 import { setBrowserTabLock } from "@/browser/browser-client";
 import { browserRequestNeedsInitialAttention } from "@/browser/browser-request";
 import { handleResearchRequest } from "@/browser/browser-research";
-import { folderName } from "../display-path";
+import { notifyRun, preference, trackRecovery } from "../desktop/activity";
+import { folderName, remoteFolder } from "../display-path";
+import { rememberStack } from "../workspace/stack-favorites";
 import { worktreeActions } from "../worktree/pi-worktrees";
 import type { ChatImage } from "./chat-image";
+import {
+  flushComposer,
+  recoverComposer,
+  rememberSessions,
+  saveComposer,
+} from "./composer-recovery";
 import { settleLoop } from "./iterative-prompt";
 import {
   canCloseOneOff,
@@ -48,11 +56,7 @@ import { useBranchWatch } from "./use-branch-watch";
 import { usePiProvider } from "./use-pi-provider";
 import { useSessionViews } from "./use-session-views";
 
-export function notifyRun(kind: "attention" | "finished") {
-  void invoke("notify_run", { kind }).catch((error: unknown) => {
-    console.error("Could not send Windows notification", error);
-  });
-}
+export { notifyRun };
 
 export function usePiWorkspace(
   conversationVisible: boolean,
@@ -71,6 +75,10 @@ export function usePiWorkspace(
   // Update the command gate before another event or click can observe stale render state.
   const update = useCallback((reduce: (state: Model) => Model) => {
     const next = reduce(current.current);
+    if (next.workspace) {
+      saveComposer(current.current, next);
+      trackRecovery(next.workspace, current.current, next);
+    }
     current.current = next;
     setState(next);
   }, []);
@@ -100,7 +108,35 @@ export function usePiWorkspace(
     archiveWorktreeSessions,
     refreshSessions,
   } = useSessionViews(current, update, conversationVisible);
-  useBranchWatch(state.workspace?.root, update, refreshSessions);
+  useBranchWatch(
+    state.workspace?.root,
+    update,
+    refreshSessions,
+    onCheckoutRunSettled,
+    Boolean(state.workspace?.stackName),
+  );
+  useEffect(() => {
+    const unlisten = listen<{ id: string; name: string }>(
+      "stack-renamed",
+      ({ payload }) => {
+        const rename = (workspace: Workspace) =>
+          workspace.stackName && folderName(workspace.mainRoot) === payload.id
+            ? { ...workspace, stackName: payload.name }
+            : workspace;
+        for (const [id, workspace] of sessionWorkspaces.current) {
+          sessionWorkspaces.current.set(id, rename(workspace));
+        }
+        update((model) =>
+          model.workspace
+            ? { ...model, workspace: rename(model.workspace) }
+            : model,
+        );
+      },
+    );
+    return () => {
+      unlisten.then((stop) => stop()).catch(() => undefined);
+    };
+  }, [sessionWorkspaces, update]);
 
   const startSession = useCallback(
     async (
@@ -179,7 +215,32 @@ export function usePiWorkspace(
         const previous = [...background.current.values()].find(
           (view) => view.session?.id === result.id,
         );
-        const draft = previous?.draft ?? "";
+        let recoveryError: string | undefined;
+        const recovered =
+          !previous &&
+          !cached &&
+          sessionId &&
+          result.workspace &&
+          !oneOff &&
+          !setup
+            ? await recoverComposer(result.id, result.processId).catch(
+                (error: unknown) => {
+                  recoveryError = errorText(
+                    error,
+                    "Could not recover the saved draft.",
+                  );
+                  return undefined;
+                },
+              )
+            : undefined;
+        const draft = previous?.draft ?? recovered?.draft ?? "";
+        if (result.workspace && !oneOff && !setup && !temporary) {
+          lastSessions.current.set(result.workspace.root, [
+            result.id,
+            result.processId,
+          ]);
+          rememberSessions(lastSessions.current);
+        }
         const view = cached ?? {
           ...emptySession,
           session: {
@@ -195,7 +256,9 @@ export function usePiWorkspace(
           items: previous?.items ?? [],
           lastMessageAt: previous?.lastMessageAt ?? null,
           lastUserMessageAt: previous?.lastUserMessageAt ?? 0,
-          draftImages: previous?.draftImages ?? [],
+          draftImages: previous?.draftImages ?? recovered?.draftImages ?? [],
+          recoveredQueue:
+            previous?.recoveredQueue ?? recovered?.recoveredQueue ?? [],
           draftedAt: previous?.draftedAt ?? 0,
           queue: previous?.queue ?? [],
           loopPlan: previous?.loopPlan ?? emptySession.loopPlan,
@@ -224,7 +287,10 @@ export function usePiWorkspace(
           ...s,
           ...started,
           unread: !viewing.current && started.unread,
-          error: started.error ?? (setup && !s.session ? s.error : null),
+          error:
+            recoveryError ??
+            started.error ??
+            (setup && !s.session ? s.error : null),
           workspace: result.workspace,
           ...(oneOff ? { checkouts: [], listing: false, listError: null } : {}),
           operation: null,
@@ -272,6 +338,36 @@ export function usePiWorkspace(
       viewing,
     ],
   );
+
+  // A dropped idle connection may reopen once. Never resume a run or
+  // repeat a prompt, and leave interrupted or cancelled sessions to the user.
+  const disconnected =
+    state.session?.connected === false &&
+    state.session.idleDisconnect &&
+    state.session.ready &&
+    !state.session.setup &&
+    !state.session.temporary &&
+    !state.run &&
+    !state.queue.length &&
+    !state.replyError &&
+    !state.providerAuth &&
+    state.workspace &&
+    remoteFolder(state.workspace.root)
+      ? state.session
+      : null;
+  useEffect(() => {
+    if (!disconnected) return;
+    const timer = window.setTimeout(() => {
+      const latest = current.current;
+      if (
+        latest.session?.processId === disconnected.processId &&
+        !latest.session.connected &&
+        canChangeSession(latest)
+      )
+        void startSession(disconnected.id, latest.workspace?.root);
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [disconnected, startSession]);
 
   const openWorkspace = useCallback(
     async ({
@@ -341,9 +437,14 @@ export function usePiWorkspace(
           listError: null,
           startError: null,
         }));
-        if (selection.sessionId && !warm)
+        if (
+          selection.sessionId &&
+          !warm &&
+          !(restore && preference("startup") === "project")
+        )
           void startSession(selection.sessionId);
         void refreshSessions(!cachedCheckouts);
+        if (stackId) rememberStack(stackId);
         return null;
       } catch (error) {
         const action = restore
@@ -441,7 +542,28 @@ export function usePiWorkspace(
           !view.dialogs.includes(dialog) &&
           browserRequestNeedsInitialAttention(dialog, alwaysAllowBrowser),
       );
-      if (needsUser) notifyRun("attention");
+      const notify = (kind: "attention" | "finished" | "failure") => {
+        const workspace =
+          s.session?.processId === processId
+            ? s.workspace
+            : sessionWorkspaces.current.get(processId);
+        const lists =
+          workspace?.mainRoot === s.workspace?.mainRoot
+            ? s.checkouts
+            : workspace && checkoutLists.current.get(workspace.mainRoot);
+        const title = lists
+          ?.find((c) => c.root === workspace?.root)
+          ?.sessions.find((item) => item.id === view.session?.id)?.title;
+        notifyRun(kind, workspace, view.session, title);
+      };
+      if (needsUser) notify("attention");
+      if (
+        view.run &&
+        !next.run &&
+        !view.stopping &&
+        (next.error || next.replyError)
+      )
+        notify("failure");
       // A recall finished: send the merged steer, or the ones left after an edit.
       if (view.recall && !next.recall && next.steeringId) void sendSteer(next);
       if (
@@ -485,11 +607,12 @@ export function usePiWorkspace(
         if ("index" in result) void dispatchPrompt(next, result);
         else {
           updateSession(processId, (s) => ({ ...s, ...result }));
-          if ("notice" in result) notifyRun("finished");
+          if ("notice" in result) notify("finished");
         }
       } else if (event.type === "agent_settled" || event.success === true) {
         void dispatchPrompt(next, "queue").then((sent) => {
-          if (!sent && event.type === "agent_settled") notifyRun("finished");
+          if (!sent && event.type === "agent_settled" && !next.replyError)
+            notify("finished");
         });
       }
     })
@@ -500,7 +623,8 @@ export function usePiWorkspace(
           update((s) => ({ ...s, listener: "ready", listenerError: null }));
           if (!restoreAttempted.current) {
             restoreAttempted.current = true;
-            void openWorkspace({ restore: true });
+            if (preference("startup") !== "fresh")
+              void openWorkspace({ restore: true });
           }
         }
       })
@@ -521,6 +645,7 @@ export function usePiWorkspace(
     };
   }, [
     background,
+    checkoutLists,
     dispatchPrompt,
     sendSteer,
     listenerAttempt,
@@ -602,6 +727,42 @@ export function usePiWorkspace(
     },
     [update],
   );
+
+  async function closeSavedSession(checkout: string, sessionId: string) {
+    const s = current.current;
+    const view = getSessionView(sessionId);
+    if (!view?.session || view.session.setup)
+      return "This conversation isn't open.";
+    if (
+      !canChangeSession(s) ||
+      view.run ||
+      view.dialogs.length ||
+      view.providerAuth ||
+      view.stopping ||
+      view.steeringId
+    )
+      return "Finish the current activity before closing this conversation.";
+    const processId = view.session.processId;
+    update((model) => ({ ...model, operation: "session-history" }));
+    try {
+      await flushComposer(sessionId);
+      await invoke("close_saved_session", { checkout, sessionId, processId });
+      background.current.delete(processId);
+      sessionWorkspaces.current.delete(processId);
+      if (lastSessions.current.get(checkout)?.[0] === sessionId) {
+        lastSessions.current.delete(checkout);
+        rememberSessions(lastSessions.current);
+      }
+      if (s.session?.processId === processId)
+        update((model) => ({ ...model, ...emptySession, startError: null }));
+      await refreshSessions(false);
+      return null;
+    } catch (error) {
+      return errorText(error, "Could not close the conversation.");
+    } finally {
+      update((model) => ({ ...model, operation: null }));
+    }
+  }
 
   async function closeOneOff(processId: string) {
     const state = current.current;
@@ -758,6 +919,31 @@ export function usePiWorkspace(
       mentionCheckouts(current.current, checkoutLists.current),
     openWorkspaceSession,
     closeOneOff,
+    closeSavedSession,
+    hasRunningSessions: () =>
+      Boolean(
+        current.current.run ||
+          [...background.current.values()].some((view) => view.run),
+      ),
+    recoverFollowUp: (id: string, discard = false) =>
+      update((s) => {
+        const prompt = s.recoveredQueue.find((item) => item.id === id);
+        if (
+          !prompt ||
+          s.providerAuth ||
+          (!discard && (s.draft || s.draftImages.length))
+        )
+          return s;
+        return {
+          ...s,
+          recoveredQueue: s.recoveredQueue.filter((item) => item.id !== id),
+          ...(!discard && {
+            draft: prompt.text,
+            draftImages: prompt.images,
+            draftedAt: Date.now(),
+          }),
+        };
+      }),
     openSavedSession,
     summarize: () => summarizeSession(current.current, update),
     getSessionView,

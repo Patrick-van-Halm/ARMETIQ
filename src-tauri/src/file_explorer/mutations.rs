@@ -75,7 +75,7 @@ pub(super) fn mutate(
 ) -> Result<(), String> {
     if !matches!(
         action,
-        "copy" | "move" | "delete" | "rename" | "new-file" | "new-folder"
+        "copy" | "move" | "delete" | "trash" | "rename" | "new-file" | "new-folder"
     ) {
         return Err("Unknown file action.".into());
     }
@@ -93,7 +93,12 @@ pub(super) fn mutate(
         .and_then(Path::file_name)
         .ok_or("The workspace folder itself cannot be changed.")?;
     let is_dir = entry_metadata(&source)?.is_dir();
-    if action == "delete" {
+    if action == "trash"
+        && let Some(result) = super::shell_actions::recycle(&source)
+    {
+        return result;
+    }
+    if matches!(action, "trash" | "delete") {
         return if is_dir {
             fs::remove_dir_all(&source)
         } else {

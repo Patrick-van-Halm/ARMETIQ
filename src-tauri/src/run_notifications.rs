@@ -3,16 +3,19 @@
 pub(crate) enum RunNotification {
     Attention,
     Finished,
+    Failure,
 }
 
 #[tauri::command]
 pub(crate) async fn notify_run(
     window: tauri::WebviewWindow,
     kind: RunNotification,
+    context: Option<String>,
+    notification_id: Option<String>,
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use tauri::Manager;
+        use tauri::{Emitter, Manager};
         use tauri_winrt_notification::{Sound, Toast};
 
         let (title, body, sound) = match kind {
@@ -24,6 +27,11 @@ pub(crate) async fn notify_run(
                     Sound::Reminder,
                 )
             }
+            RunNotification::Failure => (
+                "ARMETIQ could not finish",
+                "Open ARMETIQ to review the error.",
+                Sound::Default,
+            ),
             RunNotification::Finished => (
                 "ARMETIQ finished",
                 "Open ARMETIQ to see the result.",
@@ -36,16 +44,23 @@ pub(crate) async fn notify_run(
         } else {
             &window.config().identifier
         };
+        let target = window.clone();
         Toast::new(app_id)
             .title(title)
-            .text1(body)
+            .text1(context.as_deref().unwrap_or(body))
+            .on_activated(move |_| {
+                let _ = target.unminimize();
+                let _ = target.set_focus();
+                let _ = target.emit("open-notification", &notification_id);
+                Ok(())
+            })
             .sound(Some(sound))
             .show()
             .map_err(|error| error.to_string())
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, kind);
+        let _ = (window, kind, context, notification_id);
         Ok(())
     }
 }

@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import type { FileLocation } from "./file-position";
 
 /** Opens a file link and returns an error message when it cannot. */
 type Handler = (href: string) => string | null;
@@ -15,36 +16,53 @@ export function isFileHref(href: string | undefined): href is string {
   return !name || name.length === 1 || name.toLowerCase() === "file";
 }
 
-/** The root as written in links: Windows roots as-is, WSL and SSH roots as their Linux path. */
-function linkBases(root: string): string[] {
-  const base = root.replace(/\\/g, "/").replace(/\/+$/, "");
-  const linux =
-    /^\/\/(\?\/UNC\/)?(wsl\.localhost|wsl\$)\/[^/]+(\/.*)?$/i.exec(base)?.[3] ??
-    /^\/\/\?\/armetiq-ssh\/[^/]+(\/.*)?$/.exec(base)?.[1];
-  // Links never carry the Windows verbatim prefix (\\?\C:\ or \\?\UNC\) that stored roots may have.
-  const plain = base
+export type StackFileMember = {
+  label: string;
+  root: string;
+  environment: string;
+};
+
+function normalizePath(path: string): string {
+  return path
+    .replace(/\\/g, "/")
+    .replace(
+      /^\/\/(?:\?\/UNC\/)?(?:wsl\.localhost|wsl\$)\/([^/]+)/i,
+      (_, distro: string) => `//wsl.localhost/${distro.toLowerCase()}`,
+    )
     .replace(/^\/\/\?\/(?=[a-z]:)/i, "")
     .replace(/^\/\/\?\/UNC\//i, "//");
-  const bases = plain === base ? [base] : [base, plain];
-  return linux === undefined ? bases : [...bases, linux];
+}
+
+/** The Windows path and, for WSL and SSH, the Linux path used on that machine. */
+function linkBases(root: string): string[] {
+  const base = normalizePath(root).replace(/\/+$/, "");
+  const remote = /^\/\/(?:wsl\.localhost|\?\/armetiq-ssh)\/[^/]+(\/.*)?$/i.exec(
+    base,
+  );
+  return remote ? [base, remote[1] ?? ""] : [base];
 }
 
 function relativeTo(path: string, base: string): string | null {
-  const inside = /^[a-z]:/i.test(base)
+  if (path.startsWith("//") && !base.startsWith("//")) return null;
+  const windows = /^[a-z]:|^\/\/(?!wsl\.localhost\/|\?\/)/i.test(base);
+  const inside = windows
     ? path.toLowerCase().startsWith(`${base.toLowerCase()}/`)
     : path.startsWith(`${base}/`);
   return inside ? path.slice(base.length + 1) : null;
 }
 
 /** Maps a file link to a path relative to the workspace root, or null when it is outside. */
-export function toWorkspacePath(href: string, root: string): string | null {
+export function toWorkspacePath(
+  href: string,
+  root: string,
+  members?: readonly StackFileMember[],
+): string | null {
   // Strip URL fragments and line/column suffixes before decoding filename characters.
-  let path = href.replace(/#.*$/, "");
+  let path = href.replace(/#.*$/, "").replace(/(:\d+){1,2}$/, "");
   if (/^file:/i.test(href)) {
     try {
-      const url = new URL(href);
+      const url = new URL(path);
       path = `${url.host ? `//${url.host}` : ""}${url.pathname}`
-        .replace(/(:\d+){1,2}$/, "")
         .split("/")
         .map((segment) => decodeURIComponent(segment))
         .join("/");
@@ -53,24 +71,46 @@ export function toWorkspacePath(href: string, root: string): string | null {
     }
   } else {
     try {
-      path = decodeURI(path);
+      path = path.split("/").map(decodeURIComponent).join("/");
     } catch {
       // Keep the raw href when it is not valid percent-encoding.
     }
-    path = path.replace(/(:\d+){1,2}$/, "");
   }
-  path = path.replace(/\\/g, "/");
+  path = normalizePath(path);
   if (/^\/[a-z]:\//i.test(path)) path = path.slice(1);
   if (/^([a-z]:)?\//i.test(path)) {
     const absolute = path;
-    const relative = linkBases(root)
-      .map((base) => relativeTo(absolute, base))
-      .find((found) => found !== null);
-    if (relative == null) return null;
-    path = relative;
+    const roots = members ?? [{ label: "", root }];
+    const matches = roots.flatMap((member) => {
+      const relative = linkBases(member.root)
+        .map((base) => relativeTo(absolute, base))
+        .find((found) => found !== null);
+      return relative
+        ? [member.label ? `${member.label}/${relative}` : relative]
+        : [];
+    });
+    const [match] = matches;
+    if (matches.length !== 1 || !match) return null;
+    path = match;
   }
   path = path.replace(/^(\.\/)+/, "").replace(/\/+$/, "");
   return path && !path.split("/").includes("..") ? path : null;
+}
+
+/** Reads a literal line fragment or an editor-style :line:column suffix. */
+export function fileLinkLocation(href: string): FileLocation | undefined {
+  const [path = "", fragment = ""] = href.split("#", 2);
+  const hash = /^L(\d+)(?:-L?(\d+))?$/i.exec(fragment);
+  const suffix = /:(\d+)(?::(\d+))?$/.exec(path);
+  const start = Number(hash?.[1] ?? suffix?.[1]);
+  if (!Number.isSafeInteger(start) || start < 1) return undefined;
+  const end = Number(hash?.[2] ?? start);
+  const column = hash ? undefined : Number(suffix?.[2]);
+  return {
+    start,
+    end: Number.isSafeInteger(end) && end >= start ? end : start,
+    ...(column && Number.isSafeInteger(column) ? { column } : {}),
+  };
 }
 
 /** Opens a file link from an agent reply; returns an error message when it cannot. */
@@ -81,19 +121,23 @@ export function openFileLink(href: string): string | null {
 /** Routes file links to the Files pane of the open workspace. */
 export function useFileLinks(
   root: string | undefined,
-  open: (path: string) => void,
+  open: (path: string, location?: FileLocation) => void,
+  members?: readonly StackFileMember[],
 ) {
   useEffect(() => {
     if (!root) return;
     const handle: Handler = (href) => {
-      const path = toWorkspacePath(href, root);
-      if (!path) return "Only files inside this workspace can be opened.";
-      open(path);
+      const path = toWorkspacePath(href, root, members);
+      if (!path)
+        return members
+          ? "This path must identify a file in exactly one stack repository."
+          : "Only files inside this workspace can be opened.";
+      open(path, fileLinkLocation(href));
       return null;
     };
     handler = handle;
     return () => {
       if (handler === handle) handler = null;
     };
-  }, [root, open]);
+  }, [root, open, members]);
 }

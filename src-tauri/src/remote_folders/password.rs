@@ -86,10 +86,25 @@ pub(super) fn run(
     trust: Trust,
     timeout: Duration,
 ) -> Result<Output, String> {
+    use crate::remote_server::connecting::{cancelable, check_cancelled};
     tauri::async_runtime::block_on(async {
-        tokio::time::timeout(timeout, fetch(host, port, user, password, command, trust))
-            .await
-            .map_err(|_| "The SSH request timed out. Its outcome is unknown.")?
+        let request =
+            tokio::time::timeout(timeout, fetch(host, port, user, password, command, trust));
+        if !cancelable() {
+            return request
+                .await
+                .map_err(|_| "The SSH request timed out. Its outcome is unknown.")?;
+        }
+        let cancel = async {
+            loop {
+                check_cancelled()?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            result = request => result.map_err(|_| "The SSH request timed out. Its outcome is unknown.")?,
+            result = cancel => result,
+        }
     })
 }
 

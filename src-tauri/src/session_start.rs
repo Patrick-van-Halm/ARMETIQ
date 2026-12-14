@@ -112,6 +112,12 @@ pub(crate) async fn start_session(
                 let _ = fs::remove_dir(&session_dir);
             }
         })?;
+        crate::conversation_history::remember_checkout(
+            &data,
+            &workspace.root,
+            &workspace.main_root,
+            workspace.stack_name.as_deref(),
+        )?;
         state.sessions.insert(
             id.clone(),
             RunningSession {

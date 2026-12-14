@@ -1,5 +1,7 @@
 use crate::{
-    remote_folders::{TARGET_TIMEOUT, command_output, posix_exit_status, quote, run_ssh, wsl_command},
+    remote_folders::{
+        TARGET_TIMEOUT, command_output, posix_exit_status, quote, run_ssh, wsl_command,
+    },
     stack_git::GitTarget,
 };
 use serde::{Deserialize, Serialize};

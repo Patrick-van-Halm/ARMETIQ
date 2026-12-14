@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "../components/ui/button";
-import { RevealLabel } from "../components/ui/reveal-label";
+import { HoverCard } from "../components/ui/hover-card";
 import {
   type ChatImage,
   IMAGE_ONLY_PROMPT,
@@ -21,6 +21,8 @@ import { Markdown } from "./lazy-markdown";
 import type { MentionContext } from "./mention-editor";
 import { copyMentions } from "./mention-text";
 import { MessageMeta } from "./message-meta";
+import { WorkerReportMessage } from "./worker-report-message";
+import { parseWorkerReportText } from "./worker-report-text";
 
 function Bubble({
   text,
@@ -84,8 +86,12 @@ export function UserMessage({
   message: ChatMessage;
   mentions: MentionContext;
 }) {
+  const report = message.images?.length
+    ? null
+    : parseWorkerReportText(message.text);
+  if (report) return <WorkerReportMessage report={report} />;
   return (
-    <article>
+    <article className="group/message">
       {message.steered && (
         <Note>
           <Navigation aria-hidden="true" className="size-3" />
@@ -166,34 +172,36 @@ export function PendingSteers({
           <div className="flex items-center justify-end gap-1">
             {!sendingParts.includes(item) && (
               <div className="flex shrink-0 gap-0.5">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  className="group/reveal relative hover:z-10 focus-visible:z-10"
-                  aria-label={`Edit steer ${index + 1}`}
-                  disabled={busy || Boolean(state.queueEdit)}
-                  onClick={() => onEdit(item.id)}
+                <HoverCard
+                  content="Edit (takes it back from the agent)"
+                  side="top"
                 >
-                  <RevealLabel side="right" className="pl-9">
-                    Edit (takes it back from the agent)
-                  </RevealLabel>
-                  <Pencil aria-hidden="true" className="relative" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  className="group/reveal relative hover:z-10 focus-visible:z-10"
-                  aria-label={`Send steer ${index + 1} now`}
-                  disabled={busy}
-                  onClick={onSendNow}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={`Edit steer ${index + 1}`}
+                    disabled={busy || Boolean(state.queueEdit)}
+                    onClick={() => onEdit(item.id)}
+                  >
+                    <Pencil aria-hidden="true" />
+                  </Button>
+                </HoverCard>
+                <HoverCard
+                  content="Send now (stops the agent and sends waiting steers)"
+                  side="top"
                 >
-                  <RevealLabel side="right" className="pl-9">
-                    Send now (stops the agent and sends waiting steers)
-                  </RevealLabel>
-                  <SendHorizontal aria-hidden="true" className="relative" />
-                </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={`Send steer ${index + 1} now`}
+                    disabled={busy}
+                    onClick={onSendNow}
+                  >
+                    <SendHorizontal aria-hidden="true" />
+                  </Button>
+                </HoverCard>
               </div>
             )}
             <Bubble

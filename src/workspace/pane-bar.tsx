@@ -6,7 +6,7 @@ import {
   SquareTerminal,
   Waypoints,
 } from "lucide-react";
-import { RevealLabel } from "@/components/ui/reveal-label";
+import { HoverCard } from "@/components/ui/hover-card";
 
 type PaneToggle = {
   label: string;
@@ -71,23 +71,29 @@ export function PaneBar(panes: {
   return (
     <nav aria-label="Panes" className="flex items-center justify-end gap-1">
       {items.map(({ label, icon: Icon, shortcut, keys, open, onToggle }) => (
-        <button
+        <HoverCard
           key={label}
-          type="button"
-          aria-label={label}
-          aria-pressed={open}
-          aria-keyshortcuts={keys}
-          onClick={onToggle}
-          className="group/reveal relative flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:z-10 hover:text-foreground focus-visible:z-10 focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-muted aria-pressed:text-foreground"
+          content={
+            <>
+              {label}{" "}
+              <span className="font-normal text-muted-foreground">
+                {shortcut}
+              </span>
+            </>
+          }
+          align="end"
         >
-          <RevealLabel className="pr-9">
-            {label}
-            <span className="font-normal text-muted-foreground">
-              {shortcut}
-            </span>
-          </RevealLabel>
-          <Icon aria-hidden="true" className="relative size-4" />
-        </button>
+          <button
+            type="button"
+            aria-label={label}
+            aria-pressed={open}
+            aria-keyshortcuts={keys}
+            onClick={onToggle}
+            className="relative flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-muted aria-pressed:text-foreground"
+          >
+            <Icon aria-hidden="true" className="size-4" />
+          </button>
+        </HoverCard>
       ))}
     </nav>
   );

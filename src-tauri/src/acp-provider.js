@@ -63,7 +63,7 @@ export function createAcpProvider(agent) {
     const session = new AcpSession({ connection, tools: request.tools, toolServer });
     const capabilities = connection.info.agentCapabilities;
     const takesSystemPrompt = Boolean(capabilities?.sessionCapabilities?.systemPrompt);
-    const system = advertiseTools(request.system, request.tools, agent.toolCallName);
+    const system = agent.systemPrompt?.(request) ?? advertiseTools(request.system, request.tools, agent.toolCallName);
     try {
       await connection.duringStartup(signal, async () => {
         await session.open({

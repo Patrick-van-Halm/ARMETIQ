@@ -37,15 +37,17 @@ const copy = {
   },
   skills: {
     title: "Skills in this workspace",
-    help: "Skill files in this workspace’s checkouts. Standalone sessions load them automatically unless a global skill is turned off here.",
+    help: "Files found in this checkout. ARMETIQ loads supported project skills according to project trust and skill settings.",
     none: "No skill files in this workspace.",
   },
 } as const;
 
 export function ResourceDiscovery({
   scope,
+  stack = false,
 }: {
   scope: "user" | "workspace" | "skills";
+  stack?: boolean;
 }) {
   const [result, setResult] = useState<Discovery | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -54,12 +56,13 @@ export function ResourceDiscovery({
   const [error, setError] = useState<string | null>(null);
   const text = copy[scope];
 
-  async function scan() {
+  async function scan(includeRemote = false) {
     setScanning(true);
     setError(null);
     try {
       const found = await invoke<Discovery>("discover_resources", {
         skills: scope === "skills",
+        includeRemote,
       });
       setResult({
         ...found,
@@ -113,15 +116,19 @@ export function ResourceDiscovery({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 basis-48">
           <h3 className="text-sm font-semibold">{text.title}</h3>
-          <p className="text-sm text-muted-foreground">{text.help}</p>
+          <p className="text-sm text-muted-foreground">
+            {stack && scope === "skills"
+              ? "Skills found in each repository. Allow them below before starting a new stack session."
+              : text.help}
+          </p>
         </div>
         <Button
           variant="ghost"
           size="sm"
           disabled={scanning || saving}
-          onClick={() => void scan()}
+          onClick={() => void scan(true)}
         >
-          <RefreshCw aria-hidden="true" /> Scan again
+          <RefreshCw aria-hidden="true" /> Scan
         </Button>
       </div>
       {scanning && (

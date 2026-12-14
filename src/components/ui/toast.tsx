@@ -1,5 +1,6 @@
 import { type CSSProperties, type ReactNode, useEffect, useMemo } from "react";
 import { toast } from "sonner";
+import { recordActivity } from "../../desktop/activity";
 import { Button } from "./button";
 import { Toaster } from "./sonner";
 
@@ -29,6 +30,9 @@ function show(options: ToastOptions) {
   const { id, message, detail, tone, action, sticky, dismissible, onClose } =
     options;
   const isError = tone === "error";
+  // Never persist details, command output or user-supplied prompt text.
+  if (tone !== "success" || !id.startsWith("copy"))
+    recordActivity(message.slice(0, 200));
   const toasterId = openDialogs > 0 ? modalToaster : undefined;
   // Errors need acknowledgement, so only info toasts time out.
   const duration = sticky || isError ? Number.POSITIVE_INFINITY : 5_000;

@@ -1,15 +1,16 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, rmSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { modelUsage, usageNumbers } from "./name-session.js";
 import { outputStyle } from "./output-style.js";
 import { runPiWorker } from "./pi-rpc-worker.js";
 import { registerSkillReader } from "./skill-reading.js";
+import { checkoutRouter, checkoutScopeBlock, installCheckoutGuard } from "./stack-checkout.js";
+import { serverProfiles } from "./lsp-servers.js";
 import { workerPullRequestEvidence } from "./stack-task-state.js";
-import { nestedMemberBlock } from "./stack-worker-scope.js";
 import { registerTranscriptRedaction } from "./transcript-redaction.js";
 import { nameSubagent, onWorkerRecord, settleName } from "./subagent-runtime.js";
 
@@ -47,7 +48,7 @@ const updateGap = 250;
 export function traceRun(id, name, model, effort, onUpdate) {
   const run = { id, name, model: model.name, effort, transcript: [], userAnswers: [] };
   const details = () => ({
-    subagent: { id, name: run.name, model: run.model, effort: run.effort, speed: run.speed, tokens: run.tokens, transcript: [...run.transcript] },
+    subagent: { id, name: run.name, model: run.model, effort: run.effort, speed: run.speed, tokens: run.tokens, usage: run.usage, transcript: [...run.transcript] },
   });
   let timer;
   run.update = () => {
@@ -67,22 +68,31 @@ export function traceRun(id, name, model, effort, onUpdate) {
 const workerExtensions = [
   // tool-exposure.js runs before stack-worker.js so the worker prompt can list deferred tools.
   "model-speed.js", "provider-auth.js", "claude-agent.js", "tool-exposure.js", "stack-worker.js",
-  "model-context.js", "token-tools.js", "web-tools.js", "mcp-output.js", "memory.js", "external-mcp.js",
+  "model-context.js", "token-tools.js", "web-tools.js", "mcp-output.js", "memory.js", "external-mcp.js", "ask-tool.js",
 ];
 // Added to Pi's defaults, as in a normal session. `+`/`-` entries keep deferred tools (git, memory,
 // browser_use, web_search and others) callable from codemode and loadable with tool_search.
 const checkoutTools = ["+codemode", "+grep", "+find", "+ls", "+tool_search"];
 // MCP and saved project trust apply as in a normal session on this checkout.
-const commonArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files"];
+const commonArgs = ["--no-session", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files"];
 const extensionArgs = (dir, files) => files.flatMap((file) => ["-e", join(dir, file)]);
 const helperExecutable = () => process.env.ARMETIQ_STACK_HELPER_EXE ?? process.env.ARMETIQ_VAULT_EXE;
 const helperEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(systemroot|windir|comspec|path|pathext|home|userprofile|appdata|localappdata|programdata|temp|tmp|tmpdir|ARMETIQ_STACK_TRUST_DIR|ARMETIQ_WSL_HOME)$/i.test(key)));
+const backendEnv = new Set([
+  "ARMETIQ_WSL_DISTRO", "ARMETIQ_JULIA_LS_DEPOT", "ARMETIQ_ELIXIR_LIB", "MIX_HOME",
+  ...Object.values(serverProfiles).flatMap(({ entryEnv, wslEntry }) => [entryEnv, wslEntry].filter(Boolean)),
+]);
+function conversationId() {
+  const id = process.env.ARMETIQ_CONVERSATION_ID ?? basename(process.env.ARMETIQ_SESSION_DIR ?? "");
+  return /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) ? id : undefined;
+}
 // Do not give the checkout shell the coordinator's manifest, repo credentials, or raw provider keys.
 const localWorkerEnv = () => ({
   ...helperEnv(),
+  ARMETIQ_CONVERSATION_ID: conversationId(),
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    /^(ProgramFiles(?:\(x86\))?|ProgramW6432|PI_CODING_AGENT_DIR|XDG_DATA_HOME|ARMETIQ_(?:STACK_(?:PI|HELPER_EXE|WORKER_SCRATCH)|PI_INSTALL|VAULT_EXE|CREDENTIAL_DIR|CONTEXT_LIMITS|AGENTS_FILE|SPEED_FILE|GRAPH_HELPER|LSP_TOOLS_DIR))$/i.test(key))),
+    backendEnv.has(key.toUpperCase()) || /^(ProgramFiles(?:\(x86\))?|ProgramW6432|XDG_DATA_HOME|ARMETIQ_(?:STACK_(?:PI|HELPER_EXE|WORKER_SCRATCH)|PI_INSTALL|VAULT_EXE|CREDENTIAL_DIR|CONTEXT_LIMITS|AGENTS_FILE|SPEED_FILE|GRAPH_HELPER|LSP_TOOLS_DIR|PROCESS_OWNERS_DIR))$/i.test(key))),
   ...(process.env.ARMETIQ_STACK_TRUST_DIR && { ARMETIQ_MEMORY_DIR: join(dirname(process.env.ARMETIQ_STACK_TRUST_DIR), "memory") }),
   ARMETIQ_SUBAGENT_ROLE: "worker",
 });
@@ -95,9 +105,8 @@ async function workerProcess({ member, skills }, signal) {
   const native = process.env.ARMETIQ_STACK_NATIVE;
   const scratch = native ? dirname(fileURLToPath(import.meta.url)) : process.env.ARMETIQ_STACK_WORKER_SCRATCH;
   if (!scratch) throw new Error("Stack checkout tools are unavailable.");
-  const local = member.target.kind === "local";
   const args = checkoutArgs(scratch);
-  if (local) {
+  if (member.target.kind === "local") {
     const executable = process.env.ARMETIQ_STACK_PI;
     if (!executable) throw new Error("The local Pi worker is unavailable.");
     // Revalidate the recorded checkout, including its Git identity, before every spawn.
@@ -106,8 +115,12 @@ async function workerProcess({ member, skills }, signal) {
     if (!isAbsolute(cwd)) throw new Error("The stack helper returned an invalid checkout path.");
     // ARMETIQ prepares this member's approved MCP servers at stack launch, keyed by checkout path.
     const mcp = join(dirname(scratch), "stack-mcp", `local-${createHash("sha256").update(cwd).digest("hex")}.json`);
-    return { executable, args, cwd, env: { ...localWorkerEnv(), ...(existsSync(mcp) && { ARMETIQ_EXTERNAL_MCP: mcp }) } };
+    return { executable, args, cwd, env: {
+      ...localWorkerEnv(), PI_CODING_AGENT_DIR: join(dirname(scratch), "worker-agent", randomUUID()),
+      ...(existsSync(mcp) && { ARMETIQ_EXTERNAL_MCP: mcp }),
+    } };
   }
+  args.push("--agent-dir", `/tmp/armetiq-worker-${randomUUID()}`);
   if (native) {
     // All nested workers use their lead's native checkout and share its credential tunnel.
     return {
@@ -125,8 +138,45 @@ async function workerProcess({ member, skills }, signal) {
       ...helperEnv(), ARMETIQ_STACK_WORKER_SCRATCH: scratch, ARMETIQ_SPEED_FILE: process.env.ARMETIQ_SPEED_FILE,
       ARMETIQ_STACK_TERRA_VAULT_DIR: process.env.ARMETIQ_STACK_TERRA_VAULT_DIR,
     },
-    launch: { member, args: ["--mode", "rpc", ...args], skills: skills.map((skill) => skill.path) },
+    launch: { member, args: ["--mode", "rpc", ...args], skills: skills.map((skill) => skill.path), conversation_id: conversationId() },
   };
+}
+
+// One offline Pi tool session per checkout, separate from model-driven repo workers.
+export function createCheckoutRouter(options) {
+  return checkoutRouter({ ...options, async prepare(member, members, addresses, skills, signal, previous) {
+    const scratch = process.env.ARMETIQ_STACK_WORKER_SCRATCH;
+    if (!scratch) throw new Error("Stack checkout tools are unavailable.");
+    const checkout = await invokeHelper(member, "checkout", signal);
+    if (checkout.isError) throw new Error(checkout.text);
+    const cwd = checkout.text;
+    const local = member.target.kind === "local";
+    if (local ? !isAbsolute(cwd) : !cwd.startsWith("/")) throw new Error("The stack helper returned an invalid checkout path.");
+    const identity = cwd;
+    if (previous?.identity === identity) return previous;
+    const found = await invokeHelper(member, "nestedmembers", signal, members);
+    if (found.isError) throw new Error(found.text || "Could not determine stack checkout scope.");
+    const nested = JSON.parse(found.text).map(({ path, member, gitlink }) => ({ path, address: addresses[member], gitlink }))
+      .sort((a, b) => b.path.length - a.path.length);
+    const args = [...commonArgs, "--tools", checkoutTools.join(","),
+      "-e", "builtin:mcp", "-e", "builtin:tool-search", "-e", "builtin:codemode",
+      ...extensionArgs(scratch, ["stack-checkout-runtime.js", "token-tools.js", "external-mcp.js"])];
+    const executable = local ? process.env.ARMETIQ_STACK_PI : helperExecutable();
+    if (!executable) throw new Error("The stack checkout launcher is unavailable.");
+    const scope = { nested, skills: local ? skills : skills.map(({ name }) => ({ name })) };
+    if (local) {
+      const key = createHash("sha256").update(cwd).digest("hex");
+      const mcp = join(dirname(scratch), "stack-mcp", `local-${key}.json`);
+      return { identity, scope, launch: { executable, args, cwd, env: {
+        ...localWorkerEnv(), PI_CODING_AGENT_DIR: join(dirname(scratch), "checkout-agent", key),
+        ...(existsSync(mcp) && { ARMETIQ_EXTERNAL_MCP: mcp }),
+      } } };
+    }
+    return { identity, scope, launch: {
+      executable, args: ["--stack-worker"], env: { ...helperEnv(), ARMETIQ_STACK_WORKER_SCRATCH: scratch },
+      launch: { member, args: ["--mode", "rpc", ...args], skills: skills.map(({ path }) => path), direct: true, conversation_id: conversationId() },
+    } };
+  } });
 }
 
 // Runs one task in a fresh repo worker. A lead can start subagents on the same repo; they cannot.
@@ -227,13 +277,19 @@ export default function (pi) {
     for (const key of Object.keys(process.env)) if (/^GIT_/i.test(key)) delete process.env[key];
   }
   registerTranscriptRedaction(pi);
+  process.env.ARMETIQ_STACK_CHECKOUT = "1";
   let assignment;
   const lifetime = new AbortController();
   const stop = () => lifetime.abort();
   process.stdin.once("end", stop);
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", async () => {
     process.stdin.removeListener("end", stop);
     stop();
+    if (native) {
+      const { getAgentDir } = await import("@earendil-works/pi-coding-agent");
+      const dir = getAgentDir();
+      if (/^\/tmp\/armetiq-worker-[0-9a-f-]{36}$/.test(dir)) rmSync(dir, { recursive: true, force: true });
+    }
   });
   pi.on("session_start", (_event, ctx) => {
     lifetime.signal.addEventListener("abort", () => ctx.abort(), { once: true });
@@ -244,6 +300,7 @@ export default function (pi) {
     async handler(args) {
       if (assignment) throw new Error("The worker already has an assignment.");
       assignment = JSON.parse(args);
+      installCheckoutGuard(process.cwd(), assignment.nestedMembers ?? []);
       // Extension tools activate on registration; hide those this assignment can't use.
       const hidden = [...(assignment.lead ? [] : ["subagent"]), ...(assignment.skills?.length ? [] : ["read_skill"])];
       pi.setActiveTools(pi.getActiveTools().filter((name) => !hidden.includes(name)));
@@ -251,15 +308,15 @@ export default function (pi) {
   });
   pi.on("input", () => assignment ? { action: "continue" } : { action: "handled" });
   pi.on("tool_call", (event, ctx) => {
-    if (assignment?.nestedMembers?.length) return nestedMemberBlock(event, ctx.cwd, assignment.nestedMembers);
+    if (assignment) return checkoutScopeBlock(event, ctx.cwd, assignment.nestedMembers ?? []);
   });
   // A section keeps Pi's base prompt (working directory, tool guidelines) and the batching rules
   // token-tools.js adds; replacing the whole prompt dropped them and workers fell back to bash.
   pi.on("before_agent_start", (event) => {
     event.systemPromptOptions.sections ??= {};
     event.systemPromptOptions.sections.armetiq_worker = `ARMETIQ ${assignment.lead ? "lead worker" : `subagent ${assignment.subagent} of the lead worker`} for ${JSON.stringify(assignment.repo)}. ` +
-      "Use the workspace tools only in the assigned checkout, which is the working directory; do not prefix commands with cd to it. " +
-      "No credential file access. " +
+      "Work only in the assigned checkout (already the working directory). Run authorized programs once. Use bash for named checkout utilities and exact output; check for test suites, builds and lint. " +
+      "No credential file access. Use ask only for a decision only the user can make. " +
       (assignment.nestedMembers?.length
         ? `Nested paths ${JSON.stringify(assignment.nestedMembers.map(({ path, address }) => ({ path, address })))} belong to the listed addresses; use HANDOFF TO instead of reading or editing them. `
         : "") +
@@ -269,9 +326,9 @@ export default function (pi) {
           "Delegate substantial independent parts to subagents; start independent ones together, give each the files it owns, never edit files a running subagent owns, and verify their reports. Do small or tightly coupled work yourself. "
         : "If blocked, including on another repo, stop and report what you need to the lead. ") +
       "For issue and PR work, verify the repo, head and base, look for an existing PR before creating one, and verify remote state after an ambiguous failure before retrying. Run PR creation separately. For a live GitHub lookup, use a standalone gh pr list --repo OWNER/REPO --head BRANCH --base BASE --state open --json url,headRefName,baseRefName,state,isCrossRepository so an exact same-repo match can survive interruption. Do not copy credentials or assume a failed lookup invalidates a confirmed result. " +
-      "Summarize findings, changes and checks, not transcripts.\n\n" +
+      "Reuse conclusive results unless inputs changed or a repeat is required. If approval or permission was refused, report denied even on a nonzero exit. Never retry a denial. Summarize findings, changes and checks, not transcripts.\n\n" +
       `${outputStyle}\n\n` +
-      `Root AGENTS.md for this checkout only:\n${assignment.instructions || "(none)"}` +
+      `Repository instructions for this checkout only:\n${assignment.instructions || "(none)"}` +
       (assignment.skills?.length ? `\n\nOutline applicable skills with read_skill, then read relevant sections and prerequisites. Batch independent skill calls with codemode. Enabled skills: ${JSON.stringify(assignment.skills.map(({ name }, index) => ({ id: index + 1, name })))}` : "");
   });
 

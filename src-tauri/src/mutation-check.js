@@ -1,7 +1,56 @@
 import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { stat } from "node:fs/promises";
-import { extname, isAbsolute, join, relative, resolve } from "node:path";
+import { lstat, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { workspacePathProblem } from "./code-navigation.js";
+
+// Local hints only: never store source text, grant access, or claim authorship from a timestamp.
+const sessionId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+async function editStamp(cwd, path, save) {
+  const dir = process.env.ARMETIQ_PROCESS_OWNERS_DIR;
+  const session = process.env.ARMETIQ_CONVERSATION_ID ?? basename(process.env.ARMETIQ_SESSION_DIR ?? "");
+  if (!dir || !isAbsolute(dir) || !sessionId.test(session) || typeof path !== "string") return;
+  const file = resolve(cwd, path.replace(/^@/, ""));
+  const local = relative(cwd, file);
+  if (!local || local.startsWith("..") || isAbsolute(local) || workspacePathProblem(file)) return;
+  const info = await lstat(file, { bigint: true });
+  if (!info.isFile()) return;
+  const key = createHash("sha256").update(process.platform === "win32" ? file.toLowerCase() : file).digest("hex");
+  const marker = join(dir, `edit-${key}`);
+  const version = `${info.mtimeNs}:${info.size}`;
+  if (save) {
+    const tmp = join(dir, randomUUID());
+    try {
+      await writeFile(tmp, `${version} ${session}`, { mode: 0o600, flag: "wx" });
+      await rename(tmp, marker);
+    } finally {
+      await rm(tmp, { force: true });
+    }
+  } else {
+    const meta = await lstat(marker);
+    if (!meta.isFile() || meta.size > 128) return;
+    const [stamp, owner] = (await readFile(marker, "utf8")).split(" ");
+    if (version === stamp && owner !== session && sessionId.test(owner)) return `${path} (#${owner})`;
+  }
+}
+
+export async function noteEdits(cwd, input) {
+  const paths = new Set(input.edits?.map((edit) => edit.path ?? input.path) ?? [input.path]);
+  await Promise.all([...paths].map((path) => editStamp(cwd, path, true).catch(() => undefined)));
+}
+
+export async function otherSessionEdits(cwd, porcelain) {
+  if (!process.env.ARMETIQ_PROCESS_OWNERS_DIR) return "";
+  const paths = porcelain.split("\n").filter((row) => row && !row.startsWith("## ") && !row.startsWith("?? "))
+    .map((row) => row.slice(3)).filter((path) => !path.startsWith('"') && !path.includes(" -> "));
+  const hits = [];
+  for (let i = 0; i < paths.length; i += 16) {
+    const chunk = await Promise.all(paths.slice(i, i + 16).map((path) => editStamp(cwd, path, false).catch(() => undefined)));
+    hits.push(...chunk.filter(Boolean));
+  }
+  return hits.length ? `\nReview before committing: matching edits from other sessions: ${hits.slice(0, 10).join(", ")}${hits.length > 10 ? ` (+${hits.length - 10} more)` : ""}` : "";
+}
 
 const languageFiles = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const maxFiles = 25;
@@ -37,7 +86,7 @@ export class MutationChecker {
     const file = resolve(this.cwd, path.replace(/^@/, ""));
     const inside = relative(this.cwd, file);
     return languageFiles.has(extname(file).toLowerCase()) && !inside.startsWith("..") && !isAbsolute(inside) &&
-      !/(^|[\\/])node_modules[\\/]/.test(inside);
+      !/(^|[\\/])node_modules[\\/]/.test(inside) && !workspacePathProblem(file);
   }
 
   // The TypeScript server answers in order, so one check must finish before the next starts.

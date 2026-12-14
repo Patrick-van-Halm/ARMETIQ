@@ -28,10 +28,11 @@ export function reportDelivery(pi, { working, stopAll }) {
   // At the final turn, keep the run open until a working worker reports, the user steers, or Stop.
   pi.on("turn_end", async (event, ctx) => {
     if (!event.toolResults.length && !reports.length && working() && !ctx.hasPendingMessages() && ctx.signal && !ctx.signal.aborted) {
-      await new Promise((resolve) => {
-        wake = resolve;
-        ctx.signal.addEventListener("abort", resolve, { once: true });
-      });
+      const { promise, resolve } = Promise.withResolvers();
+      wake = resolve;
+      ctx.signal.addEventListener("abort", resolve, { once: true });
+      await promise;
+      ctx.signal.removeEventListener("abort", resolve);
       wake = undefined;
     }
     const entries = takeEntries();

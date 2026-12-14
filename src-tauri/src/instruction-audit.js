@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
+import { workspacePathProblem } from "./code-navigation.js";
 import { inside } from "./lsp-roots.js";
 
 const instructionFile = /(^|\/)(AGENTS|CLAUDE|GEMINI)\.md$|^\.github\/copilot-instructions\.md$|^\.github\/instructions\/.+\.md$|^\.(cursor|windsurf|clinerules|kiro)\/.+\.(md|mdc)$|^\.cursorrules$/i;
@@ -51,7 +52,7 @@ async function sourceText(cwd, files) {
 export async function auditInstructions(cwd, path) {
   const listed = await git(cwd, ["ls-files", "-co", "--exclude-standard", "-z"]);
   if (listed === null) return "Could not list files with Git.";
-  const files = listed.split("\0").filter(Boolean);
+  const files = listed.split("\0").filter((file) => file && !workspacePathProblem(join(cwd, file)));
   let targets = files.filter((file) => instructionFile.test(file));
   if (path) {
     const wanted = resolve(cwd, path);
@@ -59,7 +60,8 @@ export async function auditInstructions(cwd, path) {
     targets = [relative(cwd, wanted).replaceAll("\\", "/")];
   }
   if (!targets.length) return "No agent instruction files found (AGENTS.md, CLAUDE.md, GEMINI.md, Copilot, Cursor, Windsurf, Cline or Kiro rules).";
-  const scripts = JSON.parse(await readFile(join(cwd, "package.json"), "utf8").catch(() => "{}"))?.scripts ?? {};
+  const manifest = join(cwd, "package.json");
+  const scripts = workspacePathProblem(manifest) ? {} : JSON.parse(await readFile(manifest, "utf8").catch(() => "{}"))?.scripts ?? {};
   let source;
   const lineOwners = new Map();
   const reports = [];
@@ -89,7 +91,8 @@ export async function auditInstructions(cwd, path) {
       const clean = value.replace(/^\.\//, "").replace(/:\d+(:\d+)?$/, "");
       if ((kind === "link" && !/^[a-z]+:/i.test(clean)) || (kind === "code" && looksLikePath(clean))) {
         const local = [resolve(dirname(file), clean), resolve(cwd, clean.replace(/^\//, ""))];
-        if (!(await exists(local[0])) && !(await exists(local[1]))) findings.push(`  ${line}: path ${value} does not exist`);
+        const candidates = local.filter((candidate) => !workspacePathProblem(candidate));
+        if (candidates.length && !(await Promise.all(candidates.map(exists))).some(Boolean)) findings.push(`  ${line}: path ${value} does not exist`);
         continue;
       }
       if (kind === "code" && looksLikeSymbol(value)) {

@@ -30,7 +30,7 @@ function SectionHeading({ title, help }: { title: string; help: string }) {
   );
 }
 
-function WorkspaceSkills() {
+function WorkspaceSkills({ stack }: { stack: boolean }) {
   const skills = useSkillSettings();
   const { data, busy } = skills;
   const [scope, setScope] = useState("");
@@ -38,11 +38,15 @@ function WorkspaceSkills() {
   const selected = current.find((item) => item.id === scope) ?? current[0];
   return (
     <div className="space-y-5">
-      <ResourceDiscovery scope="skills" />
+      <ResourceDiscovery scope="skills" stack={stack} />
       <section className="space-y-3 border-t border-border pt-4">
         <SectionHeading
           title="Overrides for this workspace"
-          help="Turn global skills on or off here only. Default follows your global setting."
+          help={
+            stack
+              ? "Defaults follow the standalone repository override, then the global setting."
+              : "Turn global skills on or off here only. Default follows your global setting."
+          }
         />
         <SkillLoadError skills={skills} />
         {!data ? (
@@ -74,11 +78,50 @@ function WorkspaceSkills() {
                 />
               </div>
             )}
+            {stack && (
+              <div className="space-y-1">
+                <Label htmlFor="stack-project-skills">Repository skills</Label>
+                <p className="text-xs text-muted-foreground">
+                  Only allow skills from repositories you trust. This does not
+                  allow project settings, extensions, or MCP servers.
+                </p>
+                <OptionSelect
+                  id="stack-project-skills"
+                  disabled={busy}
+                  value={String(data.project_skills.includes(selected.id))}
+                  options={[
+                    { value: "false", label: "Don’t load" },
+                    { value: "true", label: "Allow for this repository" },
+                  ]}
+                  onValueChange={(value) =>
+                    void skills.update({
+                      action: "projectSkills",
+                      scope: selected.id,
+                      allowed: value === "true",
+                    })
+                  }
+                />
+              </div>
+            )}
             <SkillRows
               skills={data.skills}
+              status={({ path, enabled }) => {
+                const override = data.overrides[selected.id]?.[path];
+                if (override !== undefined)
+                  return `${override ? "On" : "Off"} for new sessions · overridden here`;
+                const inherited = selected.inherits
+                  ? data.overrides[selected.inherits]?.[path]
+                  : undefined;
+                if (inherited !== undefined)
+                  return `${inherited ? "On" : "Off"} for new sessions · inherited from standalone repository`;
+                return `${enabled ? "On" : "Off"} for new sessions · global default`;
+              }}
               empty="No global skills yet. Add a skill folder with Manage global."
               control={({ path, name, enabled }) => {
                 const override = data.overrides[selected.id]?.[path];
+                const inherited = selected.inherits
+                  ? (data.overrides[selected.inherits]?.[path] ?? enabled)
+                  : enabled;
                 return (
                   <OptionSelect
                     label={`${name} in this workspace`}
@@ -91,7 +134,7 @@ function WorkspaceSkills() {
                     options={[
                       {
                         value: "inherit",
-                        label: `Default (${enabled ? "on" : "off"})`,
+                        label: `Default (${inherited ? "on" : "off"})`,
                       },
                       { value: "true", label: "On" },
                       { value: "false", label: "Off" },
@@ -125,9 +168,9 @@ function WorkspaceMcp({ stack }: { stack: boolean }) {
     <div className="space-y-5">
       {stack && (
         <p className="text-sm text-muted-foreground">
-          Each repo worker connects to the servers allowed for its own repo. The
-          stack coordinator connects to none. Changes apply to new stack
-          sessions.
+          Direct tools and repo workers use shared servers and servers approved
+          for that checkout. The coordinator connects to none. Changes apply to
+          new stack sessions.
         </p>
       )}
       <ResourceDiscovery scope="workspace" />
@@ -220,7 +263,7 @@ export function WorkspaceToolsDialog({
         </div>
         <TabsContent value={tab} className="min-h-0 overflow-auto p-4 sm:p-5">
           {tab === "skills" ? (
-            <WorkspaceSkills key="skills" />
+            <WorkspaceSkills key="skills" stack={stack} />
           ) : (
             <WorkspaceMcp key="mcp" stack={stack} />
           )}

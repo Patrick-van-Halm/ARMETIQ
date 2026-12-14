@@ -4,14 +4,100 @@ use crate::{
     stack_target::Target,
 };
 use serde::Deserialize;
-use std::{fs::File, io::Read, path::Path, process::Output};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Output,
+};
+use tauri::State;
 
 #[tauri::command]
 pub async fn prepare_dropped_mentions(
-    root: String,
+    host: State<'_, crate::Host>,
+    root: PathBuf,
     paths: Vec<String>,
 ) -> Result<Vec<String>, String> {
-    crate::run_blocking(move || prepare(Path::new(&root), paths)).await
+    let stack = host
+        .lock()?
+        .workspace()
+        .ok()
+        .filter(|workspace| workspace.root == root && workspace.stack_name.is_some())
+        .cloned();
+    crate::run_blocking(move || {
+        if let Some(workspace) = stack {
+            let members = crate::stack::member_roots(&workspace)?;
+            return paths
+                .iter()
+                .map(|path| stack_mention(Path::new(path), &members))
+                .collect();
+        }
+        prepare(&root, paths)
+    })
+    .await
+}
+
+fn stack_mention(path: &Path, members: &[(String, PathBuf)]) -> Result<String, String> {
+    let mut matched = members.iter().filter_map(|(label, member)| {
+        drop_relative(path, member).map(|relative| format!("{label}/{relative}"))
+    });
+    let outside = || format!("{} is outside the stack repositories.", path.display());
+    let first = matched.next().ok_or_else(outside)?;
+    if matched.next().is_some() {
+        return Err(format!(
+            "{} matches more than one stack repository.",
+            path.display()
+        ));
+    }
+    Ok(first)
+}
+
+fn drop_relative(path: &Path, root: &Path) -> Option<String> {
+    if let Some((distro, base)) = wsl_location(root) {
+        let (source, path) = wsl_location(path)?;
+        return source
+            .eq_ignore_ascii_case(&distro)
+            .then(|| strip_drop_root(&path, &base, false))
+            .flatten();
+    }
+    if let Some((account, base)) = ssh_workspace::ssh_location(root) {
+        let (source, path) = ssh_workspace::ssh_location(path)?;
+        return (source == account)
+            .then(|| strip_drop_root(&path, &base, false))
+            .flatten();
+    }
+    if !path.is_absolute() {
+        return None;
+    }
+    strip_drop_root(
+        &plain_drop_path(path),
+        &plain_drop_path(root),
+        cfg!(windows),
+    )
+}
+
+fn plain_drop_path(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = path.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else {
+        path.strip_prefix("//?/").unwrap_or(&path).to_owned()
+    }
+}
+
+fn strip_drop_root(path: &str, root: &str, ignore_case: bool) -> Option<String> {
+    let base = root.trim_end_matches('/');
+    let prefix = path.get(..base.len())?;
+    if prefix != base && !(ignore_case && prefix.eq_ignore_ascii_case(base)) {
+        return None;
+    }
+    let rest = &path[base.len()..];
+    let relative = if rest.is_empty() {
+        rest
+    } else {
+        rest.strip_prefix('/')?
+    };
+    (!relative.split('/').any(|part| matches!(part, "." | ".."))).then(|| relative.to_owned())
 }
 
 fn prepare(root: &Path, paths: Vec<String>) -> Result<Vec<String>, String> {
@@ -64,6 +150,34 @@ fn prepare(root: &Path, paths: Vec<String>) -> Result<Vec<String>, String> {
         let _ = connection.remove("files", &batch);
     }
     result
+}
+
+#[test]
+fn stack_drop_resolves_only_one_member_on_the_same_wsl_distribution() {
+    let path = Path::new(r"\\?\UNC\wsl$\UBUNTU\home\user\repo\guide.md");
+    let mut members = vec![
+        (
+            "docs".into(),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\user\repo"),
+        ),
+        (
+            "other".into(),
+            PathBuf::from(r"\\wsl.localhost\Debian\home\user\repo"),
+        ),
+    ];
+    assert_eq!(stack_mention(path, &members).unwrap(), "docs/guide.md");
+    assert!(
+        stack_mention(
+            Path::new(r"\\wsl$\Ubuntu\home\user\repo-old\guide.md"),
+            &members
+        )
+        .is_err()
+    );
+    members.push((
+        "nested".into(),
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\user"),
+    ));
+    assert!(stack_mention(path, &members).is_err());
 }
 
 fn read_upload(path: &Path, name: &str) -> Result<Vec<u8>, String> {

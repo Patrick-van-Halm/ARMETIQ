@@ -13,6 +13,14 @@ use super::{
     string, write_command,
 };
 
+fn valid_argument(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 512
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+}
+
 pub struct SettingsSession {
     pub(super) stdin: Arc<Mutex<Option<crate::remote_server::EngineStdin>>>,
     pub(super) connection: Arc<Mutex<Connection>>,
@@ -74,13 +82,7 @@ impl SettingsSession {
 
     pub fn connect_provider(&self, provider: Option<&str>) -> Result<(), String> {
         // The ID becomes a slash-command argument, so keep it to one plain token.
-        if provider.is_some_and(|id| {
-            id.is_empty()
-                || id.len() > 512
-                || !id
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-        }) {
+        if provider.is_some_and(|id| !valid_argument(id)) {
             return Err("Invalid provider.".into());
         }
         self.check_auth_extension(&[AUTH_REQUEST, AUTH_CANCEL_REQUEST])?;
@@ -101,22 +103,53 @@ impl SettingsSession {
     }
 
     pub fn list_providers(&self) -> Result<Value, String> {
+        self.settings_probe("/armetiq-providers")
+    }
+
+    pub fn refresh_models(&self) -> Result<(), String> {
+        self.settings_action("/armetiq-providers refresh")
+    }
+
+    pub fn disconnect_provider(&self, provider: &str) -> Result<(), String> {
+        if !valid_argument(provider) {
+            return Err("Invalid provider.".into());
+        }
+        self.settings_action(&format!("/armetiq-providers disconnect {provider}"))
+    }
+
+    pub fn mcp_status(&self) -> Result<Value, String> {
+        self.settings_probe("/armetiq-providers mcp-status")
+    }
+
+    fn settings_action(&self, message: &str) -> Result<(), String> {
+        let result = self.settings_probe(message)?;
+        if result["ok"].as_bool() == Some(true) {
+            Ok(())
+        } else {
+            Err(result["error"]
+                .as_str()
+                .unwrap_or("Could not complete the settings action.")
+                .into())
+        }
+    }
+
+    fn settings_probe(&self, message: &str) -> Result<Value, String> {
         self.check_auth_extension(&[PROVIDERS_REQUEST])?;
         let (sender, receiver) = mpsc::channel();
         {
             let mut state = lock(&self.connection)?;
             if state.closed || state.busy || !state.dialogs.is_empty() {
-                return Err("The session must be idle to list providers.".into());
+                return Err("The session must be idle to check settings.".into());
             }
             state.provider_list = Some(sender);
             write_command(
                 &self.stdin,
-                &json!({"type": "prompt", "id": PROVIDERS_REQUEST, "message": "/armetiq-providers"}),
+                &json!({"type": "prompt", "id": PROVIDERS_REQUEST, "message": message}),
             )?;
         }
         receiver
             .recv_timeout(Duration::from_secs(8))
-            .map_err(|_| "The provider list request timed out.".to_owned())?
+            .map_err(|_| "The settings request timed out.".to_owned())?
     }
 
     pub fn ultrafast_models(&self) -> Vec<String> {

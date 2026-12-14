@@ -7,10 +7,13 @@ export function ContextMeter({
   contextTokens,
   contextWindow,
   sessionTokens,
+  agentTime,
 }: {
   contextTokens: number | null;
   contextWindow: number | null;
   sessionTokens: number | null;
+  /** Formatted agent working time this session, when known. */
+  agentTime?: string | undefined;
 }) {
   const percent =
     contextTokens !== null && contextWindow
@@ -30,6 +33,7 @@ export function ContextMeter({
   const details = [
     summary,
     ...rows.map(([label, n]) => `${label}: ${n.toLocaleString()} tokens`),
+    ...(agentTime ? [`Agent time this session: ${agentTime}`] : []),
   ].join(". ");
   return (
     // A button so keyboard users can focus it to reveal the details card.
@@ -52,6 +56,14 @@ export function ContextMeter({
               </span>
             </span>
           ))}
+          {agentTime && (
+            <span className="contents">
+              <span>Agent time</span>
+              <span className="text-right text-foreground tabular-nums">
+                {agentTime}
+              </span>
+            </span>
+          )}
         </span>
         <span className="flex h-7 items-center pr-8 text-muted-foreground tabular-nums">
           {summary}

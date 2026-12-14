@@ -1,9 +1,10 @@
 export const checkpointType = "armetiq-stack-task";
 
-export function recoverTasks(session, stackSize) {
-  const tasks = new Map();
+export function recoverTasks(session, stackSize, tasks = new Map()) {
   for (const entry of session.getBranch()) {
     if (entry.type === "custom" && entry.customType === checkpointType && typeof entry.data?.id === "string") {
+      // Order by the last checkpoint, not by when concurrent workers were launched.
+      tasks.delete(entry.data.id);
       tasks.set(entry.data.id, entry.data);
     }
   }
@@ -12,8 +13,16 @@ export function recoverTasks(session, stackSize) {
   const unresolved = outcomes.filter(interrupted);
   const settled = outcomes.filter((task) => !interrupted(task));
   // A later failure (for example an expired login) must not crowd out known PR evidence.
-  const history = [...settled.filter((task) => task.pullRequests?.length), ...settled.filter((task) => !task.pullRequests?.length)];
-  const recent = [...unresolved, ...history.slice(0, Math.max(0, stackSize - unresolved.length))].map((task) => {
+  const latest = new Set();
+  const evidenceRepos = new Set();
+  const history = settled.filter(({ repo, pullRequests }) => {
+    const include = !latest.has(repo) || (pullRequests?.length && !evidenceRepos.has(repo));
+    latest.add(repo);
+    if (pullRequests?.length) evidenceRepos.add(repo);
+    return include;
+  });
+  const room = Math.max(0, stackSize - unresolved.length);
+  const recent = [...unresolved, ...history.slice(0, room * 2)].map((task) => {
     const { id, repo, status, result, pullRequests } = task;
     const evidence = pullRequestSummary(pullRequests);
     const description = interrupted(task)

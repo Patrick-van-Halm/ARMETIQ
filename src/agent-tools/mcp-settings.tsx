@@ -1,5 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
 import { Plus } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Collapsible,
   CollapsibleContent,
@@ -8,24 +9,122 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "../components/ui/button";
 import { InlineError } from "../components/ui/inline-error";
+import { errorText } from "../engine/pi-events";
 import { McpAddServer } from "./mcp-add-server";
 import { McpServerList } from "./mcp-server-list";
 import { ResourceDiscovery } from "./resource-discovery";
 import { emptyMcpConfig, useMcpConfig } from "./use-mcp-config";
 
-export function McpRestartNote({ saved }: { saved: boolean }) {
+export function McpRestartNote({
+  saved,
+  restartSession,
+}: {
+  saved: boolean;
+  restartSession?: (() => void) | undefined;
+}) {
   return (
-    <p role="status" className="text-xs text-muted-foreground">
-      {saved ? "Saved. " : ""}Changes apply to new sessions. Restart ARMETIQ to
-      update open sessions.
-    </p>
+    <div className="flex flex-wrap items-center gap-2">
+      <p role="status" className="text-xs text-muted-foreground">
+        {saved
+          ? "Saved for new sessions. Existing sessions are unchanged."
+          : "Changes apply to new sessions, not open ones."}
+      </p>
+      {saved && restartSession && (
+        <Button size="sm" variant="outline" onClick={restartSession}>
+          Restart current session
+        </Button>
+      )}
+    </div>
   );
 }
 
-export function McpSettings() {
+type ServerStatus = { name: string; enabled: boolean; tools: number };
+
+function McpStatus({ available }: { available: boolean }) {
+  const [results, setResults] = useState<ServerStatus[] | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState("");
+  async function check() {
+    setChecking(true);
+    setResults(null);
+    setError("");
+    try {
+      setResults(
+        await invoke<ServerStatus[]>("provider_settings_action", {
+          action: "mcpStatus",
+        }),
+      );
+    } catch (reason) {
+      setError(
+        errorText(reason, "Could not check the current session’s servers."),
+      );
+    } finally {
+      setChecking(false);
+    }
+  }
+  return (
+    <section
+      aria-label="Current session connections"
+      className="space-y-2 border-t border-border pt-3"
+    >
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={!available || checking}
+        onClick={() => void check()}
+      >
+        {checking ? "Checking…" : "Check current session connections"}
+      </Button>
+      {!available && (
+        <p className="text-xs text-muted-foreground">
+          Start or return to an idle standalone session to check connections.
+          Stack coordinator connections are not available here.
+        </p>
+      )}
+      {error && <InlineError message={error} />}
+      {results &&
+        (results.length ? (
+          <ul aria-label="Server status" className="space-y-1 text-sm">
+            {results.map(({ name, enabled, tools }) => (
+              <li key={name}>
+                {name}:{" "}
+                {enabled
+                  ? tools
+                    ? `Connected · ${tools} ${tools === 1 ? "tool" : "tools"}`
+                    : "No tools reported yet"
+                  : "Disabled"}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p role="status" className="text-sm text-muted-foreground">
+            No servers are loaded by this session.
+          </p>
+        ))}
+    </section>
+  );
+}
+
+export function McpSettings({
+  onDirtyChange,
+  restartSession,
+  canCheck = false,
+}: {
+  onDirtyChange?: ((dirty: boolean) => void) | undefined;
+  restartSession?: (() => void) | undefined;
+  canCheck?: boolean;
+}) {
   const mcp = useMcpConfig();
   const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<string | null>(null);
+  const current = mcp.servers.find(({ name }) => name === editing);
+  const formOpen = adding || Boolean(current);
+  useEffect(
+    () => onDirtyChange?.(mcp.dirty || formOpen),
+    [onDirtyChange, mcp.dirty, formOpen],
+  );
   const [editorOpen, setEditorOpen] = useState(false);
+  const [confirmReload, setConfirmReload] = useState(false);
   const addButton = useRef<HTMLButtonElement>(null);
   const blocked = !mcp.parsed
     ? "Fix the JSON configuration below before adding a server."
@@ -35,6 +134,7 @@ export function McpSettings() {
 
   function closeAdd() {
     setAdding(false);
+    setEditing(null);
     requestAnimationFrame(() => addButton.current?.focus());
   }
 
@@ -46,8 +146,9 @@ export function McpSettings() {
             MCP servers
           </h2>
           <p className="text-sm text-muted-foreground">
-            Give the agent extra tools. Servers are shared by every workspace.
-            Stack sessions don’t connect to MCP servers.
+            Give the agent extra tools. Shared servers apply to standalone
+            sessions and stack repository work. The stack coordinator does not
+            connect to servers.
           </p>
           <p className="mt-1 text-sm text-muted-foreground">
             In WSL sessions, servers on <strong>This PC</strong> run on Windows
@@ -60,7 +161,7 @@ export function McpSettings() {
           ref={addButton}
           aria-expanded={adding}
           aria-controls={adding ? "mcp-add-server" : undefined}
-          disabled={mcp.busy || !mcp.loaded || Boolean(blocked)}
+          disabled={mcp.busy || !mcp.loaded || Boolean(blocked) || formOpen}
           onClick={() => setAdding(!adding)}
         >
           <Plus aria-hidden="true" /> Add server
@@ -73,15 +174,34 @@ export function McpSettings() {
             label: "Reload settings",
             disabled: mcp.busy,
             onClick: () => {
-              if (
-                mcp.dirty &&
-                !window.confirm("Discard your JSON edits and reload?")
-              )
-                return;
-              mcp.reload();
+              if (mcp.dirty) setConfirmReload(true);
+              else mcp.reload();
             },
           }}
         />
+      )}
+      {confirmReload && mcp.dirty && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span>Discard your JSON edits and reload?</span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={mcp.busy}
+            onClick={() => {
+              setConfirmReload(false);
+              mcp.reload();
+            }}
+          >
+            Discard and reload
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setConfirmReload(false)}
+          >
+            Cancel
+          </Button>
+        </div>
       )}
       {!mcp.loaded ? (
         !mcp.error && (
@@ -91,11 +211,15 @@ export function McpSettings() {
         )
       ) : (
         <>
-          {adding && (
+          {formOpen && (
             <McpAddServer
+              key={current?.name ?? "new"}
+              current={current}
               busy={mcp.busy}
               onAdd={async (name, server) => {
-                const error = await mcp.add(name, server);
+                const error = await (current
+                  ? mcp.update(name, server)
+                  : mcp.add(name, server));
                 if (!error) closeAdd();
                 return error;
               }}
@@ -105,13 +229,16 @@ export function McpSettings() {
           {mcp.parsed && (
             <McpServerList
               mcp={mcp}
+              editing={formOpen}
+              onEdit={setEditing}
               empty="No servers yet. Add one, or import one you already use in another tool."
             />
           )}
           {blocked && (
             <p className="text-sm text-muted-foreground">{blocked}</p>
           )}
-          <McpRestartNote saved={mcp.saved} />
+          <McpRestartNote saved={mcp.saved} restartSession={restartSession} />
+          <McpStatus available={canCheck} />
           <Collapsible
             // Unsaved or invalid JSON keeps the editor open.
             open={editorOpen || mcp.dirty || !mcp.parsed}

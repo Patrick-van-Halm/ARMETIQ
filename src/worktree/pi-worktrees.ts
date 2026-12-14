@@ -26,7 +26,15 @@ export type WorktreeEdit = {
   /** Present when the worktree can also be deleted from the edit dialog. */
   removal?: WorktreeRemoval | undefined;
 };
-export type WorktreeNames = { name: string; branch: string; prefix: string };
+export type StackWorktreeMember = { index: number; base: string };
+type WorktreeNames = {
+  name: string;
+  branch: string;
+  prefix: string;
+  stackSelection?:
+    | { checkout: string; members: StackWorktreeMember[] }
+    | undefined;
+};
 
 export function worktreeActions(
   readState: () => Model,
@@ -44,7 +52,7 @@ export function worktreeActions(
 }
 
 async function saveWorktree(
-  { name, branch, prefix }: WorktreeNames,
+  names: WorktreeNames,
   edit: WorktreeEdit | undefined,
   readState: () => Model,
   update: (reduce: (state: Model) => Model) => void,
@@ -61,7 +69,7 @@ async function saveWorktree(
       const renamed = await invoke<string>("rename_worktree", {
         root: edit.root,
         branch: edit.branch,
-        name: `${prefix}${branch}`,
+        name: `${names.prefix}${names.branch}`,
       });
       const workspace = readState().workspace;
       if (workspace?.root === edit.root)
@@ -70,7 +78,7 @@ async function saveWorktree(
           workspace: { ...workspace, branch: renamed },
         }));
     } else {
-      root = await invoke<string>("create_worktree", { name, branch, prefix });
+      root = await invoke<string>("create_worktree", names);
     }
     await refreshSessions(false);
     return { root };
@@ -82,7 +90,7 @@ async function saveWorktree(
 }
 
 async function removeWorktree(
-  { root, action }: WorktreeRemoval,
+  { root, action, branch }: WorktreeRemoval,
   options: WorktreeRemovalOptions,
   readState: () => Model,
   update: (reduce: (state: Model) => Model) => void,
@@ -99,6 +107,7 @@ async function removeWorktree(
     const result = await invoke<WorktreeRemovalOutcome>("remove_worktree", {
       root,
       cleanup: action === "cleanup",
+      expectedBranch: branch,
       ...options,
     });
     if (result.status === "needsForce") return result;

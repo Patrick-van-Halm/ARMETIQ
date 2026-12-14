@@ -383,3 +383,25 @@ export function placeCaret(root: HTMLElement, offset: number) {
   selection?.removeAllRanges();
   selection?.addRange(range);
 }
+
+/** Scrolls the editor's own container, never the page, so the caret line is visible. */
+export function scrollCaretIntoView(root: HTMLElement) {
+  const selection = getSelection();
+  if (!selection?.rangeCount) return;
+  const range = selection.getRangeAt(0);
+  if (!range.collapsed || !root.contains(range.startContainer)) return;
+  // After a trailing newline the caret's rect reports the previous line, or none,
+  // so a caret at the very end always scrolls to the bottom.
+  const rest = document.createRange();
+  rest.selectNodeContents(root);
+  rest.setStart(range.startContainer, range.startOffset);
+  if (!rest.toString().trim()) {
+    root.scrollTop = root.scrollHeight;
+    return;
+  }
+  const box = root.getBoundingClientRect();
+  const rect = range.getClientRects()[0] ?? range.getBoundingClientRect();
+  if (!rect.height) return;
+  if (rect.bottom > box.bottom) root.scrollTop += rect.bottom - box.bottom;
+  else if (rect.top < box.top) root.scrollTop -= box.top - rect.top;
+}

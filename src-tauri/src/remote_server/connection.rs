@@ -20,7 +20,7 @@ use std::{
         mpsc::{self, RecvTimeoutError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SERVER: &str = include_str!("../armetiq-server.js");
@@ -187,9 +187,13 @@ impl Connection {
             .writer
             .frame(&Value::String(SERVER.into()))
             .map_err(|_| unavailable)?;
-        let hello = connection
-            .request("hello", json!({}))
-            .map_err(|_| unavailable)?;
+        let hello = connection.request("hello", json!({})).map_err(|error| {
+            if error == super::connecting::CANCELLED {
+                error
+            } else {
+                format!("{unavailable} {error}")
+            }
+        })?;
         connection.info = serde_json::from_value::<ServerInfo>(hello)
             .ok()
             .filter(|info| {
@@ -222,13 +226,9 @@ impl Connection {
         let sent = self
             .writer
             .frame(&json!({"id": id, "m": method, "p": params}));
-        let result = sent.and_then(|()| match result.recv_timeout(REPLY_TIMEOUT) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => {
-                Err("The ARMETIQ server didn't respond in time.".into())
-            }
-            Err(RecvTimeoutError::Disconnected) => Err(LOST.into()),
-        });
+        let result = sent
+            .and_then(|()| receive(&result))
+            .and_then(|result| result);
         lock(&self.routes)?.replies.remove(&id);
         result
     }
@@ -382,8 +382,8 @@ impl Connection {
                 ..Process::default()
             },
         )?;
-        match output.recv_timeout(REPLY_TIMEOUT) {
-            Ok(Event::Line(line)) => Ok(line),
+        match receive(&output)? {
+            Event::Line(line) => Ok(line),
             _ => Err(format!("{command} didn't answer on the remote machine.")),
         }
     }
@@ -397,6 +397,27 @@ impl Connection {
         match self.output_line(&self.info.engine, &["--version"]) {
             Ok(line) if line.trim() == version => Ok(()),
             _ => Err("The Pi engine on the remote machine didn't start correctly. Reconnect to reinstall it.".into()),
+        }
+    }
+}
+
+fn receive<T>(receiver: &mpsc::Receiver<T>) -> Result<T, String> {
+    let deadline = Instant::now() + REPLY_TIMEOUT;
+    loop {
+        super::connecting::check_cancelled()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let tick = if super::connecting::cancelable() {
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        };
+        match receiver.recv_timeout(tick) {
+            Ok(reply) => return Ok(reply),
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => (),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err("The ARMETIQ server didn't respond in time.".into());
+            }
+            Err(RecvTimeoutError::Disconnected) => return Err(LOST.into()),
         }
     }
 }
@@ -492,8 +513,10 @@ fn write_mirrored(dir: &Path, file: &Value) -> Result<(), String> {
     {
         return Err(invalid.into());
     }
-    // Remote files must not replace or recreate a local telemetry sidecar.
-    if crate::session_telemetry::is_telemetry_file(relative) {
+    // Never replace desktop recovery files or telemetry with remote content.
+    if crate::session_telemetry::is_telemetry_file(relative)
+        || crate::session_recovery::desktop_only(relative)
+    {
         return Ok(());
     }
     let offset = file["offset"].as_u64().ok_or(invalid)?;

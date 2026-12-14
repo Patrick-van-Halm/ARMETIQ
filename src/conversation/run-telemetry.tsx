@@ -1,5 +1,5 @@
 import { Copy } from "lucide-react";
-import { useId, useState, useSyncExternalStore } from "react";
+import { useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "../components/ui/button";
 import type { CheckoutSessions } from "../engine/pi-events";
 import {
@@ -7,16 +7,14 @@ import {
   getTraceSessions,
   subscribeTrace,
 } from "../engine/run-trace";
-import { TraceRunCard } from "./trace-run-card";
 import {
-  formatCost,
-  formatDuration,
-  formatTokens,
-  groupRuns,
-  type SessionTrace,
-  summarize,
-  type TraceGroup,
-} from "./trace-runs";
+  type ActivityFilter,
+  analyzeActivity,
+  filterActivity,
+} from "./run-telemetry-activity";
+import { TelemetrySummary } from "./run-telemetry-insights";
+import { TraceRunCard } from "./trace-run-card";
+import { groupRuns, type SessionTrace } from "./trace-runs";
 import { TraceSessionPicker } from "./trace-session-picker";
 
 function createSessionSnapshot() {
@@ -90,7 +88,7 @@ function CopyJson({
           className={`w-full text-xs ${status === "failed" ? "text-destructive" : "text-muted-foreground"}`}
         >
           {status === "copied"
-            ? "Copied displayed telemetry to the clipboard."
+            ? "Copied telemetry for the session scope to the clipboard."
             : "Could not copy telemetry. Try again."}
         </p>
       )}
@@ -100,47 +98,120 @@ function CopyJson({
 
 /** Runs drawn at once; older runs stay recorded and load on request. */
 const pageSize = 50;
+const filterLabels = {
+  model: "Model",
+  tool: "Tool",
+  reason: "Failure reason",
+} as const;
 
-function Summary({ groups }: { groups: readonly TraceGroup[] }) {
-  const s = summarize(groups);
-  const stats = [
-    ["Runs", `${s.runs}`, s.failedRuns ? `${s.failedRuns} failed` : undefined],
-    [
-      "Median first visible text",
-      s.firstVisibleTextMs === undefined
-        ? "—"
-        : formatDuration(s.firstVisibleTextMs),
-    ],
-    [
-      "Median run time",
-      s.durationMs === undefined ? "—" : formatDuration(s.durationMs),
-    ],
-    [
-      "Tokens in / out",
-      s.usage.input === undefined && s.usage.output === undefined
-        ? "—"
-        : `${formatTokens(s.usage.input ?? 0)} / ${formatTokens(s.usage.output ?? 0)}`,
-      s.usage.cacheRead
-        ? `${formatTokens(s.usage.cacheRead)} cached`
-        : undefined,
-    ],
-    ["Cost", s.usage.cost ? formatCost(s.usage.cost) : "—"],
-    [
-      "Tool calls",
-      `${s.tools}`,
-      s.failedTools ? `${s.failedTools} failed` : undefined,
-    ],
-  ] as const;
+function RunTimeline({
+  sessions,
+  now,
+  sessionLabel,
+  selectSession,
+}: {
+  sessions: readonly SessionTrace[];
+  now: number;
+  sessionLabel?: ((id: string) => string) | undefined;
+  selectSession: (id: string) => void;
+}) {
+  const [filter, setFilter] = useState<ActivityFilter>();
+  const [visible, setVisible] = useState(pageSize);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const groups = useMemo(() => groupRuns(sessions, now), [sessions, now]);
+  const activity = useMemo(() => analyzeActivity(groups), [groups]);
+  const matches = filterActivity(groups, filter, activity.failures);
+  const shown = matches.slice(0, visible);
+
+  function show(next?: ActivityFilter) {
+    setFilter(next);
+    setVisible(pageSize);
+  }
+
   return (
-    <dl className="grid grid-cols-[repeat(auto-fit,minmax(7rem,1fr))] gap-x-4 gap-y-2">
-      {stats.map(([label, value, note]) => (
-        <div key={label} className="min-w-0">
-          <dt className="text-xs text-muted-foreground">{label}</dt>
-          <dd className="text-sm font-semibold tabular-nums">{value}</dd>
-          {note && <dd className="text-xs text-destructive">{note}</dd>}
+    <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3">
+      <TelemetrySummary
+        groups={groups}
+        activity={activity}
+        sessions={sessions.length}
+        onFilter={(next) => {
+          show(next);
+          heading.current?.focus();
+        }}
+      />
+      <section
+        aria-label="Timeline entries"
+        className="space-y-2 border-t border-border pt-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3
+            ref={heading}
+            tabIndex={-1}
+            className="rounded-xs text-sm font-semibold focus-visible:outline-2 focus-visible:outline-ring"
+          >
+            Timeline
+          </h3>
+          <fieldset
+            className="flex flex-wrap gap-1"
+            aria-label="Filter timeline"
+          >
+            <Button
+              size="sm"
+              variant={filter ? "ghost" : "secondary"}
+              aria-pressed={!filter}
+              onClick={() => show()}
+            >
+              All activity
+            </Button>
+            <Button
+              size="sm"
+              variant={filter?.kind === "failures" ? "secondary" : "ghost"}
+              aria-pressed={filter?.kind === "failures"}
+              onClick={() => show({ kind: "failures" })}
+            >
+              With failures ({activity.failures.size})
+            </Button>
+          </fieldset>
         </div>
-      ))}
-    </dl>
+        <p
+          role="status"
+          className="text-xs text-muted-foreground wrap-anywhere"
+        >
+          {filter &&
+            filter.kind !== "failures" &&
+            `${filterLabels[filter.kind]}: ${filter.label} · `}
+          {matches.length
+            ? `Showing ${shown.length} of ${matches.length} timeline entries · newest first`
+            : filter
+              ? "No entries match this filter. Choose All activity to clear it."
+              : "No runs or other timeline entries recorded for this scope."}
+        </p>
+        {shown.length > 0 && (
+          <ol aria-label="Entries, newest first" className="space-y-3">
+            {shown.map((group) => (
+              <li key={group.key}>
+                <TraceRunCard
+                  group={group}
+                  now={now}
+                  sessionLabel={sessionLabel?.(group.sessionId)}
+                  onSelectSession={() => selectSession(group.sessionId)}
+                />
+              </li>
+            ))}
+          </ol>
+        )}
+        {matches.length > visible && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="w-full"
+            onClick={() => setVisible((count) => count + pageSize)}
+          >
+            Show older entries ({matches.length - visible} more)
+          </Button>
+        )}
+      </section>
+    </div>
   );
 }
 
@@ -155,11 +226,6 @@ export function SessionTimelines({
   const { sessions } = snapshot;
   const now = Math.max(snapshot.now, openedAt);
   const [selection, setSelection] = useState("");
-  const [visible, setVisible] = useState(pageSize);
-  function selectSession(id: string) {
-    setSelection(id);
-    setVisible(pageSize);
-  }
   const scopeId = useId();
   const filter = sessions.find(({ id }) => id === selection);
   const titles = new Map(
@@ -182,7 +248,6 @@ export function SessionTimelines({
   }
 
   const shown = filter ? [filter] : sessions;
-  const groups = groupRuns(shown, now);
 
   return (
     <>
@@ -193,7 +258,7 @@ export function SessionTimelines({
           selected={filter?.id}
           now={now}
           title={(id) => titles.get(id)}
-          onSelect={selectSession}
+          onSelect={setSelection}
         />
         <CopyJson
           key={filter?.id ?? "all"}
@@ -201,36 +266,16 @@ export function SessionTimelines({
           sessionId={filter?.id}
         />
       </div>
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3">
-        <Summary groups={groups} />
-        <ol aria-label="Runs, newest first" className="space-y-3">
-          {groups.slice(0, visible).map((group) => (
-            <li key={group.key}>
-              <TraceRunCard
-                group={group}
-                now={now}
-                {...(!filter && {
-                  sessionLabel: sessionLabel(group.sessionId),
-                  onSelectSession: () => {
-                    document.getElementById(scopeId)?.focus();
-                    selectSession(group.sessionId);
-                  },
-                })}
-              />
-            </li>
-          ))}
-        </ol>
-        {groups.length > visible && (
-          <Button
-            variant="outline"
-            size="sm"
-            className="w-full"
-            onClick={() => setVisible((count) => count + pageSize)}
-          >
-            Show older runs ({groups.length - visible} more)
-          </Button>
-        )}
-      </div>
+      <RunTimeline
+        key={filter?.id ?? "all"}
+        sessions={shown}
+        now={now}
+        sessionLabel={filter ? undefined : sessionLabel}
+        selectSession={(id) => {
+          document.getElementById(scopeId)?.focus();
+          setSelection(id);
+        }}
+      />
     </>
   );
 }

@@ -184,6 +184,12 @@ function recordTool(trace: Trace, event: Record<string, unknown>, now: number) {
     meta: meta({ updates, durationMeasured: durationMs !== undefined }),
   };
   if (started) {
+    if (
+      !event.isError &&
+      (started.name === "subagent" || started.name === "repo_work")
+    ) {
+      trace.workerTools.set(id, started);
+    }
     finish(trace, started, status, now, {
       ...fields,
       ...(durationMs !== undefined && { durationMs }),

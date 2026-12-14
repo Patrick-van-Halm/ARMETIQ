@@ -1,4 +1,4 @@
-import { memo, type ReactNode, useMemo } from "react";
+import { memo, type ReactNode, useMemo, useRef } from "react";
 import ReactMarkdown, {
   type Components,
   defaultUrlTransform,
@@ -13,6 +13,27 @@ import type { MentionContext } from "./mention-editor";
 import { maskMentions, remarkUserText } from "./mention-markdown";
 import { MentionChip } from "./mention-text";
 import { isLocalImage } from "./transcript-images";
+import { CopyConversationText } from "./transcript-message";
+
+function CopyableCode({ children }: { children: ReactNode }) {
+  const code = useRef<HTMLPreElement>(null);
+  return (
+    <div className="relative my-2">
+      <div className="flex justify-end">
+        <CopyConversationText
+          text={() => code.current?.textContent ?? ""}
+          label="Copy code"
+        />
+      </div>
+      <pre
+        ref={code}
+        className="overflow-x-auto rounded-md bg-muted/60 p-3 font-mono text-[0.8rem] leading-5 [&>code]:bg-transparent [&>code]:p-0"
+      >
+        {children}
+      </pre>
+    </div>
+  );
+}
 
 function Link({
   href,
@@ -128,11 +149,7 @@ const components: Components = {
     </blockquote>
   ),
   hr: () => <hr className="my-4 border-border" />,
-  pre: ({ children }) => (
-    <pre className="my-2 overflow-x-auto rounded-md bg-muted/60 p-3 font-mono text-[0.8rem] leading-5 [&>code]:bg-transparent [&>code]:p-0">
-      {children}
-    </pre>
-  ),
+  pre: ({ children }) => <CopyableCode>{children}</CopyableCode>,
   code: ({ children, className }) => (
     <code
       className={`rounded bg-muted px-1 py-0.5 font-mono text-[0.85em] wrap-anywhere ${className ?? ""}`}

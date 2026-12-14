@@ -39,6 +39,7 @@ type BrowserPage = {
 };
 
 export type BrowserCapture = {
+  target: string;
   image: string;
   width: number;
   height: number;
@@ -130,6 +131,27 @@ export async function listenToBrowserTabs(
   };
 }
 
+export const restoreBrowser = (key: string, fallback: string) =>
+  invoke<void>("browser_restore", { key, fallback });
+
+export const reopenBrowserTab = () => invoke<boolean>("browser_reopen");
+
+export const listenToBrowserShortcuts = (
+  onShortcut: (action: "find" | "reopen") => void,
+) =>
+  listen<"find" | "reopen">("browser-shortcut", ({ payload }) =>
+    onShortcut(payload),
+  );
+
+export const findBrowserText = (
+  tabId: number,
+  action: "start" | "stop" | "next" | "previous",
+  query?: string,
+) => invoke<number | null>("browser_find", { tabId, action, query });
+
+export const openInSystemBrowser = (url: string) =>
+  invoke<void>("browser_open_external", { url });
+
 export const browserHistory = (action: "back" | "forward" | "reload") =>
   invoke<void>("browser_history", { action });
 
@@ -158,8 +180,12 @@ export const getBrowserPage = (
 export const captureBrowser = (research = false, agent = false) =>
   invoke<BrowserCapture>("browser_capture", { research, agent });
 
-export const inspectBrowser = (boxes: InspectBox[], research = false) =>
-  invoke<(InspectedElement | null)[]>("browser_inspect", { boxes, research });
+export const inspectBrowser = (boxes: InspectBox[], target: string) =>
+  invoke<(InspectedElement | null)[]>("browser_inspect", {
+    boxes,
+    target,
+    research: false,
+  });
 
 export type BrowserInteraction = {
   action: "click" | "type" | "press" | "scroll" | "select" | "show";

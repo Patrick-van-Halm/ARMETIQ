@@ -79,14 +79,37 @@ export function toggleFavorite(path: string) {
   );
 }
 
-export function forgetFolder(path: string) {
-  save(
-    favoriteKey,
-    favoriteFolders().filter((item) => item !== path),
-  );
+export function removeRecentFolder(path: string) {
   save(
     recentKey,
     recentFolders().filter((item) => item !== path),
   );
   saveAccessTimes(folderAccessTimes());
+}
+
+export function clearRecentFolders() {
+  save(recentKey, []);
+  saveAccessTimes(folderAccessTimes());
+}
+
+export function relocateFolder(previous: string, replacement: string) {
+  if (previous === replacement) return;
+  const favorites = favoriteFolders();
+  if (favorites.includes(previous)) {
+    save(favoriteKey, [
+      ...new Set(
+        favorites.map((path) => (path === previous ? replacement : path)),
+      ),
+    ]);
+  }
+  removeRecentFolder(previous);
+  rememberFolder(replacement);
+}
+
+export function forgetFolder(path: string) {
+  save(
+    favoriteKey,
+    favoriteFolders().filter((item) => item !== path),
+  );
+  removeRecentFolder(path);
 }

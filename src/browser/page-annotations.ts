@@ -1,14 +1,19 @@
 import {
-  useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import { formatDiscussContext } from "../conversation/discuss-composer";
+import { formatDiscussContext } from "../conversation/discuss-context";
 import { type ChatImage, MAX_IMAGE_DATA } from "../engine/chat-image";
 import type { GraphContextItem } from "../workspace/code-graph/graph-context";
 import { drawingPath, type MarkDrawing } from "./annotation-drawing";
+import {
+  moveAnnotationHistory,
+  newAnnotationHistory,
+  recordAnnotationChange,
+} from "./annotation-history";
 import {
   type BrowserCapture,
   captureBrowser,
@@ -127,7 +132,16 @@ async function annotatedImage(
 /** Freezes the page as a screenshot and keeps numbered marks drawn on it. */
 export function usePageAnnotations(scope: string | null) {
   const [shot, setShot] = useState<BrowserCapture | null>(null);
-  const [annotations, setAnnotations] = useState<Annotation[]>([]);
+  const [history, setHistory] = useState(() =>
+    newAnnotationHistory<Annotation[]>([]),
+  );
+  const [elements, setElements] = useState<
+    Record<number, InspectedElement | null>
+  >({});
+  const annotations = history.present.map((item) => ({
+    ...item,
+    element: elements[item.id],
+  }));
   const [capturing, setCapturing] = useState(false);
   const [error, setError] = useState("");
   const [prepared, setPrepared] = useState<{
@@ -137,24 +151,26 @@ export function usePageAnnotations(scope: string | null) {
   }>();
   const capture = useRef(0);
 
-  const stop = useCallback(() => {
+  function stop() {
     capture.current++;
     setCapturing(false);
     setShot(null);
-    setAnnotations([]);
+    setHistory(newAnnotationHistory([]));
+    setElements({});
     setPrepared(undefined);
     setError("");
-  }, []);
+  }
+  const clearScope = useEffectEvent(stop);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Closing the browser or switching projects or sessions invalidates outstanding captures.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Changing workspace or session invalidates outstanding captures.
   useLayoutEffect(() => {
     // aislop-ignore-next-line react/set-state-in-effect -- a change of annotation scope clears the old capture
-    stop();
+    clearScope();
     return () => {
       // aislop-ignore-next-line react-hooks/exhaustive-deps -- the counter is a mutable token, not a captured value
       capture.current++;
     };
-  }, [scope, stop]);
+  }, [scope]);
 
   async function start() {
     const request = ++capture.current;
@@ -175,28 +191,46 @@ export function usePageAnnotations(scope: string | null) {
 
   function add(drawing: MarkDrawing) {
     const id = Date.now() + Math.random();
-    setAnnotations((current) => [
-      ...current,
-      { id, drawing, note: "", element: undefined },
-    ]);
+    setHistory((current) =>
+      recordAnnotationChange(current, [
+        ...current.present,
+        { id, drawing, note: "", element: undefined },
+      ]),
+    );
     const region = drawing.target
       ? { ...drawing.target, width: 0, height: 0 }
       : drawing.box;
-    inspectBrowser([region]).then(
-      ([element]) => update(id, { element: element ?? null }),
-      () => update(id, { element: null }),
+    const request = capture.current;
+    function store(element: InspectedElement | null) {
+      if (request === capture.current)
+        setElements((current) => ({ ...current, [id]: element }));
+    }
+    if (!shot) return id;
+    void inspectBrowser([region], shot.target).then(
+      ([element]) => store(element ?? null),
+      () => store(null),
     );
     return id;
   }
 
-  function update(id: number, change: Partial<Annotation>) {
-    setAnnotations((current) =>
-      current.map((item) => (item.id === id ? { ...item, ...change } : item)),
+  const updateNote = (id: number, note: string) =>
+    setHistory((current) =>
+      recordAnnotationChange(
+        current,
+        current.present.map((item) =>
+          item.id === id ? { ...item, note } : item,
+        ),
+        id,
+      ),
     );
-  }
 
   const remove = (id: number) =>
-    setAnnotations((current) => current.filter((item) => item.id !== id));
+    setHistory((current) =>
+      recordAnnotationChange(
+        current,
+        current.present.filter((item) => item.id !== id),
+      ),
+    );
 
   // Notes change on every keystroke; only the drawings change the image.
   const drawingKey = JSON.stringify(annotations.map(({ drawing }) => drawing));
@@ -233,8 +267,14 @@ export function usePageAnnotations(scope: string | null) {
     start: () => void start(),
     stop,
     add,
-    update,
+    updateNote,
+    finishNote: () =>
+      setHistory((current) => ({ ...current, editId: undefined })),
     remove,
+    canUndo: history.past.length > 0,
+    canRedo: history.future.length > 0,
+    undo: () => setHistory((current) => moveAnnotationHistory(current, "undo")),
+    redo: () => setHistory((current) => moveAnnotationHistory(current, "redo")),
   };
 }
 

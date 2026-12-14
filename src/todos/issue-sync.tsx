@@ -7,6 +7,11 @@ import { Button } from "../components/ui/button";
 import { InlineError } from "../components/ui/inline-error";
 import { useToast } from "../components/ui/toast";
 import { errorText } from "../engine/pi-events";
+import {
+  IssueSyncFreshness,
+  issueSyncInterval,
+  recordIssueSync,
+} from "./issue-sync-freshness";
 import { useIssueSyncSetting } from "./issue-sync-setting";
 import {
   type IssueSource,
@@ -20,12 +25,14 @@ import { mergeIssues, type Todo } from "./todo-store";
 export function IssueSync({
   workspace,
   stack,
+  hasRemote,
   todos,
   update,
 }: {
   workspace: string;
   /** Stacks sync every member's tracker instead of offering a picker. */
   stack: boolean;
+  hasRemote: boolean;
   todos: Todo[];
   update: (change: (current: Todo[]) => Todo[]) => void;
 }) {
@@ -37,9 +44,13 @@ export function IssueSync({
   const [syncError, setSyncError] = useState("");
   const toast = useToast();
 
-  async function detect() {
+  const [checkedRemote, setCheckedRemote] = useState(false);
+  async function detect(checkRemote = false) {
     try {
-      setSources(await invoke<IssueSource[]>("detect_issue_sources"));
+      setSources(
+        await invoke<IssueSource[]>("detect_issue_sources", { checkRemote }),
+      );
+      setCheckedRemote(checkRemote);
     } catch (cause) {
       setScanError(errorText(cause, "Could not detect issue trackers."));
     }
@@ -77,7 +88,7 @@ export function IssueSync({
 
   useEffect(() => {
     if (!autoSync || !sourceId || !tracking) return;
-    const timer = window.setInterval(refreshTracked, 10 * 60_000);
+    const timer = window.setInterval(refreshTracked, issueSyncInterval);
     return () => window.clearInterval(timer);
   }, [autoSync, sourceId, tracking]);
 
@@ -146,6 +157,7 @@ export function IssueSync({
       for (const issue of batch) found.set(issue.number, issue);
     }
     const checkedAt = new Date().toISOString();
+    recordIssueSync(workspace, source, checkedAt);
     update((current) =>
       mergeIssues(current, workspace, source, [...found.values()], checkedAt),
     );
@@ -161,7 +173,7 @@ export function IssueSync({
             content={targets.map((item) => item.repository).join("\n")}
           >
             <p className="min-w-0 flex-1 truncate text-muted-foreground">
-              All {targets.length} stack repositories
+              {targets.length} issue trackers
             </p>
           </HoverCard>
         ) : !stack && source && sources && sources.length > 1 ? (
@@ -190,42 +202,69 @@ export function IssueSync({
                 : scanError
                   ? "Trackers unavailable"
                   : sources
-                    ? "No supported Git remote found"
+                    ? hasRemote && !checkedRemote
+                      ? "No local trackers"
+                      : "No supported Git remote found"
                     : "Finding issue trackers…"}
           </ExtendingText>
+        )}
+        {targets.length > 0 && (
+          <IssueSyncFreshness
+            workspace={workspace}
+            targets={targets}
+            todos={todos}
+          />
         )}
         {targets.length > 0 && (
           <HoverCard
             content={
               stack
-                ? "Import open issues and refresh tracked issues from every stack repository"
+                ? "Import open issues and refresh tracked issues from detected repositories"
                 : "Import open issues and refresh tracked issues"
             }
             align="end"
           >
             <Button
-              size="xs"
+              size="icon-xs"
               variant="ghost"
               disabled={busy}
+              aria-label={busy ? "Syncing issues" : "Sync issues"}
               onClick={() => void sync()}
             >
-              <RefreshCw aria-hidden="true" />
-              {busy ? "Syncing…" : "Sync issues"}
+              <RefreshCw
+                aria-hidden="true"
+                className={busy ? "motion-safe:animate-spin" : undefined}
+              />
             </Button>
           </HoverCard>
         )}
-        {(scanError || sources?.length === 0) && (
+        {hasRemote && !checkedRemote && (sources || scanError) ? (
           <Button
             size="xs"
             variant="ghost"
+            disabled={busy}
             onClick={() => {
               setScanError("");
               setSources(undefined);
-              void detect();
+              void detect(true);
             }}
           >
-            Retry
+            Check remote
           </Button>
+        ) : (
+          (scanError || sources?.length === 0) && (
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                setScanError("");
+                setSources(undefined);
+                void detect(checkedRemote);
+              }}
+            >
+              Retry
+            </Button>
+          )
         )}
       </div>
       {(scanError || syncError) && (

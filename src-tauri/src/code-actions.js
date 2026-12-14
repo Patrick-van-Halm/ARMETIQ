@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { describePlan, planEdits, writePlan } from "./code-edits.js";
 import { SymbolLookupError } from "./code-navigation.js";
+import { noteEdits } from "./mutation-check.js";
 
 const maxRows = 50;
 const contextRows = 15;
@@ -33,6 +34,7 @@ async function changeFiles(edits, { backend, cwd, apply, heading, signal }) {
   const plan = await planEdits(edits, cwd, signal);
   if (!apply) return `${describePlan(plan, `${heading} preview`)}\n[Preview only. Nothing was written. Repeat with apply=true to write.]`;
   const files = await writePlan(plan, signal);
+  await noteEdits(cwd, { edits: files.map((path) => ({ path })) });
   const note = await backend.afterWrite(files, signal).catch((error) =>
     `[Check after the change failed: ${error instanceof Error ? error.message : "unknown error"}. Change not verified.]`);
   return [describePlan(plan, `${heading} applied`), note].filter(Boolean).join("\n");

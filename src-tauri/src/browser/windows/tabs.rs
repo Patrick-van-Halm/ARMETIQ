@@ -2,9 +2,10 @@
 //! Agents work in their own tab, so they can browse while the user reads another tab or the pane is closed.
 
 use super::super::{BrowserState, TabInfo, TabLockAction};
-use super::{Browser, Session, browser_error, set_input_enabled};
+use super::{Browser, Session, browser_error, set_input_enabled, tab_session};
 use std::cell::{Cell, RefCell};
-use tauri::{Emitter, Url, WebviewWindow};
+use tab_session::{MAX_CLOSED, TabSession};
+use tauri::{Emitter, Manager, Url, WebviewWindow};
 use wry::{
     Rect,
     dpi::{LogicalPosition, LogicalSize},
@@ -18,12 +19,16 @@ struct Tabs {
     active: Option<u32>,
     // The tab the agent chose; without one it acts in the tab the user sees.
     agent: Option<u32>,
+    saved: Option<TabSession>,
+    closed: Vec<String>,
 }
 
 const EMPTY: Tabs = Tabs {
     list: Vec::new(),
     active: None,
     agent: None,
+    saved: None,
+    closed: Vec::new(),
 };
 
 thread_local! {
@@ -85,6 +90,13 @@ pub(super) fn with_tab<T>(
     job: impl FnOnce(&Browser) -> Result<T, String>,
 ) -> Result<T, String> {
     let id = if agent { agent_id() } else { ACTIVE.get() };
+    with_open_tab(id, job)
+}
+
+pub(super) fn with_open_tab<T>(
+    id: u32,
+    job: impl FnOnce(&Browser) -> Result<T, String>,
+) -> Result<T, String> {
     TABS.with_borrow(|tabs| {
         let browser = tabs
             .list
@@ -134,6 +146,38 @@ pub fn list() -> Vec<TabInfo> {
             })
             .collect()
     })
+}
+
+pub(super) fn save(app: &tauri::AppHandle) {
+    TABS.with(|slot| {
+        let Ok(mut tabs) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(previous) = &tabs.saved else { return };
+        let mut next = TabSession {
+            closed: tabs
+                .closed
+                .iter()
+                .filter_map(|url| tab_session::saved_url(url))
+                .collect(),
+            ..TabSession::default()
+        };
+        for tab in tabs.list.iter().filter(|tab| !tab.session.dedicated) {
+            let state = tab.session.state.borrow();
+            if let Some(url) = tab_session::saved_url(&state.url) {
+                if tabs.active == Some(tab.session.id) {
+                    next.active = Some(next.urls.len());
+                }
+                next.urls.push(url);
+            }
+        }
+        if *previous != next {
+            match tab_session::write(app, &profile_dir(), &next) {
+                Ok(()) => tabs.saved = Some(next),
+                Err(error) => eprintln!("Could not save browser tabs: {error}"),
+            }
+        }
+    });
 }
 
 /// The tab list as the agent reads it; titles come from pages.
@@ -241,6 +285,7 @@ fn changed(window: &WebviewWindow) -> Result<(), String> {
     });
     ACTIVE.set(active.unwrap_or(0));
     AGENT.set(agent.unwrap_or(0));
+    save(window.app_handle());
     publish_tabs(window);
     let _ = window.emit_to("main", "browser-state", status(false));
     let _ = window.emit_to("main", "agent-browser-state", status(true));
@@ -268,6 +313,11 @@ fn create(
     let id = NEXT_ID.replace(NEXT_ID.get() + 1);
     // Created outside the borrow: building a WebView pumps messages.
     let tab = Browser::new(window, false, id, agent)?;
+    if let Some(url) = url {
+        let mut state = tab.session.state.borrow_mut();
+        state.url = url.as_str().to_owned();
+        state.loading = true;
+    }
     TABS.with_borrow_mut(|tabs| {
         tabs.list.push(tab);
         if show || tabs.active.is_none() {
@@ -384,6 +434,15 @@ pub(in crate::browser) fn close(
             tabs.list[index].session.require_user_input()?;
         }
         let closed = tabs.list.remove(index);
+        if !agent && !closed.session.dedicated {
+            let state = closed.session.state.borrow();
+            if tab_session::saved_url(&state.url).is_some() {
+                if tabs.closed.len() == MAX_CLOSED {
+                    tabs.closed.remove(0);
+                }
+                tabs.closed.push(state.url.clone());
+            }
+        }
         if tabs.active == Some(id) {
             // Like a browser: the tab to the right, else the one to the left.
             tabs.active = tabs
@@ -488,6 +547,73 @@ pub(in crate::browser) fn set_lock(
     Ok(())
 }
 
+pub(in crate::browser) fn restore_session(
+    window: &WebviewWindow,
+    key: &str,
+    fallback: &str,
+) -> Result<(), String> {
+    if PROFILE.with_borrow(|profile| profile != key) {
+        return Err("The browser workspace changed.".into());
+    }
+    if TABS.with_borrow(|tabs| tabs.saved.is_some()) {
+        return Ok(());
+    }
+    let profile = profile_dir();
+    let saved = tab_session::read(window.app_handle(), &profile)?;
+    if saved.is_none() {
+        // A record with no URLs is distinct from a workspace that hasn't opened the Browser before.
+        tab_session::write(window.app_handle(), &profile, &TabSession::default())?;
+    }
+    let active = ACTIVE.get();
+    let mut selected = None;
+    if let Some(session) = &saved {
+        for (index, url) in session.urls.iter().enumerate() {
+            let url = tab_session::saved_url(url).and_then(|url| tab_session::restore_url(&url));
+            let id = create(window, url.as_ref(), false, false)?;
+            if session.active == Some(index) {
+                selected = Some(id);
+            }
+        }
+        TABS.with_borrow_mut(|tabs| {
+            let mut closed: Vec<_> = session
+                .closed
+                .iter()
+                .rev()
+                .take(MAX_CLOSED)
+                .filter_map(|url| tab_session::saved_url(url))
+                .collect();
+            closed.reverse();
+            tabs.closed.splice(..0, closed);
+            let excess = tabs.closed.len().saturating_sub(MAX_CLOSED);
+            tabs.closed.drain(..excess);
+        });
+    } else if active == 0
+        && let Some(url) =
+            tab_session::saved_url(fallback).and_then(|url| tab_session::restore_url(&url))
+    {
+        create(window, Some(&url), true, false)?;
+    }
+    if active == 0
+        && let Some(id) = selected
+    {
+        TABS.with_borrow_mut(|tabs| tabs.active = Some(id));
+    }
+    TABS.with_borrow_mut(|tabs| tabs.saved = Some(saved.unwrap_or_default()));
+    changed(window)
+}
+
+pub(in crate::browser) fn reopen(window: &WebviewWindow) -> Result<bool, String> {
+    let Some(url) = TABS.with_borrow(|tabs| tabs.closed.last().cloned()) else {
+        return Ok(false);
+    };
+    create(window, tab_session::restore_url(&url).as_ref(), true, false)?;
+    TABS.with_borrow_mut(|tabs| {
+        tabs.closed.pop();
+    });
+    save(window.app_handle());
+    Ok(true)
+}
+
 /// Switches the user's browser to the project's tabs, keeping the previous project's tabs open.
 pub fn select_profile(window: &WebviewWindow, key: String) -> Result<(), String> {
     if PROFILE.with_borrow(|current| *current == key) {
@@ -506,7 +632,7 @@ pub fn select_profile(window: &WebviewWindow, key: String) -> Result<(), String>
     for tab in &current.list {
         tab.view.set_visible(false).map_err(browser_error)?;
     }
-    if !current.list.is_empty() {
+    if !current.list.is_empty() || current.saved.is_some() {
         let evicted = PARKED.with_borrow_mut(|parked| {
             parked.push((previous, current));
             (parked.len() > MAX_PARKED).then(|| parked.remove(0))

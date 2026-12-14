@@ -184,6 +184,8 @@ pub(super) fn connect(app_data: &Path, target: &Target) -> Result<Arc<Remote>, S
     }
     let _connecting = super::connecting::report(target);
     let prepared = super::prepare(app_data, target)?;
+    super::connecting::check_cancelled()?;
+    super::connecting::step("Starting the ARMETIQ server…");
     let connection = Arc::new(Connection::open(&prepared, target, &app_data.join("ssh"))?);
     let mount = match target {
         Target::Wsl { .. } => Some(
@@ -196,6 +198,7 @@ pub(super) fn connect(app_data: &Path, target: &Target) -> Result<Arc<Remote>, S
         ),
         _ => None,
     };
+    super::connecting::check_cancelled()?;
     let remote = Arc::new(Remote {
         connection,
         mount,
@@ -362,6 +365,21 @@ pub(crate) fn spawn_remote(
                 continue;
             }
             "ARMETIQ_PI_INSTALL" => install.clone(),
+            "ARMETIQ_PROCESS_OWNERS_DIR" | "ARMETIQ_MEMORY_DIR"
+                if name == "ARMETIQ_PROCESS_OWNERS_DIR" || matches!(target, Target::Ssh { .. }) =>
+            {
+                let base = connection
+                    .info()
+                    .sessions
+                    .strip_suffix("/sessions")
+                    .ok_or("The remote data directory is unavailable.")?;
+                let dir = if name == "ARMETIQ_MEMORY_DIR" {
+                    "memory"
+                } else {
+                    "process-owners"
+                };
+                format!("{base}/{dir}")
+            }
             "ARMETIQ_SUBAGENT_ARGS" => {
                 // Subagents start the engine with the session's own arguments.
                 let file = Path::new(value);
@@ -382,8 +400,8 @@ pub(crate) fn spawn_remote(
     let agents: serde_json::Map<_, _> = crate::agent_runtime::AGENTS
         .iter()
         .map(|item| {
-            let version = crate::agent_runtime::agent(app_data, item)
-                .map(|(version, _)| version.to_string());
+            let version =
+                crate::agent_runtime::agent(app_data, item).map(|(version, _)| version.to_string());
             (
                 item.id.to_owned(),
                 serde_json::json!({ "package": item.package, "version": version }),
@@ -398,13 +416,17 @@ pub(crate) fn spawn_remote(
         })
         .to_string(),
     );
-    // A workspace-specific GH_TOKEN from the command wins over the active account's token.
-    for (name, value) in
-        crate::issue_tracker::remote::session_env(app_data, target, &connection.info().home, || {
-            connection.output_line("printenv", &["PATH"])
-        })
-    {
-        env.entry(name).or_insert(value);
+    // Standalone remote sessions retain their workspace-specific sign-in. Stack workers
+    // use credentials already configured on the target rather than exporting host tokens.
+    if !env.contains_key("ARMETIQ_SUBAGENT_ROLE") {
+        for (name, value) in crate::issue_tracker::remote::session_env(
+            app_data,
+            target,
+            &connection.info().home,
+            || connection.output_line("printenv", &["PATH"]),
+        ) {
+            env.entry(name).or_insert(value);
+        }
     }
     // Over SSH, `read_session` reads other sessions on Windows: Pi runs `session-source.js` there.
     if let (Paths::Ssh(_), Some(dir)) = (&paths, &session_dir)
@@ -552,6 +574,10 @@ pub fn spawn_engine(
     let mut child = command
         .env("PI_CODING_AGENT_DIR", app_data.join("pi-agent"))
         .env("ARMETIQ_LSP_TOOLS_DIR", app_data.join("language-servers"))
+        .env(
+            "ARMETIQ_PROCESS_OWNERS_DIR",
+            app_data.join("process-owners"),
+        )
         .spawn()
         .map_err(|err| format!("Could not launch the Pi engine: {err}"))?;
     let stdin = child.stdin.take().expect("Pi stdin is piped");

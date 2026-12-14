@@ -1,5 +1,5 @@
 use super::super::{BrowserCapture, InspectBox, InspectedElement, View};
-use super::{browser_error, extract, on_main, tabs, with_view};
+use super::{browser_error, extract_guarded, on_main, tabs, with_view};
 use serde::Deserialize;
 use std::{cell::Cell, sync::atomic::Ordering, time::Duration};
 use tauri::WebviewWindow;
@@ -43,9 +43,13 @@ pub(in crate::browser) async fn capture(
 }
 
 async fn capture_page(window: WebviewWindow, view: View) -> Result<BrowserCapture, String> {
+    let view_kind = view;
     let (size_tx, size_rx) = oneshot::channel();
     let (state, revision, expected) = on_main(window.clone(), move |_| {
         with_view(view, |view, session| {
+            if view_kind == View::User {
+                session.require_user_input()?;
+            }
             let state = session.state.borrow().clone();
             if state.loading {
                 return Err(
@@ -85,8 +89,13 @@ async fn capture_page(window: WebviewWindow, view: View) -> Result<BrowserCaptur
 
     let (image_tx, image_rx) = oneshot::channel();
     on_main(window, move |_| {
-        with_view(view, |view, _| {
-            if revision.load(Ordering::Relaxed) != expected {
+        with_view(view, |view, session| {
+            if view_kind == View::User {
+                session.require_user_input()?;
+            }
+            if session.revision.load(Ordering::Relaxed) != expected
+                || revision.load(Ordering::Relaxed) != expected
+            {
                 return Err(PAGE_CHANGED.into());
             }
             let handler =
@@ -115,6 +124,7 @@ async fn capture_page(window: WebviewWindow, view: View) -> Result<BrowserCaptur
     .await?;
 
     Ok(BrowserCapture {
+        target: expected.to_string(),
         image: image_rx.await.map_err(browser_error)??,
         width: viewport.width,
         height: viewport.height,
@@ -139,6 +149,7 @@ pub(in crate::browser) async fn inspect(
     window: WebviewWindow,
     view: View,
     boxes: Vec<InspectBox>,
+    target: String,
 ) -> Result<Vec<Option<InspectedElement>>, String> {
     if boxes.len() > 20 {
         return Err("Select no more than 20 areas to inspect at once.".into());
@@ -154,16 +165,26 @@ pub(in crate::browser) async fn inspect(
     let input = serde_json::to_string(&boxes).map_err(browser_error)?;
     let script =
         include_str!("../../browser_inspect.js").replacen("/* inspect boxes */ []", &input, 1);
-    extract(window, view, None, script.into(), move |_, raw| {
-        if raw.len() > MAX_INSPECT_JSON {
-            return Err("The selected elements returned too much content.".into());
-        }
-        let elements: Vec<Option<InspectedElement>> =
-            serde_json::from_str(raw).map_err(|_| "Could not inspect the selected elements.")?;
-        if elements.len() != count {
-            return Err("Could not inspect all of the selected areas.".into());
-        }
-        Ok(elements)
-    })
+    let target = target
+        .parse()
+        .map_err(|_| "The screenshot target is invalid.")?;
+    extract_guarded(
+        window,
+        view,
+        None,
+        Some(target),
+        script.into(),
+        move |_, raw| {
+            if raw.len() > MAX_INSPECT_JSON {
+                return Err("The selected elements returned too much content.".into());
+            }
+            let elements: Vec<Option<InspectedElement>> = serde_json::from_str(raw)
+                .map_err(|_| "Could not inspect the selected elements.")?;
+            if elements.len() != count {
+                return Err("Could not inspect all of the selected areas.".into());
+            }
+            Ok(elements)
+        },
+    )
     .await
 }

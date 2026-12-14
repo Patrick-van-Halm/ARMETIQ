@@ -84,6 +84,12 @@ fn remember(account: String, target: Target) -> Result<(), String> {
     Ok(())
 }
 
+/// The SSH workspace path without registering or making a connection.
+pub(crate) fn member_virtual_root(target: &Target, path: &str) -> Result<PathBuf, String> {
+    let account = account(target).ok_or("This is not an SSH target.")?;
+    Ok(ssh_root(&account, path))
+}
+
 /// The workspace path for a stack's SSH repository, saving its connection for file access.
 pub fn member_root(target: Target, path: &str) -> Result<PathBuf, String> {
     let account = account(&target).ok_or("This is not an SSH target.")?;
@@ -230,6 +236,7 @@ pub fn resolve(path: &Path, missing: MissingRepo) -> Result<Workspace, String> {
         linked,
         stack_name: None,
         stack_repos: Vec::new(),
+        stack_members: Vec::new(),
     })
 }
 

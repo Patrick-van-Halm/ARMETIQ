@@ -248,6 +248,48 @@ impl PiProcess {
             let result = read_records(BufReader::new(stdout), |mut record| {
                 let mut state = lock(&reader_state).map_err(io::Error::other)?;
                 if string(&record, "type") == "extension_ui_request" {
+                    if string(&record, "method") == "input"
+                        && let Some(payload) = string(&record, "title").strip_prefix("armetiq-mcp:")
+                    {
+                        let request = serde_json::from_str::<Value>(payload);
+                        let id = record["id"].clone();
+                        let stdin = reader_stdin.clone();
+                        let app = app.clone();
+                        let dir = transcript_dir.clone();
+                        let retired = reader_retired.clone();
+                        let running = state.busy;
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let result = if !running || retired.load(Ordering::Acquire) {
+                                Err("No active ARMETIQ run.".to_string())
+                            } else if let Ok(mut request @ Value::Object(_)) = request {
+                                let args = request["arguments"].take();
+                                let name = string(&request, "name");
+                                if name.starts_with("session_") {
+                                    crate::armetiq_sessions::call(dir.as_deref(), name, args)
+                                } else {
+                                    crate::armetiq_settings::call(
+                                        &app,
+                                        name,
+                                        args,
+                                        &request["catalog"],
+                                    )
+                                }
+                            } else {
+                                Err("Invalid ARMETIQ request.".to_string())
+                            };
+                            let reply = match result {
+                                Ok(value) => json!({"result": value}),
+                                Err(error) => json!({"error": error}),
+                            };
+                            let _ = write_command(
+                                &stdin,
+                                &json!({
+                                    "type": "extension_ui_response", "id": id, "value": reply.to_string()
+                                }),
+                            );
+                        });
+                        return Ok(());
+                    }
                     if string(&record, "method") == "notify"
                         && let Some(payload) =
                             string(&record, "message").strip_prefix(HISTORY_NOTICE)

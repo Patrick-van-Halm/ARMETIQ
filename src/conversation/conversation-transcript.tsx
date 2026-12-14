@@ -1,34 +1,36 @@
-import { ListCollapse } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef } from "react";
-import { Button } from "@/components/ui/button";
-import logo from "../assets/logo.png";
-import { useToast } from "../components/ui/toast";
-import type {
-  AssistantAuthor,
-  ChatMessage,
-  CompactionMarker,
-  TimelineItem,
-  ToolActivity,
-} from "../engine/pi-events";
-import { formatEffort, type ModelSettings } from "../engine/pi-workspace-state";
-import type { usePiWorkspace } from "../engine/use-pi-workspace";
-import { openFileLink } from "../workspace/files/file-links";
-import { ChangeSummary } from "../workspace/files/git-changes";
-import { ImageViewerProvider } from "./image-viewer";
-import { Markdown } from "./lazy-markdown";
-import type { MentionContext } from "./mention-editor";
-import { MessageMeta } from "./message-meta";
-import { replyChanges } from "./reply-changes";
+import { ArrowDown } from "lucide-react";
 import {
-  activityEnd,
-  formatDuration,
-  idleAfter,
-  THOUGHT_GRACE_MS,
-  toolStart,
-  useRunClock,
-} from "./reply-stats";
-import { SubagentGroup, type SubagentItem } from "./subagent-group";
-import { ToolGroup } from "./tool-calls";
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useState,
+} from "react";
+import { Button } from "@/components/ui/button";
+import { useToast } from "../components/ui/toast";
+import type { ToolActivity } from "../engine/pi-events";
+import { isStackReportPending } from "../engine/stack-execution";
+import type { usePiWorkspace } from "../engine/use-pi-workspace";
+import { AssistantReply, CompactionDivider } from "./assistant-reply";
+import { canPersistConversation } from "./composer-policy";
+import {
+  readConversationSetting,
+  writeConversationSetting,
+} from "./conversation-storage";
+import { EmptyConversation } from "./empty-conversation";
+import { ImageViewerProvider } from "./image-viewer";
+import type { MentionContext } from "./mention-editor";
+import { readingKeys } from "./reading-keys";
+import { formatDuration, idleAfter, useRunClock } from "./reply-stats";
+import { SessionResume } from "./session-resume";
+import { WorkerStatesProvider } from "./subagent-group";
+import { lastUserSentAt, toBlocks } from "./transcript-blocks";
+import {
+  TranscriptControls,
+  type TranscriptEntry,
+  useBookmarks,
+} from "./transcript-controls";
+import { TranscriptMessage } from "./transcript-message";
 import {
   type MentionCheckout,
   useMentionSessions,
@@ -36,377 +38,22 @@ import {
 import { useTranscriptHistory } from "./use-transcript-history";
 import { PendingSteers, UserMessage } from "./user-message";
 
-type Segment =
-  | { kind: "text"; id: string; text: string }
-  | { kind: "progress"; id: string; text: string }
-  | { kind: "tools"; id: string; items: ToolActivity[] }
-  | { kind: "subagents"; id: string; items: SubagentItem[] }
-  | { kind: "answers"; id: string; item: ToolActivity }
-  | { kind: "thought"; id: string; ms: number };
-
-type Block =
-  | { kind: "user"; message: ChatMessage }
-  | { kind: "compaction"; marker: CompactionMarker }
-  | {
-      kind: "assistant";
-      id: string;
-      author: AssistantAuthor | null;
-      segments: Segment[];
-      /** When this stretch of agent work began: the prompt, or the end of the reply part before a compaction. */
-      since: number | undefined;
-      firstAt: number | undefined;
-      lastAt: number | undefined;
-      tokens: number;
-    };
-
-/** Bundles everything between user prompts into one assistant reply. */
-function toBlocks(items: TimelineItem[]): Block[] {
-  const blocks: Block[] = [];
-  // Each subagent shows as one row per reply, however many calls continue it.
-  let runs = new Map<string, { items: SubagentItem[]; index: number }>();
-  let since: number | undefined;
-  // When the agent went idle, and the segment index where that thinking belongs.
-  let idle: number | undefined;
-  let idleAt = 0;
-  for (const item of items) {
-    if (item.kind === "message" && item.role === "user") {
-      blocks.push({ kind: "user", message: item });
-      runs = new Map();
-      since = item.sentAt;
-      idle = idleAfter(idle, item);
-      idleAt = 0;
-      continue;
-    }
-    if (item.kind === "compaction") {
-      const previous = blocks.at(-1);
-      if (previous?.kind === "assistant") since = previous.lastAt ?? since;
-      blocks.push({ kind: "compaction", marker: item });
-      idle = undefined;
-      idleAt = 0;
-      continue;
-    }
-    let block = blocks.at(-1);
-    if (block?.kind !== "assistant") {
-      block = {
-        kind: "assistant",
-        id: item.id,
-        author: null,
-        segments: [],
-        since,
-        firstAt: undefined,
-        lastAt: undefined,
-        tokens: 0,
-      };
-      blocks.push(block);
-    }
-    const at = activityEnd(item);
-    if (at !== undefined) {
-      block.firstAt ??= at;
-      block.lastAt = Math.max(block.lastAt ?? at, at);
-    }
-    if (item.kind === "tool") {
-      const start = toolStart(item);
-      const gap = start !== undefined && idle !== undefined ? start - idle : 0;
-      // Thinking precedes any text the model wrote before this call.
-      if (gap >= THOUGHT_GRACE_MS)
-        block.segments.splice(idleAt, 0, {
-          kind: "thought",
-          id: `thought:${item.id}`,
-          ms: gap,
-        });
-      idle = idleAfter(idle, item);
-    }
-    const last = block.segments.at(-1);
-    // Calls now return at once and the worker's reply arrives later as a report; both join the subagent rows.
-    if (
-      item.kind === "subagent-report" ||
-      (item.kind === "tool" &&
-        ((item.name === "subagent" &&
-          (item.delegation || !item.subagent?.transcript.length)) ||
-          (item.name === "repo_work" && item.delegation)))
-    ) {
-      if (last?.kind === "subagents") last.items.push(item);
-      else
-        block.segments.push({ kind: "subagents", id: item.id, items: [item] });
-      if (item.kind === "subagent-report") idle = idleAfter(idle, item);
-      idleAt = block.segments.length;
-      continue;
-    }
-    if (item.kind === "message") {
-      block.author = item.author ?? block.author;
-      if (item.text.trim()) {
-        block.tokens += item.tokens ?? 0;
-        block.segments.push({
-          kind: item.progress ? "progress" : "text",
-          id: item.id,
-          text: item.text,
-        });
-      }
-    } else if (item.answers?.length) {
-      block.segments.push({ kind: "answers", id: item.id, item });
-    } else {
-      const kind =
-        item.name === "subagent" || item.name === "repo_work"
-          ? "subagents"
-          : "tools";
-      // Each repo_work call starts a fresh worker, so only subagents continue a run.
-      const runId =
-        item.name === "subagent"
-          ? (item.subagent?.id ??
-            (typeof item.args?.id === "string" ? item.args.id : undefined))
-          : undefined;
-      const earlier = runId ? runs.get(runId) : undefined;
-      if (earlier) {
-        // The latest call carries the whole transcript; keep the first task.
-        const first = earlier.items[earlier.index];
-        earlier.items[earlier.index] = {
-          ...item,
-          args: (first?.kind === "tool" && first.args) || item.args,
-        };
-        continue;
-      }
-      let segmentItems: SubagentItem[];
-      if (last?.kind === kind) {
-        last.items.push(item);
-        segmentItems = last.items;
-      } else if (kind === "subagents") {
-        segmentItems = [item];
-        block.segments.push({ kind, id: item.id, items: segmentItems });
-      } else {
-        segmentItems = [item];
-        block.segments.push({ kind, id: item.id, items: [item] });
-      }
-      if (runId)
-        runs.set(runId, {
-          items: segmentItems,
-          index: segmentItems.length - 1,
-        });
-    }
-    if (item.kind === "tool") idleAt = block.segments.length;
-  }
-  return blocks;
-}
-
-function lastUserSentAt(blocks: Block[]) {
-  const last = blocks.at(-1);
-  return last?.kind === "user" ? last.message.sentAt : undefined;
-}
-
 /** Live time since the agent last went idle, in the status line. */
-function ThinkingTime({ since }: { since: number }) {
+function ThinkingTime({
+  since,
+  idleSince,
+}: {
+  since: number;
+  idleSince?: number | undefined;
+}) {
   const now = useRunClock(true) ?? since;
   return (
     <span className="tabular-nums">
-      {formatDuration(Math.max(0, now - since))}
+      {formatDuration(Math.max(0, now - since))} elapsed
+      {idleSince !== undefined && now - idleSince >= 90_000
+        ? " · No new activity yet"
+        : ""}
     </span>
-  );
-}
-
-function authorLabel(
-  author: AssistantAuthor | null | undefined,
-  models: ModelSettings["models"] | undefined,
-) {
-  if (!author) return "ARMETIQ";
-  const name = models?.find(
-    ({ id, provider }) =>
-      id === author.model && (!author.provider || provider === author.provider),
-  )?.name;
-  return `${name ?? author.model} · ${formatEffort(author.effort ?? "unknown")}`;
-}
-
-const tokenFormat = new Intl.NumberFormat(undefined, { notation: "compact" });
-
-function CompactionDivider({ marker }: { marker: CompactionMarker }) {
-  return (
-    <div className="flex items-center gap-3 py-1 text-xs text-muted-foreground">
-      <span aria-hidden="true" className="h-px flex-1 bg-border" />
-      <span className="flex items-center gap-1.5">
-        <ListCollapse aria-hidden="true" className="size-3.5" />
-        Context compacted
-        {marker.tokensBefore !== null &&
-          ` · ${tokenFormat.format(marker.tokensBefore)} tokens summarized`}
-      </span>
-      <span aria-hidden="true" className="h-px flex-1 bg-border" />
-    </div>
-  );
-}
-
-function Answers({ item }: { item: ToolActivity }) {
-  return (
-    <dl
-      aria-label="Your answers"
-      className="space-y-1.5 border-l-2 border-primary/60 py-0.5 pl-3 text-sm"
-    >
-      {item.answers?.map(({ question, answer }, index) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: questions can repeat and this list never reorders
-        <div key={index}>
-          <dt className="text-xs text-muted-foreground wrap-anywhere">
-            {question}
-          </dt>
-          <dd className="font-medium wrap-anywhere">{answer}</dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
-
-function AssistantReply({
-  author,
-  segments,
-  liveText,
-  models,
-  stats,
-  running = false,
-  runningSince,
-  root,
-}: {
-  /** Workspace root, so changed files show relative paths. */
-  root?: string | undefined;
-  author: AssistantAuthor | null | undefined;
-  segments: Segment[];
-  liveText?: string | undefined;
-  models: ModelSettings["models"] | undefined;
-  stats?: Extract<Block, { kind: "assistant" }> | undefined;
-  /** This reply belongs to the run in progress. */
-  running?: boolean;
-  /** Start of a reply in progress that has no recorded activity yet. */
-  runningSince?: number | undefined;
-}) {
-  const start = stats?.since ?? stats?.firstAt ?? runningSince;
-  const toast = useToast();
-  const changes = useMemo(
-    () =>
-      replyChanges(
-        segments.flatMap((segment): ToolActivity[] =>
-          segment.kind === "tools"
-            ? segment.items
-            : segment.kind === "subagents"
-              ? segment.items.filter(
-                  (item): item is ToolActivity => item.kind === "tool",
-                )
-              : [],
-        ),
-        root,
-      ),
-    [segments, root],
-  );
-  return (
-    <article className="min-w-0 space-y-2 py-0.5">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-        <p className="text-[0.7rem] font-semibold wrap-anywhere text-primary">
-          {authorLabel(author, models)}
-        </p>
-        {(stats || running) && (
-          <MessageMeta
-            sentAt={stats?.firstAt}
-            tokens={stats?.tokens}
-            durationMs={
-              start !== undefined && stats?.lastAt !== undefined
-                ? stats.lastAt - start
-                : undefined
-            }
-            runningSince={running ? start : undefined}
-          />
-        )}
-      </div>
-      {segments.map((segment) =>
-        segment.kind === "text" ? (
-          <Markdown key={segment.id} text={segment.text} />
-        ) : segment.kind === "progress" ? (
-          <div
-            key={segment.id}
-            className="space-y-0.5 border-l-2 border-border py-0.5 pl-3"
-          >
-            <p className="text-xs font-medium text-muted-foreground">
-              Progress
-            </p>
-            <Markdown text={segment.text} />
-          </div>
-        ) : segment.kind === "thought" ? (
-          <p
-            key={segment.id}
-            className="text-xs text-muted-foreground tabular-nums"
-          >
-            Thought for {formatDuration(segment.ms)}
-          </p>
-        ) : segment.kind === "answers" ? (
-          <Answers key={segment.id} item={segment.item} />
-        ) : segment.kind === "subagents" ? (
-          <SubagentGroup key={segment.id} items={segment.items} />
-        ) : (
-          <ToolGroup key={segment.id} items={segment.items} />
-        ),
-      )}
-      {liveText && (
-        <div aria-live="off">
-          <Markdown text={liveText} />
-        </div>
-      )}
-      <ChangeSummary
-        files={changes}
-        className=""
-        onOpenFile={(path) => {
-          const error = openFileLink(path);
-          if (error)
-            toast.show({
-              id: `open-file:${path}`,
-              tone: "error",
-              message: error,
-            });
-        }}
-      />
-    </article>
-  );
-}
-
-function EmptyConversation({
-  title,
-  children,
-  action,
-  tour,
-  promptReady,
-}: {
-  title: string;
-  children: ReactNode;
-  action?: ReactNode;
-  tour?: ReactNode;
-  promptReady?: boolean;
-}) {
-  const actionSlot = useRef<HTMLDivElement>(null);
-  const guided = Boolean(tour);
-  const wasGuided = useRef(guided);
-  // Each tour step replaces the focused control, so hand focus to the next action.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refocus when the step changes or the prompt unlocks
-  useEffect(() => {
-    // Leaving the tour removes the focused button, so that transition also moves focus.
-    if (!guided && !wasGuided.current) return;
-    const next =
-      actionSlot.current?.querySelector("button") ??
-      document.getElementById("prompt");
-    next?.focus();
-    // The prompt stays disabled until Pi is ready, so retry when it unlocks.
-    wasGuided.current = guided || document.activeElement !== next;
-  }, [guided, title, promptReady]);
-  return (
-    <div className="grid min-h-full place-items-center px-5 py-10 text-center">
-      <div className="max-w-sm">
-        <img
-          src={logo}
-          alt=""
-          className="mx-auto mb-4 size-16 opacity-90 drop-shadow-[0_0_18px_oklch(0.82_0.13_200/0.25)]"
-        />
-        {tour}
-        <h2 className="text-lg font-semibold tracking-tight">{title}</h2>
-        <p className="mt-1.5 text-sm leading-6 text-muted-foreground">
-          {children}
-        </p>
-        {action && (
-          <div ref={actionSlot} className="mt-4 flex justify-center">
-            {action}
-          </div>
-        )}
-      </div>
-    </div>
   );
 }
 
@@ -422,11 +69,13 @@ export function ConversationTranscript({
   tour,
   mentionCheckouts,
   onOpenSession,
+  onDraft,
   onOpenFile,
   onEditSteer,
   onSendSteersNow,
 }: {
   state: ReturnType<typeof usePiWorkspace>["state"];
+  onDraft: (text: string, mode?: "replace" | "append") => void;
   onEditSteer: (id: string) => void;
   onSendSteersNow: () => void;
   liveText: string;
@@ -451,6 +100,23 @@ export function ConversationTranscript({
   const { operation, workspace, modelSettings, run } = state;
   const session = state.session?.setup ? null : state.session;
   const connecting = session?.connected && !session.ready;
+  const repoWorking =
+    workspace?.stackName &&
+    state.subagents.some(
+      ({ repo, status }) =>
+        repo && (status === "Running" || status === "Queued"),
+    );
+  const reportsPending =
+    workspace?.stackName && state.subagents.some(isStackReportPending);
+  const runningTool =
+    run &&
+    state.items
+      .slice(run.firstItem)
+      .filter(
+        (item): item is ToolActivity =>
+          item.kind === "tool" && item.status === "Running",
+      )
+      .at(-1);
   const activity = connecting
     ? "Connecting to Pi engine…"
     : !run
@@ -459,7 +125,19 @@ export function ConversationTranscript({
         ? "Stopping run…"
         : state.dialogs.length
           ? "Waiting for your answer"
-          : "Thinking…";
+          : repoWorking
+            ? "Repository tasks are still working…"
+            : reportsPending
+              ? "Waiting for repository reports…"
+              : runningTool
+                ? runningTool.name === "check"
+                  ? "Running a check…"
+                  : runningTool.name === "subagent"
+                    ? "Working with an agent…"
+                    : `Running ${runningTool.name}…`
+                : liveText
+                  ? "Writing a reply…"
+                  : "Thinking…";
   const active = modelSettings?.active;
   const liveAuthor =
     state.liveAuthor ??
@@ -471,6 +149,14 @@ export function ConversationTranscript({
         }
       : null);
   const blocks = useMemo(() => toBlocks(state.items), [state.items]);
+  const anchors = useMemo(() => readingKeys(blocks), [blocks]);
+  const lastBlock = blocks.at(-1);
+  const runningReply =
+    run &&
+    lastBlock?.kind === "assistant" &&
+    state.items.slice(run.firstItem).some(({ id }) => id === lastBlock.id)
+      ? anchors.at(-1)
+      : undefined;
   const thinkingSince = useMemo(
     () => state.items.reduce<number | undefined>(idleAfter, undefined),
     [state.items],
@@ -511,22 +197,141 @@ export function ConversationTranscript({
       openFile: onOpenFile,
     };
   }, [mentionSessions, skills, currentId, onOpenSession, onOpenFile, toast]);
+  const readingId = connecting ? null : (session?.id ?? null);
+  const durable = Boolean(
+    readingId && canPersistConversation(workspace, session),
+  );
+  const entries = useMemo(
+    () =>
+      blocks.map((block, index): TranscriptEntry => {
+        const id = anchors[index] ?? `${block.kind}:${index}`;
+        if (block.kind === "compaction")
+          return {
+            id,
+            index,
+            kind: block.kind,
+            text: "",
+          };
+        if (block.kind === "user")
+          return {
+            id,
+            index,
+            kind: block.kind,
+            text: block.message.text,
+          };
+        return {
+          id,
+          index,
+          kind: block.kind,
+          text: block.segments
+            .flatMap((segment) => {
+              if (segment.kind === "text" || segment.kind === "progress")
+                return [segment.text];
+              if (segment.kind === "answers")
+                return (
+                  segment.item.answers?.flatMap(({ question, answer }) => [
+                    question,
+                    answer,
+                  ]) ?? []
+                );
+              if (segment.kind === "subagents")
+                return segment.items.map((item) =>
+                  item.kind === "subagent-report"
+                    ? item.text
+                    : `${item.name} ${item.output ?? ""}`,
+                );
+              if (segment.kind === "tools")
+                return segment.items.map(
+                  (item) => `${item.name} ${item.output ?? ""}`,
+                );
+              return [];
+            })
+            .join("\n\n"),
+        };
+      }),
+    [blocks, anchors],
+  );
+  const ids = useMemo(() => entries.map(({ id }) => id), [entries]);
+  const replyIds = useMemo(
+    () =>
+      entries.filter(({ kind }) => kind === "assistant").map(({ id }) => id),
+    [entries],
+  );
   const {
     scroll,
     log,
     observeMessages,
     firstBlock,
+    reveal,
     showOlder,
     rememberPosition,
-  } = useTranscriptHistory(
-    connecting ? null : (session?.id ?? null),
-    blocks.length,
+    jumpLatest,
+    following,
+    unread,
+    currentAnchor,
+  } = useTranscriptHistory(readingId, durable, ids, replyIds);
+  const bookmarks = useBookmarks(readingId, durable);
+  const [showTimestamps, setShowTimestamps] = useState(
+    () => readConversationSetting("timestamps") === true,
   );
+  const [toolEpoch, setToolEpoch] = useState(0);
+  const [shownMessage, setShownMessage] = useState<{
+    session: string | null;
+    id: string;
+  }>();
+  const [draftOffer, setDraftOffer] = useState<{
+    session: string | null;
+    text: string;
+  }>();
+  const [selection, setSelection] = useState<{
+    text: string;
+    itemId: string;
+    sessionId: string | null;
+  }>();
+  const canDraft = Boolean(
+    session?.ready &&
+      session.connected &&
+      !operation &&
+      !state.providerAuth &&
+      !state.dialogs.length,
+  );
+
+  function stageDraft(text: string) {
+    if (state.draft.trim() && state.draft !== text) {
+      setDraftOffer({ session: readingId, text });
+    } else {
+      onDraft(text, "replace");
+    }
+  }
+
+  const captureSelection = useEffectEvent(() => {
+    const picked = window.getSelection();
+    const text = picked?.toString().trim();
+    const start = picked?.anchorNode;
+    const end = picked?.focusNode;
+    const message = (
+      start instanceof HTMLElement ? start : start?.parentElement
+    )?.closest<HTMLElement>("[data-message]");
+    setSelection(
+      text &&
+        message?.dataset.message &&
+        end &&
+        message.contains(end) &&
+        log.current?.contains(message)
+        ? { text, itemId: message.dataset.message, sessionId: readingId }
+        : undefined,
+    );
+  });
+  useEffect(() => {
+    document.addEventListener("selectionchange", captureSelection);
+    return () =>
+      document.removeEventListener("selectionchange", captureSelection);
+  }, []);
   return (
     <section
       ref={scroll}
       aria-label="Conversation transcript"
-      className="min-h-0 flex-1 overflow-y-auto focus-visible:-outline-offset-2"
+      className="min-h-0 flex-1 overflow-y-auto [overflow-anchor:none] focus-visible:-outline-offset-2"
       tabIndex={-1}
       onScroll={(event) => rememberPosition(event.currentTarget)}
     >
@@ -596,109 +401,285 @@ export function ConversationTranscript({
         )
       ) : (
         <ImageViewerProvider items={state.items} root={workspace?.root}>
-          <div
-            ref={observeMessages}
-            className="mx-auto max-w-3xl px-4 py-5 sm:px-6"
-          >
-            {!connecting && firstBlock > 0 && (
-              <div className="mb-4 flex justify-center">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => showOlder(true)}
+          <WorkerStatesProvider items={state.items}>
+            {readingId && (
+              <div
+                className="sticky top-0 z-10 mx-auto max-w-3xl px-4 sm:px-6"
+                data-transcript-controls
+              >
+                <TranscriptControls
+                  key={readingId}
+                  entries={entries}
+                  bookmarks={bookmarks.ids}
+                  reveal={(entry, focus) => {
+                    setShownMessage({ session: readingId, id: entry.id });
+                    reveal(entry.index, entry.id, true, focus);
+                  }}
+                  currentAnchor={currentAnchor}
+                  runningReply={runningReply}
+                  jumpLatest={jumpLatest}
+                  showTimestamps={showTimestamps}
+                  toggleTimestamps={() => {
+                    setShowTimestamps(!showTimestamps);
+                    writeConversationSetting("timestamps", !showTimestamps);
+                  }}
+                  collapseTools={() => setToolEpoch(toolEpoch + 1)}
                 >
-                  Show older messages
-                </Button>
+                  {!following && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      className="shrink-0"
+                      aria-label={`Jump to latest${unread.length > 0 ? `, ${unread.length} new` : ""}`}
+                      aria-keyshortcuts="Control+End"
+                      onClick={jumpLatest}
+                    >
+                      <ArrowDown aria-hidden="true" />
+                      <span className="hidden @md:inline">Jump to latest</span>
+                      {unread.length > 0 && (
+                        <>
+                          <span className="@md:hidden">{unread.length}</span>
+                          <span className="hidden @md:inline">
+                            · {unread.length} new
+                          </span>
+                        </>
+                      )}
+                    </Button>
+                  )}
+                </TranscriptControls>
+                {selection?.sessionId === readingId && canDraft && (
+                  <div className="flex flex-wrap gap-1 bg-background px-1 py-1">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        onDraft(
+                          selection.text
+                            .split("\n")
+                            .map((line) => `> ${line}`)
+                            .join("\n"),
+                          "append",
+                        );
+                        setSelection(undefined);
+                      }}
+                    >
+                      Quote selection
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        window.dispatchEvent(
+                          new CustomEvent("armetiq:todo-selection", {
+                            detail: selection,
+                          }),
+                        );
+                        setSelection(undefined);
+                      }}
+                    >
+                      Create to-do
+                    </Button>
+                  </div>
+                )}
+                {draftOffer?.session === readingId && (
+                  <div className="flex flex-wrap items-center gap-1 bg-background px-1 py-1 text-xs">
+                    <span>
+                      Replace your current draft text? Attachments stay.
+                    </span>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        onDraft(draftOffer.text, "replace");
+                        setDraftOffer(undefined);
+                      }}
+                    >
+                      Replace draft
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => setDraftOffer(undefined)}
+                    >
+                      Keep draft
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
             <div
-              ref={log}
-              role="log"
-              aria-label="Messages and tool activity"
-              className="space-y-3"
+              ref={observeMessages}
+              className="mx-auto max-w-3xl px-4 py-5 sm:px-6"
             >
-              {blocks
-                .slice(firstBlock)
-                .map((block, index) =>
-                  block.kind === "compaction" ? (
-                    <CompactionDivider
-                      key={`compaction:${block.marker.id}`}
-                      marker={block.marker}
-                    />
-                  ) : block.kind === "user" ? (
-                    <UserMessage
-                      key={`user:${block.message.id}`}
-                      message={block.message}
-                      mentions={mentions}
-                    />
-                  ) : (
-                    <AssistantReply
-                      key={`reply:${block.id}`}
-                      author={
-                        block.author ??
-                        (run &&
-                        firstBlock + index === blocks.length - 1 &&
-                        state.items
-                          .slice(run.firstItem)
-                          .some(({ id }) => id === block.id)
-                          ? liveAuthor
-                          : null)
+              {!connecting && firstBlock > 0 && (
+                <div className="mb-4 flex justify-center">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => showOlder(true)}
+                  >
+                    Show older messages
+                  </Button>
+                </div>
+              )}
+              <div
+                ref={log}
+                role="log"
+                aria-label="Messages and tool activity"
+                className="space-y-3"
+              >
+                {blocks.slice(firstBlock).map((block, index) => {
+                  const entry = entries[firstBlock + index];
+                  if (!entry) return null;
+                  const replyText =
+                    block.kind === "assistant"
+                      ? block.segments
+                          .flatMap((segment) =>
+                            segment.kind === "text" ? [segment.text] : [],
+                          )
+                          .join("\n\n")
+                      : entry.text;
+                  const last = firstBlock + index === blocks.length - 1;
+                  const running = Boolean(
+                    run &&
+                      last &&
+                      block.kind === "assistant" &&
+                      state.items
+                        .slice(run.firstItem)
+                        .some(({ id }) => id === block.id),
+                  );
+                  return (
+                    <TranscriptMessage
+                      key={entry.id}
+                      id={entry.id}
+                      kind={entry.kind}
+                      showTimestamps={showTimestamps}
+                      text={replyText}
+                      searchTarget={
+                        shownMessage?.session === readingId &&
+                        shownMessage.id === entry.id
                       }
-                      segments={block.segments}
-                      stats={block}
-                      running={Boolean(
-                        run &&
-                          firstBlock + index === blocks.length - 1 &&
-                          state.items
-                            .slice(run.firstItem)
-                            .some(({ id }) => id === block.id),
+                      bookmarked={bookmarks.ids.includes(entry.id)}
+                      toggleBookmark={() => bookmarks.toggle(entry.id)}
+                      onDraft={canDraft ? stageDraft : undefined}
+                      running={running}
+                    >
+                      {unread[0] === entry.id && (
+                        <p className="my-2 border-b border-primary pb-1 text-xs text-primary">
+                          New replies
+                        </p>
                       )}
-                      liveText={
-                        firstBlock + index === blocks.length - 1
-                          ? liveText
-                          : undefined
-                      }
+                      {block.kind === "compaction" ? (
+                        <CompactionDivider
+                          key={`compaction:${block.marker.id}`}
+                          marker={block.marker}
+                        />
+                      ) : block.kind === "user" ? (
+                        <UserMessage
+                          key={`user:${block.message.id}`}
+                          message={block.message}
+                          mentions={mentions}
+                        />
+                      ) : (
+                        <AssistantReply
+                          key={`reply:${block.id}`}
+                          author={block.author ?? (running ? liveAuthor : null)}
+                          segments={block.segments}
+                          stats={block}
+                          running={running}
+                          liveText={last ? liveText : undefined}
+                          models={modelSettings?.models}
+                          root={workspace?.root}
+                          toolEpoch={toolEpoch}
+                        />
+                      )}
+                    </TranscriptMessage>
+                  );
+                })}
+                {(liveText || (run && liveAuthor)) &&
+                  blocks.at(-1)?.kind !== "assistant" && (
+                    <AssistantReply
+                      author={liveAuthor}
+                      segments={[]}
+                      liveText={liveText}
+                      running={Boolean(run)}
+                      runningSince={lastUserSentAt(blocks)}
                       models={modelSettings?.models}
-                      root={workspace?.root}
                     />
-                  ),
-                )}
-              {(liveText || (run && liveAuthor)) &&
-                blocks.at(-1)?.kind !== "assistant" && (
-                  <AssistantReply
-                    author={liveAuthor}
-                    segments={[]}
-                    liveText={liveText}
+                  )}
+                {session?.resumed && !connecting && workspace && (
+                  <SessionResume
+                    key={session.id}
                     running={Boolean(run)}
-                    runningSince={lastUserSentAt(blocks)}
-                    models={modelSettings?.models}
+                    latestInView={following}
+                    items={state.items}
+                    workers={state.subagents}
+                    checkout={workspace.root}
+                    onDraft={
+                      state.providerAuth ||
+                      !session.ready ||
+                      !session.connected ||
+                      operation
+                        ? undefined
+                        : onDraft
+                    }
+                    onJump={(id) => {
+                      for (const [index, block] of blocks.entries()) {
+                        if (block.kind !== "assistant") continue;
+                        const target = block.segments.find(
+                          (segment) =>
+                            segment.id === id ||
+                            (segment.kind === "subagents" &&
+                              segment.items.some((item) => item.id === id)),
+                        );
+                        if (target) {
+                          reveal(index, target.id);
+                          return;
+                        }
+                      }
+                    }}
                   />
                 )}
-              <PendingSteers
-                state={state}
-                mentions={mentions}
-                onEdit={onEditSteer}
-                onSendNow={onSendSteersNow}
-              />
-            </div>
-            <p
-              role="status"
-              className="flex items-center gap-2 text-xs text-muted-foreground not-empty:mt-3"
-            >
-              {activity === "Thinking…" && (
-                <span
-                  aria-hidden="true"
-                  className="size-1.5 rounded-full bg-primary motion-safe:animate-pulse"
+                <PendingSteers
+                  state={state}
+                  mentions={mentions}
+                  onEdit={onEditSteer}
+                  onSendNow={onSendSteersNow}
                 />
+              </div>
+              {activity && (
+                <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  <p role="status" className="flex items-center gap-2">
+                    {activity === "Thinking…" && (
+                      <span
+                        aria-hidden="true"
+                        className="size-1.5 rounded-full bg-primary motion-safe:animate-pulse"
+                      />
+                    )}
+                    {activity}
+                  </p>
+                  {run &&
+                    (lastUserSentAt(blocks) ?? state.lastUserMessageAt) > 0 && (
+                      <ThinkingTime
+                        since={
+                          lastUserSentAt(blocks) ?? state.lastUserMessageAt
+                        }
+                        idleSince={
+                          activity === "Thinking…" ? thinkingSince : undefined
+                        }
+                      />
+                    )}
+                </div>
               )}
-              {activity}
-              {activity === "Thinking…" &&
-                thinkingSince !== undefined &&
-                Number.isFinite(thinkingSince) && (
-                  <ThinkingTime since={thinkingSince} />
-                )}
-            </p>
-          </div>
+            </div>
+          </WorkerStatesProvider>
         </ImageViewerProvider>
       )}
     </section>

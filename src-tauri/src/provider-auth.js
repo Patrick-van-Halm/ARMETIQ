@@ -67,8 +67,24 @@ function createOverlay(exe, fallback) {
     return credential;
   }
 
+  function serializeWrite(provider, run) {
+    const operation = (writes.get(provider) ?? Promise.resolve()).then(run);
+    const tail = operation.catch(() => {});
+    writes.set(provider, tail);
+    void tail.then(() => { if (writes.get(provider) === tail) writes.delete(provider); });
+    return operation;
+  }
+
   return {
     checkVault: listVault,
+    async origin(provider, managed) {
+      if (managed.some((entry) => entry.providerId === provider)) return "managed";
+      if ((await fallback.list().catch(() => [])).some((entry) => entry.providerId === provider)) return "pi";
+      return "external";
+    },
+    removeManaged(provider) {
+      return serializeWrite(provider, () => callVault(exe, { op: "remove", provider }));
+    },
     async read(provider, options) {
       options?.signal?.throwIfAborted();
       const entries = await listVault().catch(() => []);
@@ -87,7 +103,7 @@ function createOverlay(exe, fallback) {
       return [...new Map([...legacy, ...secured].map((entry) => [entry.providerId, entry])).values()];
     },
     async modify(provider, update, options) {
-      const operation = (writes.get(provider) ?? Promise.resolve()).then(async () => {
+      return serializeWrite(provider, async () => {
         const signal = options?.signal;
         signal?.throwIfAborted();
         const current = (await readVault(provider)) ?? (await fallback.read(provider, options));
@@ -99,10 +115,6 @@ function createOverlay(exe, fallback) {
           await callVault(exe, { op: "write", provider, credential }) !== null) throw new VaultError();
         return credential;
       });
-      const tail = operation.catch(() => {});
-      writes.set(provider, tail);
-      void tail.then(() => { if (writes.get(provider) === tail) writes.delete(provider); });
-      return operation;
     },
     async delete() {
       throw new Error("The ARMETIQ credential vault does not support removing credentials.");
@@ -182,19 +194,46 @@ export default function (pi) {
 
   pi.registerCommand("armetiq-providers", {
     description: "List model providers for ARMETIQ settings",
-    handler: async (_args, ctx) => {
+    handler: async (args, ctx) => {
+      const respond = (value) => ctx.ui.notify(`armetiq-providers:${JSON.stringify(value)}`);
       const runtime = ctx.modelRegistry?.runtime;
+      const [action, id] = (args ?? "").trim().split(/\s+/);
+      if (action === "mcp-status") {
+        // Observe the active checkout only; this does not launch a server or call a tool.
+        const tools = pi.getAllTools();
+        return respond(pi.getMcpServers().map(({ name, config }) => ({
+          name,
+          enabled: config.enabled !== false,
+          tools: tools.filter((tool) => tool.name.startsWith(`mcp__${name.replaceAll("-", "_")}__`)).length,
+        })));
+      }
+      if (action === "refresh" || action === "disconnect") {
+        try {
+          if (action === "disconnect") {
+            if (!hasOverlay(runtime)) return respond({ error: bridgeUnavailable });
+            if (!id || !(await installed.store.checkVault()).some((entry) => entry.providerId === id)) {
+              return respond({ error: "No ARMETIQ-managed credential was found for this provider." });
+            }
+            await installed.store.removeManaged(id);
+          }
+          await runtime.refresh({ allowNetwork: false });
+          return respond({ ok: true });
+        } catch {
+          return respond({ error: action === "refresh" ? "Could not refresh available models." : "Could not finish disconnecting the provider. Refresh models to check its current state." });
+        }
+      }
       const connected = new Set(runtime.getAvailableSnapshot().map((model) => model.provider));
       const canLogin = hasOverlay(runtime);
-      const providers = runtime.getProviders()
-        .map((provider) => ({
+      const managed = canLogin ? await installed.store.checkVault().catch(() => []) : [];
+      const providers = await Promise.all(runtime.getProviders()
+        .filter((provider) => connected.has(provider.id) || managed.some((entry) => entry.providerId === provider.id))
+        .map(async (provider) => ({
           id: provider.id,
           name: provider.name,
           canConnect: canLogin && loginMethods(provider).length > 0,
-        }))
-        .filter((provider) => connected.has(provider.id))
-        .sort((a, b) => a.name.localeCompare(b.name));
-      ctx.ui.notify(`armetiq-providers:${JSON.stringify(providers)}`);
+          origin: canLogin ? await installed.store.origin(provider.id, managed) : "external",
+        })));
+      respond(providers.sort((a, b) => a.name.localeCompare(b.name)));
     },
   });
 

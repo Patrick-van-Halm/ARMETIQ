@@ -9,15 +9,26 @@ import {
   streamText,
 } from "./pi-events";
 import { readHistory } from "./pi-session-history";
-import { interruptTool, updateToolActivity } from "./pi-tool-activity";
+import {
+  findToolActivity,
+  interruptTool,
+  updateToolActivity,
+} from "./pi-tool-activity";
 import {
   type ProviderAuthStep,
   recoverPrompt,
   type SessionView,
 } from "./pi-workspace-state";
+import {
+  applyStackCheckpoint,
+  applyStackReport,
+  applyStackToolResult,
+  restoreStackExecution,
+} from "./stack-execution";
 import { applyRecall, combineSteers, steerParts } from "./steer-recall";
 import {
   applySubagentNotice,
+  interruptWorkers,
   readSubagentReport,
   subagentNotice,
 } from "./subagent-events";
@@ -42,7 +53,10 @@ function finishRun(state: SessionView): SessionView {
     stopping: false,
     replyError: null,
     dialogs: [],
-    subagents: state.subagents.filter(({ status }) => status === "Running"),
+    subagents: state.subagents.filter(
+      ({ repo, status }) =>
+        repo || status === "Running" || status === "Waiting",
+    ),
   };
 }
 
@@ -142,6 +156,9 @@ export function applyEvent(
         ? state.session
         : { ...state.session, ready: true },
       items,
+      subagents: messages
+        ? restoreStackExecution(messages, items, state.subagents)
+        : state.subagents,
       run:
         event.busy === true && !state.run
           ? { prompt: "", firstItem: items.length }
@@ -163,17 +180,32 @@ export function applyEvent(
       : { ...state, sessionTokens, contextTokens };
   }
   if (event.type === "host_engine_restarted" && state.session?.connected) {
-    return { ...state, modelSettings: null, modelSettingsError: null };
+    return {
+      ...state,
+      modelSettings: null,
+      modelSettingsError: null,
+      subagents: interruptWorkers(state.subagents),
+    };
   }
   if (event.type === "host_error" || event.type === "host_exit") {
     if (!state.session?.connected) return state;
     const recovered = recoverPrompt(state);
+    const finished = finishRun(state);
     return {
-      ...finishRun(state),
+      ...finished,
+      subagents: interruptWorkers(finished.subagents),
       historyParts: null,
       sessionTokens: null,
       contextTokens: null,
-      session: { ...state.session, connected: false },
+      session: {
+        ...state.session,
+        connected: false,
+        idleDisconnect:
+          !state.run &&
+          !state.stopping &&
+          !state.providerAuth &&
+          !state.dialogs.length,
+      },
       steeringId: null,
       steered: [],
       recall: null,
@@ -332,8 +364,18 @@ export function applyEvent(
       : event.type === "message_end" && record(event.message)?.role === "custom"
         ? readSubagentReport(event.message)
         : undefined;
-  if (report && state.session?.connected)
-    return { ...state, items: [...state.items, report] };
+  if (report && state.session?.connected) {
+    if (state.items.some(({ id }) => id === report.id)) return state;
+    return {
+      ...state,
+      items: [...state.items, report],
+      subagents: applyStackReport(state.subagents, report),
+    };
+  }
+  if (event.type === "entry_appended" && state.session?.connected) {
+    const subagents = applyStackCheckpoint(state.subagents, event.entry, false);
+    if (subagents !== state.subagents) return { ...state, subagents };
+  }
   if (!state.run) return state;
   const settings = state.modelSettings;
   const fallbackAuthor =
@@ -419,7 +461,19 @@ export function applyEvent(
     case "tool_execution_update":
     case "tool_execution_end": {
       const items = updateToolActivity(state.items, event, Date.now());
-      return items === state.items ? state : { ...state, items };
+      if (items === state.items) return state;
+      const item =
+        event.type === "tool_execution_end" &&
+        typeof event.toolCallId === "string"
+          ? findToolActivity(items, event.toolCallId)
+          : undefined;
+      return {
+        ...state,
+        items,
+        subagents: item
+          ? applyStackToolResult(state.subagents, item)
+          : state.subagents,
+      };
     }
     case "response":
       if (event.success === false) {

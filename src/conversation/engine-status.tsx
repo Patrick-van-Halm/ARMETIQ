@@ -1,5 +1,5 @@
 import { cn } from "cn";
-import { RevealLabel } from "../components/ui/reveal-label";
+import { HoverCard } from "../components/ui/hover-card";
 import type { Model } from "../engine/pi-workspace-state";
 
 function engineStatus({ listener, operation, session }: Model) {
@@ -19,7 +19,7 @@ function engineStatus({ listener, operation, session }: Model) {
   return { label: "No Pi engine session", tone: "bg-muted-foreground" };
 }
 
-/** Engine connection light; its label slides out on hover. */
+/** Engine connection light; its label shows on hover. */
 export function EngineStatus({
   state,
   className,
@@ -29,21 +29,14 @@ export function EngineStatus({
 }) {
   const { label, tone } = engineStatus(state);
   return (
-    <p
-      role="status"
-      className={cn(
-        "group/reveal flex size-5 items-center justify-center",
-        className,
-      )}
-    >
-      <span className="sr-only">{label}</span>
-      <RevealLabel className="-right-1 pr-7 font-normal text-muted-foreground">
-        {label}
-      </RevealLabel>
-      <span
-        aria-hidden="true"
-        className={`relative size-2 rounded-full ${tone}`}
-      />
-    </p>
+    <HoverCard content={label} side="top" align="end">
+      <p
+        role="status"
+        className={cn("flex size-5 items-center justify-center", className)}
+      >
+        <span className="sr-only">{label}</span>
+        <span aria-hidden="true" className={`size-2 rounded-full ${tone}`} />
+      </p>
+    </HoverCard>
   );
 }

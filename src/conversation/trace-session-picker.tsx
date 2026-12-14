@@ -9,12 +9,12 @@ import {
   CommandItem,
   CommandList,
 } from "../components/ui/command";
+import { HoverCard } from "../components/ui/hover-card";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "../components/ui/popover";
-import { RevealLabel } from "../components/ui/reveal-label";
 import { ago, type SessionTrace } from "./trace-runs";
 
 const allValue = "__all__";
@@ -147,19 +147,19 @@ export function TraceSessionPicker({
         </PopoverContent>
       </Popover>
       {selected && (
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label="Show all sessions"
-          className="group/reveal relative hover:z-10 focus-visible:z-10"
-          onClick={() => {
-            onSelect("");
-            document.getElementById(id)?.focus();
-          }}
-        >
-          <RevealLabel className="pr-9">Show all sessions</RevealLabel>
-          <X aria-hidden="true" className="relative" />
-        </Button>
+        <HoverCard content="Show all sessions" side="top" align="end">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Show all sessions"
+            onClick={() => {
+              onSelect("");
+              document.getElementById(id)?.focus();
+            }}
+          >
+            <X aria-hidden="true" />
+          </Button>
+        </HoverCard>
       )}
     </div>
   );

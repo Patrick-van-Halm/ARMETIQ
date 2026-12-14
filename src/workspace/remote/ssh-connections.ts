@@ -56,6 +56,14 @@ export function connections(): SshConnection[] {
   }
 }
 
+export function removeConnection(entry: SshConnection) {
+  const next = connections().filter(
+    (item) => connectionId(item) !== connectionId(entry),
+  );
+  desktopPreferences.write(cacheKey, JSON.stringify(next));
+  return next;
+}
+
 export function saveConnection(entry: SshConnection) {
   const next = [
     entry,

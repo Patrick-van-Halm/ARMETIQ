@@ -11,12 +11,18 @@ export function McpAddServer({
   busy,
   onAdd,
   onCancel,
+  current,
 }: {
   busy: boolean;
   onAdd: (name: string, server: McpServer) => Promise<string | null>;
   onCancel: () => void;
+  current?: { name: string; server: Record<string, unknown> } | undefined;
 }) {
-  const [local, setLocal] = useState(false);
+  const initialCommand =
+    typeof current?.server.command === "string" ? current.server.command : "";
+  const initialUrl =
+    typeof current?.server.url === "string" ? current.server.url : "";
+  const [local, setLocal] = useState(Boolean(initialCommand));
   const [error, setError] = useState<string | null>(null);
   const first = useRef<HTMLInputElement>(null);
   const fieldId = useId();
@@ -25,7 +31,7 @@ export function McpAddServer({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
-    const name = String(fields.get("name") ?? "").trim();
+    const name = current?.name ?? String(fields.get("name") ?? "").trim();
     const address = String(fields.get("address") ?? "").trim();
     if (!/^[A-Za-z0-9_-]+$/.test(name)) {
       setError(
@@ -65,7 +71,7 @@ export function McpAddServer({
   return (
     <form
       id="mcp-add-server"
-      aria-label="Add MCP server"
+      aria-label={current ? `Edit ${current.name}` : "Add MCP server"}
       className="rounded-lg border border-border bg-card p-4"
       onSubmit={(event) => void submit(event)}
     >
@@ -77,6 +83,8 @@ export function McpAddServer({
               id={`${fieldId}-name`}
               name="name"
               ref={first}
+              defaultValue={current?.name}
+              readOnly={Boolean(current)}
               placeholder="project-tools"
               autoComplete="off"
               required
@@ -87,6 +95,7 @@ export function McpAddServer({
             <OptionSelect
               id={`${fieldId}-kind`}
               value={local ? "local" : "http"}
+              disabled={Boolean(current)}
               options={[
                 { value: "http", label: "HTTP endpoint" },
                 { value: "local", label: "Local command (stdio)" },
@@ -106,6 +115,7 @@ export function McpAddServer({
             id={`${fieldId}-address`}
             key={String(local)}
             name="address"
+            defaultValue={local ? initialCommand : initialUrl}
             type={local ? "text" : "url"}
             placeholder={
               local ? "Executable name or path" : "https://example.com/mcp"
@@ -120,6 +130,13 @@ export function McpAddServer({
             <Textarea
               id={`${fieldId}-args`}
               name="args"
+              defaultValue={
+                Array.isArray(current?.server.args)
+                  ? current.server.args
+                      .filter((item) => typeof item === "string")
+                      .join("\n")
+                  : ""
+              }
               rows={3}
               placeholder="One argument per line; no shell quoting"
               spellCheck={false}
@@ -133,7 +150,9 @@ export function McpAddServer({
         </p>
         {error && <InlineError message={error} />}
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="submit">{busy ? "Adding…" : "Add and enable"}</Button>
+          <Button type="submit">
+            {busy ? "Saving…" : current ? "Save changes" : "Add and enable"}
+          </Button>
           <Button type="button" variant="ghost" onClick={onCancel}>
             Cancel
           </Button>

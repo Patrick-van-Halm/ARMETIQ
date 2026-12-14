@@ -2,18 +2,21 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
+  type RefObject,
   type SyntheticEvent,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
 } from "react";
 import { HoverCard } from "@/components/ui/hover-card";
+import type { FilePosition, LineRange } from "./file-position";
 import { highlightCode } from "./highlight";
+
+export type EditorJump = { from: number; to: number; line: number };
 
 // Matches the `leading-5` line height of the code view.
 const LINE_PX = 20;
-
-export type LineRange = { anchor: number; start: number; end: number };
 
 /** The 1-based lines covered by `[from, to)` of `text`. */
 function linesOf(text: string, from: number, to: number) {
@@ -66,20 +69,48 @@ type Drag = {
 export function CodeEditor({
   path,
   text,
-  canMention,
+  selectable,
   selection,
   onSelect,
   onEdit,
   onSave,
+  scroller,
+  position,
+  onPosition,
+  jump,
 }: {
   path: string;
   text: string;
-  canMention: boolean;
+  selectable: boolean;
   selection: LineRange | undefined;
   onSelect: (range: LineRange | undefined) => void;
   onEdit?: ((text: string) => void) | undefined;
   onSave: () => void;
+  scroller: RefObject<HTMLDivElement | null>;
+  position: FilePosition;
+  onPosition: (position: FilePosition) => void;
+  jump: EditorJump | undefined;
 }) {
+  const input = useRef<HTMLTextAreaElement>(null);
+  const initial = useRef(position);
+  const applied = useRef<EditorJump>(undefined);
+  useLayoutEffect(() => {
+    const { top = 0, left = 0, from = 0, to = from } = initial.current;
+    input.current?.setSelectionRange(from, to);
+    scroller.current?.scrollTo(left, top);
+  }, [scroller]);
+  useLayoutEffect(() => {
+    const view = scroller.current;
+    if (!jump || !view || jump === applied.current) return;
+    applied.current = jump;
+    input.current?.setSelectionRange(jump.from, jump.to);
+    const top = (jump.line - 1) * LINE_PX;
+    view.scrollTo(
+      view.scrollLeft,
+      Math.max(0, top - Math.floor(view.clientHeight / 3)),
+    );
+  }, [jump, scroller]);
+
   const code = useMemo(() => highlightCode(path, text), [path, text]);
   const lineCount = text.split("\n").length;
   // After Escape, Tab moves focus out of the editor instead of indenting.
@@ -170,8 +201,18 @@ export function CodeEditor({
   };
   const pickEdited = (event: SyntheticEvent<HTMLTextAreaElement>) => {
     const { value, selectionStart, selectionEnd } = event.currentTarget;
-    if (selectionStart !== selectionEnd)
-      onSelect(linesOf(value, selectionStart, selectionEnd));
+    onPosition({ from: selectionStart, to: selectionEnd });
+    if (
+      applied.current?.from === selectionStart &&
+      applied.current.to === selectionEnd
+    )
+      return;
+    if (selectable)
+      onSelect(
+        selectionStart === selectionEnd
+          ? undefined
+          : linesOf(value, selectionStart, selectionEnd),
+      );
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     const modified = event.ctrlKey || event.metaKey || event.altKey;
@@ -195,7 +236,7 @@ export function CodeEditor({
     <div className="relative flex min-h-full min-w-max font-mono text-xs leading-5">
       <HoverCard
         content={
-          canMention
+          selectable
             ? "Click a line number to select it. Drag or Shift+click to select a range."
             : undefined
         }
@@ -203,11 +244,11 @@ export function CodeEditor({
       >
         <pre
           aria-hidden="true"
-          className={`sticky left-0 z-10 shrink-0 border-r border-border bg-background px-2 text-right text-muted-foreground select-none ${canMention ? "cursor-pointer hover:text-foreground" : ""}`}
-          onPointerDown={canMention ? startPick : undefined}
-          onPointerMove={canMention ? movePick : undefined}
-          onPointerUp={canMention ? endPick : undefined}
-          onPointerCancel={canMention ? stopDrag : undefined}
+          className={`sticky left-0 z-10 shrink-0 border-r border-border bg-background px-2 text-right text-muted-foreground select-none ${selectable ? "cursor-pointer hover:text-foreground" : ""}`}
+          onPointerDown={selectable ? startPick : undefined}
+          onPointerMove={selectable ? movePick : undefined}
+          onPointerUp={selectable ? endPick : undefined}
+          onPointerCancel={selectable ? stopDrag : undefined}
         >
           {Array.from({ length: lineCount }, (_, index) => index + 1).join(
             "\n",
@@ -224,6 +265,7 @@ export function CodeEditor({
             side="top"
           >
             <textarea
+              ref={input}
               aria-label={`Edit ${path}`}
               aria-keyshortcuts="Control+S Meta+S"
               value={text}
@@ -233,9 +275,15 @@ export function CodeEditor({
               autoComplete="off"
               autoCorrect="off"
               className="absolute inset-0 resize-none overflow-hidden bg-transparent px-3 font-mono text-xs leading-5 whitespace-pre text-transparent caret-foreground outline-none selection:bg-primary/30"
-              onChange={(event) => onEdit(event.currentTarget.value)}
+              onChange={(event) => {
+                onPosition({
+                  from: event.currentTarget.selectionStart,
+                  to: event.currentTarget.selectionEnd,
+                });
+                onEdit(event.currentTarget.value);
+              }}
               onKeyDown={onKeyDown}
-              onMouseUp={canMention ? pickEdited : undefined}
+              onSelect={pickEdited}
               onScroll={(event) => {
                 // The textarea is sized to its text; keep it aligned with the colors.
                 event.currentTarget.scrollTop = 0;
@@ -246,7 +294,7 @@ export function CodeEditor({
         </div>
       ) : (
         // aislop-ignore-next-line jsx-a11y/no-noninteractive-element-interactions -- reads the lines of a mouse text selection; Mention still covers the whole file
-        <pre className="px-3" onMouseUp={canMention ? pickText : undefined}>
+        <pre className="px-3" onMouseUp={selectable ? pickText : undefined}>
           {code}
         </pre>
       )}

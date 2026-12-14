@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import { SymbolLookupError } from "./code-navigation.js";
+import { checkWorkspacePath, excludedWorkspaceGlobs, SymbolLookupError, workspacePathProblem } from "./code-navigation.js";
 import { inside } from "./lsp-roots.js";
 import { programFinder } from "./program-finder.js";
 
@@ -24,7 +24,9 @@ export function structuralSearch({ program, cwd, pattern, language, path = ".", 
   if (!program) throw new SymbolLookupError(astGrepSetup);
   const target = resolve(cwd, path.replace(/^@/, ""));
   if (!inside(cwd, target)) throw new SymbolLookupError("Pass a path inside the workspace.");
-  const args = ["run", "--pattern", pattern, ...(language ? ["--lang", language] : []), "--json=stream", "--", target];
+  checkWorkspacePath(target);
+  const excludes = excludedWorkspaceGlobs(cwd).map((glob) => `--globs=${glob}`);
+  const args = ["run", "--pattern", pattern, ...(language ? ["--lang", language] : []), ...excludes, "--json=stream", "--", target];
   return new Promise((done, fail) => {
     execFile(program, args, { cwd, signal, timeout: 30_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
       // ast-grep exits 1 when nothing matches.
@@ -34,7 +36,8 @@ export function structuralSearch({ program, cwd, pattern, language, path = ".", 
       }
       const matches = stdout.split("\n").filter(Boolean).flatMap((line) => {
         try {
-          return [JSON.parse(line)];
+          const match = JSON.parse(line);
+          return workspacePathProblem(resolve(cwd, match.file)) ? [] : [match];
         } catch {
           return [];
         }

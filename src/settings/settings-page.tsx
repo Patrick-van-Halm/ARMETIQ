@@ -1,216 +1,62 @@
-import { LoaderCircle, Plug } from "lucide-react";
-import { useEffect, useId, useState } from "react";
-import { OptionSelect } from "@/components/option-select";
-import { ExtendingText } from "@/components/ui/extending-text";
-import { Label } from "@/components/ui/label";
+import { invoke } from "@tauri-apps/api/core";
+import { LoaderCircle, Plug, RefreshCw } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Button } from "../components/ui/button";
-import { Checkbox } from "../components/ui/checkbox";
 import { InlineError } from "../components/ui/inline-error";
+import { errorText } from "../engine/pi-events";
 import {
   canChangeSession,
   canConnectProvider,
   canUseSession,
-  effortOrder,
-  formatEffort,
-  type ModelSettings,
   type ProviderEntry,
 } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
 import { refreshProviderUsage } from "../models/provider-usage";
-import { useAutoContinueSetting } from "./auto-continue-setting";
 import { ModelContextSettings } from "./model-context-settings";
 import {
-  type ProviderDefault,
   readProviderDefaults,
   writeProviderDefault,
 } from "./provider-defaults";
-import { ProviderUsageSection } from "./provider-usage-section";
-import { SpeedControl } from "./speed-control";
+import { ProviderRow } from "./provider-row";
 import { SubagentSettings } from "./subagent-settings";
 
 type Pi = ReturnType<typeof usePiWorkspace>;
-
-const fieldLabelClass = "mb-1 text-xs font-normal text-muted-foreground";
-
-const expiryFormat = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-});
-
-function SignInExpiry({ at }: { at: string }) {
-  // Settings reloads the provider list when it opens, so the time when the row appears is enough.
-  const [now] = useState(Date.now);
-  const date = new Date(at);
-  if (Number.isNaN(date.getTime())) return null;
-  const when = expiryFormat.format(date);
-  return date.getTime() > now ? (
-    <p className="mt-0.5 text-xs text-muted-foreground">
-      Sign-in expires {when}
-    </p>
-  ) : (
-    <p className="mt-0.5 text-xs text-destructive">
-      Sign-in expired {when}. Reconnect to keep using it.
-    </p>
-  );
-}
-
-function AutoContinueField({ id }: { id: string }) {
-  const [enabled, setEnabled] = useAutoContinueSetting();
-  return (
-    <div className="mt-3 flex items-start gap-2">
-      <Checkbox
-        id={id}
-        className="mt-0.5"
-        checked={enabled}
-        onCheckedChange={(checked) => setEnabled(checked === true)}
-      />
-      <div className="min-w-0">
-        <Label htmlFor={id} className="text-sm font-normal">
-          Auto continue when limit is reached
-        </Label>
-        <p className="text-xs text-muted-foreground">
-          Continues the conversation automatically once the usage limit resets.
-        </p>
-      </div>
-    </div>
-  );
-}
-
-function ProviderRow({
-  id,
-  entry,
-  models,
-  saved,
-  canConnect,
-  onConnect,
-  onChange,
-}: {
-  id: string;
-  entry: ProviderEntry | undefined;
-  models: ModelSettings["models"];
-  saved: ProviderDefault;
-  canConnect: boolean;
-  onConnect: () => void;
-  onChange: (value: ProviderDefault) => void;
-}) {
-  const name = entry?.name ?? id;
-  const fieldId = useId();
-  const selected = models.find((model) => model.id === saved.model);
-  const efforts = selected
-    ? selected.efforts
-    : effortOrder.filter((level) =>
-        models.some((model) => model.efforts.includes(level)),
-      );
-  // With Automatic, offer any speed this provider has; a new session applies it only where supported.
-  const speeds = selected
-    ? selected.speeds
-    : ["fast", "ultrafast"].filter((speed) =>
-        models.some((model) => model.speeds.includes(speed)),
-      );
-  return (
-    <li className="p-4">
-      <div className="flex min-w-0 items-center justify-between gap-3">
-        <div className="min-w-0">
-          <h3 className="text-sm font-medium">
-            <ExtendingText>{name}</ExtendingText>
-          </h3>
-          {entry?.loginExpiresAt && <SignInExpiry at={entry.loginExpiresAt} />}
-        </div>
-        {entry?.canConnect && (
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!canConnect}
-            aria-label={`Reconnect ${name}`}
-            onClick={onConnect}
-          >
-            Reconnect
-          </Button>
-        )}
-      </div>
-      <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_8rem]">
-        <div className="min-w-0">
-          <Label htmlFor={`${fieldId}-model`} className={fieldLabelClass}>
-            Default model
-          </Label>
-          <OptionSelect
-            id={`${fieldId}-model`}
-            value={selected?.id ?? ""}
-            options={[
-              { value: "", label: "Automatic" },
-              ...models.map((model) => ({
-                value: model.id,
-                label: model.name,
-              })),
-            ]}
-            onValueChange={(value) => {
-              const model = models.find((item) => item.id === value);
-              const { effort, speed } = saved;
-              const keepEffort =
-                effort && (!model || model.efforts.includes(effort));
-              // Premium speed never carries over to a different model.
-              const keepSpeed = speed && model?.speeds.includes(speed);
-              onChange({
-                ...(model ? { model: model.id } : {}),
-                ...(keepEffort ? { effort } : {}),
-                ...(keepSpeed ? { speed } : {}),
-              });
-            }}
-          />
-        </div>
-        <div className="min-w-0">
-          <Label htmlFor={`${fieldId}-effort`} className={fieldLabelClass}>
-            Default effort
-          </Label>
-          <OptionSelect
-            id={`${fieldId}-effort`}
-            value={
-              saved.effort && efforts.includes(saved.effort) ? saved.effort : ""
-            }
-            options={[
-              { value: "", label: "Automatic" },
-              ...efforts.map((level) => ({
-                value: level,
-                label: formatEffort(level),
-              })),
-            ]}
-            onValueChange={(value) => {
-              const { effort: _previous, ...rest } = saved;
-              onChange(value ? { ...rest, effort: value } : rest);
-            }}
-          />
-        </div>
-        {speeds.length > 0 && (
-          <div className="min-w-0">
-            <Label htmlFor={`${fieldId}-speed`} className={fieldLabelClass}>
-              Default speed
-            </Label>
-            <SpeedControl
-              id={`${fieldId}-speed`}
-              provider={id}
-              speeds={speeds}
-              value={saved.speed ?? "default"}
-              onChange={(next) => {
-                const { speed: _previous, ...rest } = saved;
-                onChange(next === "default" ? rest : { ...rest, speed: next });
-              }}
-            />
-          </div>
-        )}
-      </div>
-      {id === "claude-code" && <AutoContinueField id={`${fieldId}-auto`} />}
-      <ProviderUsageSection provider={id} canRefresh={canConnect} />
-    </li>
-  );
-}
 
 export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
   const { state, startProviderSetup, listProviders } = pi;
   const { modelSettings, modelSettingsError } = state;
   const [catalog, setCatalog] = useState<ProviderEntry[]>([]);
   const [defaults, setDefaults] = useState(readProviderDefaults);
+  const [refreshing, setRefreshing] = useState(false);
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+  const [catalogRevision, setCatalogRevision] = useState(0);
+  async function changeConnection(
+    action: "refresh" | "disconnect",
+    provider?: string,
+  ) {
+    setRefreshing(true);
+    setError("");
+    setStatus("");
+    try {
+      await invoke("provider_settings_action", { action, provider });
+      const refreshed = await pi.loadModelSettings();
+      setCatalogRevision((previous) => previous + 1);
+      if (!refreshed)
+        throw new Error(
+          "Could not load the updated model list. Try Refresh models again.",
+        );
+      setStatus(
+        action === "refresh"
+          ? "Model list refreshed."
+          : "ARMETIQ credential removed.",
+      );
+    } catch (reason) {
+      setError(errorText(reason, "The provider setting could not be changed."));
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   const canConnect = canConnectProvider(state);
   const needsProcess =
@@ -235,7 +81,12 @@ export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
     return () => {
       current = false;
     };
-  }, [catalogReady, modelSettings?.models.length, listProviders]);
+  }, [
+    catalogReady,
+    modelSettings?.models.length,
+    listProviders,
+    catalogRevision,
+  ]);
   // Opening Providers reads every plan's usage again; a busy engine keeps the last readings.
   useEffect(() => {
     if (catalogReady) refreshProviderUsage().catch(() => null);
@@ -244,9 +95,12 @@ export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
   const models = modelSettings?.models ?? [];
   const nameOf = (id: string) =>
     catalog.find((entry) => entry.id === id)?.name ?? id;
-  const connected = [...new Set(models.map((model) => model.provider))].sort(
-    (a, b) => nameOf(a).localeCompare(nameOf(b)),
-  );
+  const connected = [
+    ...new Set([
+      ...models.map((model) => model.provider),
+      ...catalog.map((entry) => entry.id),
+    ]),
+  ].sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
   const unavailable = state.startError?.message ?? modelSettingsError;
 
   return (
@@ -263,13 +117,62 @@ export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
             Defaults apply to new sessions.
           </p>
         </div>
-        <Button
-          disabled={!canConnect}
-          onClick={() => void pi.connectProvider()}
-        >
-          <Plug aria-hidden="true" /> Connect provider
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={!modelSettings || !canConnect || refreshing}
+            onClick={() => void changeConnection("refresh")}
+          >
+            <RefreshCw
+              aria-hidden="true"
+              className={
+                refreshing ? "animate-spin motion-reduce:animate-none" : ""
+              }
+            />
+            {refreshing ? "Updating…" : "Refresh models"}
+          </Button>
+          <Button
+            disabled={!canConnect || refreshing}
+            onClick={() => void pi.connectProvider()}
+          >
+            <Plug aria-hidden="true" /> Connect provider
+          </Button>
+        </div>
       </div>
+      <details className="mb-4 text-sm text-muted-foreground">
+        <summary className="cursor-pointer font-medium">
+          Connect a local model or compatible endpoint
+        </summary>
+        <p className="mt-1">
+          For Ollama, LM Studio, and compatible proxies, add a provider to
+          models.json in the Pi engine’s agent directory for the machine running
+          the engine. Supply the endpoint URL, model ID, and an environment
+          variable for authentication if required. Then choose Refresh models.
+          Keep API keys out of shared configuration.
+        </p>
+      </details>
+      {error && <InlineError className="mb-3" message={error} />}
+      {status && (
+        <p role="status" className="mb-3 text-sm text-muted-foreground">
+          {status}
+        </p>
+      )}
+      {modelSettings?.fallbackWarning && (
+        <p role="status" className="mb-3 text-sm text-warning">
+          {modelSettings.fallbackWarning}
+        </p>
+      )}
+      {modelSettings?.choiceExplanation && (
+        <p className="mb-3 text-sm text-muted-foreground">
+          Current model:{" "}
+          {models.find(
+            ({ provider, id }) =>
+              provider === modelSettings.active?.provider &&
+              id === modelSettings.active.id,
+          )?.name ?? modelSettings.active?.id}
+          . {modelSettings.choiceExplanation}.
+        </p>
+      )}
       {state.run && (
         <p role="status" className="mb-3 text-sm text-muted-foreground">
           You can connect a provider when the current run finishes.
@@ -318,8 +221,9 @@ export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
               entry={catalog.find((entry) => entry.id === id)}
               models={models.filter((model) => model.provider === id)}
               saved={defaults[id] ?? {}}
-              canConnect={canConnect && canUseSession(state)}
+              canConnect={canConnect && canUseSession(state) && !refreshing}
               onConnect={() => void pi.connectProvider(id)}
+              onDisconnect={() => void changeConnection("disconnect", id)}
               onChange={(value) => setDefaults(writeProviderDefault(id, value))}
             />
           ))}

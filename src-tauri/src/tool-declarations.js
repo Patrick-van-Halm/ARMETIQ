@@ -3,15 +3,17 @@
 // every model turn, so descriptions say only what changes the model's choice or call.
 
 const ruleParts = [
-  ["code", "code for supported language symbols"], [null, "grep for text and regex"], [null, "find for globs"], [null, "ls for directory entries"],
+  ["code", "code for symbols, references and call sites (include the defining file); a complete rename preview shows affected code, so review it then apply without separate lookups"], [null, "grep first for logs, text and regex"], [null, "find for globs"], [null, "ls for directory entries"],
   [null, "read for file contents (pattern for matching blocks of one known file)"], ["project_info", "project_info for languages, scripts and the test command"],
-  ["git", "git for repository status, diffs and history"], ["check", "check for configured test, lint or build commands; do not guess a checker"],
+  ["git", "git for status, diff, log and show (never shell lookups)"], ["check", process.env.ARMETIQ_SUBAGENT_ROLE === "worker"
+    ? "check for configured tests, builds, lint or literal argv (program + args); never guess a checker"
+    : "check for scripts needing exit status, tests, builds and lint (program + args); never guess a checker"],
 ];
-export const readRule = (active = []) => `Choose by evidence: ${ruleParts.filter(([tool]) => !tool || active.includes(tool)).map(([, part]) => part).join(", ")}, bash for running programs when you need their output. Never list, search or view files through the shell. Reuse search results; refine the scope or pattern if more evidence is needed.`;
-export const scopeRule = "Read the affected code first. Before every change, stop at the first option that fully solves the task: skip unnecessary work; reuse code in the project; use the standard library; use a native platform feature; use an installed dependency; use one clear line; otherwise write the minimum that works. Fix the cause and leave unrelated code, tests and formatting alone. Preserve validation, security and accessibility.";
-export const testRule = "Test to verify that the requested behavior works and stays working, never to raise a coverage metric. Stop at the first sufficient option: skip tests for behavior outside the codebase or not maintained by the project (test our integration, not the dependency); skip new tests for straightforward, low-risk changes; run an existing test if it catches the relevant failure; extend an existing case if it can catch that failure with a small change; otherwise add the smallest focused test for the at-risk behavior. Honor explicit test requests and always run required checks.";
+export const readRule = (active = []) => `Choose by evidence: ${ruleParts.filter(([tool]) => !tool || active.includes(tool)).map(([, part]) => part).join(", ")}, bash for shell commands requiring exact stdout. Never list, search or view files through the shell. Reuse search results; refine the scope or pattern only if needed.`;
+export const scopeRule = "Read affected code first. Fix the cause with the smallest complete change. Prefer existing code, standard libraries, native features, then installed dependencies. Preserve validation, security, accessibility and unrelated work.";
+export const testRule = "Run required checks. For a bug fix, first ask: would any existing test fail on the original code? If yes, leave test files unchanged, even for extra edge cases. If no, add the smallest useful regression test. Honor explicit test requests.";
 // Each model turn resends the whole context, so fewer turns cost fewer tokens and less time.
-export const turnRule = "Work in few turns: gather everything you need in one batch, make all edits in one call or script, run the check once, then reply.";
+export const turnRule = "Batch independent work. Answer directly when matches settle a lookup. Reuse checks unless inputs changed or a fresh run is required.";
 
 // The tools section repeats the declarations, the docs section points at engine files that pi_docs
 // serves, and skills load through read_skill.
@@ -33,7 +35,7 @@ export function reviseSections(sections, skillReader) {
 
 const readLead = "Read a text file or image. Text is capped at 2000 lines or 50KB; pass offset (1-based line) and limit for a range or to continue";
 const codemode = [
-  "Run JavaScript in QuickJS (top-level await/return; no Node, files, network or timers). Parallelize independent calls with Promise.allSettled; sequence dependent or conflicting calls. Filter large results here. Call a single tool directly; use read for file contents, not shell.",
+  "For one tool call, use it directly. For batches or filtering, run QuickJS (top-level await/return; no Node, files, network or timers). Parallelize independent calls with Promise.allSettled; sequence dependent or conflicting calls. Read files with read, not shell.",
   "- `await tools.<name>(args)` returns the tool's result (a string unless its declaration says otherwise) and rejects on failure. Check rejections, bash exit_code and MCP isError and keep the exact error; never report success just because a call resolved.",
   "- Label each batch result by path or request. Keep successes even when others fail; stringify rejection reasons with String(reason) before returning. Retry only missing results, using the direct tool for one item.",
   "- Output with return, text(value) or console.log; return only what you need, or a short diagnostic when nothing matches.",
@@ -108,9 +110,13 @@ function describe(tool, active) {
     const only = direct.length ? `- Call ${direct.join(", ")} directly; scripts cannot.` : "";
     return [codemode, only, modelsLine(tool.description), code && `\n${code}`].filter(Boolean).join("\n");
   }
-  const replacement = tool.name === "read" && active.includes("code")
-    ? `${readLead}; use code for supported language symbols.`
-    : tool.name === "bash" && active.includes("check") ? `${descriptions.get("bash")} For a test, lint or build verdict, use check.` : descriptions.get(tool.name);
+  let replacement = descriptions.get(tool.name);
+  if (tool.name === "read" && active.includes("code")) replacement = `${readLead}; use code for supported language symbols.`;
+  if (tool.name === "bash" && active.includes("check")) {
+    replacement = process.env.ARMETIQ_SUBAGENT_ROLE === "worker"
+      ? `${replacement} For a test, lint or build verdict, use check.`
+      : "Use for exact stdout (including test output), not file lookup or edits. For exit status, tests, lint or builds use check. Read saved logs if clipped.";
+  }
   if (replacement) return replacement + codemodeSuffix(tool.description);
   const suffix = /\n\nCodemode: [^\n]*$/.exec(tool.description ?? "")?.[0];
   return suffix ? tool.description.slice(0, -suffix.length) + codemodeSuffix(tool.description) : tool.description;

@@ -210,9 +210,11 @@ Don't use native tooltips (the `title` attribute) or tooltip-style popups. Use `
 
 | Need | Use |
 | --- | --- |
-| Name or shortcut of an icon button | [`RevealLabel`](../src/components/ui/reveal-label.tsx): an extending label that slides out of the button, as in [`pane-bar.tsx`](../src/workspace/pane-bar.tsx). Use `side="right"` near a left edge. |
 | Full text of a truncated label or path | [`ExtendingText`](../src/components/ui/extending-text.tsx): the text extends in place when it is cut off. |
+| Name or shortcut of an icon button | `HoverCard` (300 ms delay), as in [`pane-bar.tsx`](../src/workspace/pane-bar.tsx). Put the shortcut in the card, e.g. "Send (Enter)". |
 | Details over several lines, or a note on an element that isn't an icon button | [`HoverCard`](../src/components/ui/hover-card.tsx): a card that grows out of the element, like the context window card in [`context-meter.tsx`](../src/conversation/context-meter.tsx). |
+
+Hover content never captures clicks or covers a control the user may want next: `HoverCard` ignores the pointer and waits a short moment before showing.
 
 Hover content is a convenience, not the only route to information. Give icon buttons an `aria-label`, and keep every action and detail reachable by keyboard.
 

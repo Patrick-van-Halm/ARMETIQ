@@ -45,49 +45,51 @@ function subagentPreference(session, model) {
   return { provider: model.provider, id: model.id, speed };
 }
 
+const rules = readJson(new URL("./speed-models.json", import.meta.url));
+
+const ultrafastRule = Array.isArray(rules) && rules.find((rule) => rule?.provider === "openai-codex" && rule.speeds?.includes("ultrafast"));
+let cached;
+async function ultrafastModels(model, auth) {
+  try {
+    if (!ultrafastRule || !model || model.provider !== ultrafastRule.provider || model.api !== ultrafastRule.api ||
+      !ultrafastRule.models.includes(model.id) || !matchesEndpoint(model.baseUrl, ultrafastRule) ||
+      !auth?.ok || !matchesEndpoint(auth.baseUrl ?? model.baseUrl, ultrafastRule)) return [];
+    const token = auth.apiKey;
+    if (typeof token !== "string" || token.startsWith("sk-") || token.split(".").length !== 3) return [];
+    if (cached?.token === token && cached.expires > Date.now()) return cached.models;
+    const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+    const account = claims?.["https://api.openai.com/auth"]?.chatgpt_account_id;
+    if (typeof account !== "string" || !/^[a-z0-9-]{1,128}$/i.test(account)) return [];
+    const models = (await accountUltrafast(token, account).catch(() => []))
+      .filter((id) => ultrafastRule.models.includes(id));
+    cached = { token, models, expires: Date.now() + (models.length ? 60_000 : 15_000) };
+    return models;
+  } catch {
+    return [];
+  }
+}
+
+export async function availableUltrafast(registry, models) {
+  try {
+    const model = (models ?? registry.getAvailable()).find((item) => ultrafastRule && item.provider === ultrafastRule.provider &&
+      item.api === ultrafastRule.api && ultrafastRule.models.includes(item.id) && matchesEndpoint(item.baseUrl, ultrafastRule));
+    if (model) return await ultrafastModels(model, await registry.getApiKeyAndHeaders(model));
+  } catch {
+    // Keep other speed options usable when eligibility is unknown.
+  }
+  return [];
+}
+
 export default function (pi) {
   const preferenceFile = process.env.ARMETIQ_SPEED_FILE;
-  if (!preferenceFile || !isAbsolute(preferenceFile)) return;
-
-  const rules = readJson(new URL("./speed-models.json", import.meta.url));
-  if (!Array.isArray(rules)) return;
-
-  const ultrafastRule = rules.find((rule) => rule?.provider === "openai-codex" && rule.speeds?.includes("ultrafast"));
-  let cached;
-  async function ultrafastModels(model, auth) {
-    try {
-      if (!ultrafastRule || !model || model.provider !== ultrafastRule.provider || model.api !== ultrafastRule.api ||
-        !ultrafastRule.models.includes(model.id) || !matchesEndpoint(model.baseUrl, ultrafastRule) ||
-        !auth?.ok || !matchesEndpoint(auth.baseUrl ?? model.baseUrl, ultrafastRule)) return [];
-      const token = auth.apiKey;
-      if (typeof token !== "string" || token.startsWith("sk-") || token.split(".").length !== 3) return [];
-      if (cached?.token === token && cached.expires > Date.now()) return cached.models;
-      const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
-      const account = claims?.["https://api.openai.com/auth"]?.chatgpt_account_id;
-      if (typeof account !== "string" || !/^[a-z0-9-]{1,128}$/i.test(account)) return [];
-      const models = (await accountUltrafast(token, account).catch(() => []))
-        .filter((id) => ultrafastRule.models.includes(id));
-      cached = { token, models, expires: Date.now() + (models.length ? 60_000 : 15_000) };
-      return models;
-    } catch {
-      return [];
-    }
-  }
+  if (!preferenceFile || !isAbsolute(preferenceFile) || !Array.isArray(rules)) return;
 
   pi.registerCommand("armetiq-ultrafast", {
     description: "Check account availability for Ultrafast",
     handler: async (args, ctx) => {
       const id = args?.trim();
       if (!/^armetiq-settings-[0-9a-f-]{36}$/.test(id ?? "")) return;
-      let models = [];
-      try {
-        const registry = ctx.modelRegistry;
-        const model = registry.getAvailable().find((item) => ultrafastRule && item.provider === ultrafastRule.provider &&
-          item.api === ultrafastRule.api && ultrafastRule.models.includes(item.id) && matchesEndpoint(item.baseUrl, ultrafastRule));
-        if (model) models = await ultrafastModels(model, await registry.getApiKeyAndHeaders(model));
-      } catch {
-        // Keep other speed options usable when eligibility is unknown.
-      }
+      const models = await availableUltrafast(ctx.modelRegistry);
       ctx.ui.notify(`armetiq-ultrafast:${id}:${JSON.stringify(models)}`);
     },
   });

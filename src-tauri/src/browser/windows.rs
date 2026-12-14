@@ -2,12 +2,12 @@ pub(super) mod annotate;
 pub(super) mod devtools;
 mod downloads;
 pub(super) mod emulation;
+pub(super) mod find;
 pub(super) mod interact;
+mod tab_session;
 pub(super) mod tabs;
 
-use super::{
-    Bounds, BrowserState, EmulatedViewport, History, Page, SearchResult, View, web_url,
-};
+use super::{Bounds, BrowserState, EmulatedViewport, History, Page, SearchResult, View, web_url};
 use serde::Deserialize;
 use std::{
     cell::{Cell, RefCell},
@@ -81,6 +81,9 @@ impl Session {
         if self.research {
             let _ = self.app.emit_to("main", "research-browser-state", snapshot);
             return;
+        }
+        if !self.dedicated && !snapshot.loading {
+            tabs::save(&self.app);
         }
         let active = tabs::ACTIVE.get() == self.id;
         let tab = tabs::tab_info(self, &snapshot, active, tabs::AGENT.get() == self.id);
@@ -311,9 +314,26 @@ async fn extract<T: Send + 'static>(
     script: std::borrow::Cow<'static, str>,
     parse: impl Fn(&BrowserState, &str) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
+    extract_guarded(window, view, navigation_id, None, script, parse).await
+}
+
+async fn extract_guarded<T: Send + 'static>(
+    window: WebviewWindow,
+    view: View,
+    navigation_id: Option<u64>,
+    screenshot_target: Option<u64>,
+    script: std::borrow::Cow<'static, str>,
+    parse: impl Fn(&BrowserState, &str) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     let (tx, rx) = oneshot::channel();
     on_main(window, move |_| {
         with_view(view, |view, session| {
+            if let Some(target) = screenshot_target {
+                session.require_user_input()?;
+                if session.revision.load(Ordering::Relaxed) != target {
+                    return Err("The annotated screenshot is from a different page.".into());
+                }
+            }
             let state = session.state.borrow().clone();
             if state.loading {
                 return Err("Wait for a page to finish loading before reading it.".into());
@@ -449,6 +469,7 @@ impl Browser {
             if !research {
                 // Diagnostics are optional; a protocol registration failure cannot stop browsing.
                 let _ = devtools::register(&core, &session);
+                let _ = find::wire_shortcut(&view.controller(), &session);
             }
         }
         Ok(Self { view, session })
@@ -598,9 +619,8 @@ unsafe fn register_status_events(
                         state.title.clear();
                         state.error = None;
                     } else {
-                        state.error = Some(
-                            "This page tried to open an unsupported address.".into(),
-                        );
+                        state.error =
+                            Some("This page tried to open an unsupported address.".into());
                     }
                 });
                 Ok(())

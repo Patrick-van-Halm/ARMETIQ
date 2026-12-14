@@ -17,6 +17,39 @@ export type WorkspaceGraph = {
   projectIds: string[];
 };
 
+export const graphScopes = [
+  { id: "repository", label: "Projects" },
+  { id: "package", label: "Packages" },
+  { id: "api", label: "APIs" },
+  { id: "all", label: "All" },
+] as const;
+
+export type GraphScope = (typeof graphScopes)[number]["id"];
+
+export function scopeWorkspaceGraph(graph: WorkspaceGraph, scope: GraphScope) {
+  if (scope === "all") return graph;
+  const scoped = graph.nodes.filter(({ kind }) => kind === scope);
+  const visible = new Set(scoped.map(({ id }) => id));
+  const rowOffset = scope === "api" ? (scoped[0]?.row ?? 0) : 0;
+  const projects = new Set(graph.projectIds);
+  const linked = new Set<string>();
+  for (const { source, target } of graph.edges) {
+    if (visible.has(source) && projects.has(target)) linked.add(target);
+    if (visible.has(target) && projects.has(source)) linked.add(source);
+  }
+  for (const id of linked) visible.add(id);
+  return {
+    nodes: graph.nodes
+      .filter(({ id }) => visible.has(id))
+      .map((node) =>
+        node.kind === "api" ? { ...node, row: node.row - rowOffset } : node,
+      ),
+    edges: graph.edges.filter(
+      ({ source, target }) => visible.has(source) && visible.has(target),
+    ),
+  };
+}
+
 const relationshipLabels: Record<RelationshipKind, [string, string]> = {
   Submodule: ["Git", "Git submodule"],
   Workspace: ["npm", "npm workspace"],
@@ -148,6 +181,7 @@ function grid(nodes: OverviewNode[], column: number, row: number): CodeNode[] {
 export function buildWorkspaceGraph(
   scans: CodeRepoScan[],
   contracts: Contract[],
+  { hideExternal = false, apiIncomplete = false } = {},
 ): WorkspaceGraph {
   const projects = scans.map((scan, index) => ({
     id: `${index}:`,
@@ -180,7 +214,10 @@ export function buildWorkspaceGraph(
   const edges = projectLinks(projects);
 
   const dependencies: OverviewNode[] = [];
-  for (const [id, { item, declarations }] of packageGroups(projects)) {
+  const packages = hideExternal
+    ? new Map<string, PackageGroup>()
+    : packageGroups(projects);
+  for (const [id, { item, declarations }] of packages) {
     const url = packageUrl(item);
     const ecosystem = ecosystemNames[item.ecosystem];
     const subtitle = item.version ?? "Version not resolved";
@@ -216,7 +253,7 @@ export function buildWorkspaceGraph(
     const id = `api:${contract.id}`;
     const title = `${contract.method} ${contract.name}`.trim();
     const protocol = contract.kind === "http" ? "HTTP" : "Tauri";
-    const status = statusLabels[contract.status];
+    const status = `${statusLabels[contract.status]}${apiIncomplete ? " · Partial" : ""}`;
     for (const link of apiLinks(
       contract,
       id,

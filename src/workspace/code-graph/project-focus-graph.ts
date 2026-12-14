@@ -3,15 +3,14 @@ import {
   type CodeNode,
   type CodeRepoScan,
 } from "./code-graph-model";
+import { COLUMN_WIDTH, ROW_HEIGHT } from "./graph-paths";
 import type { WorkspaceGraph } from "./workspace-graph-model";
 
 type CodeEdge = WorkspaceGraph["edges"][number];
 type Bounds = { left: number; top: number; right: number; bottom: number };
 
-const COLUMN_WIDTH = 216;
-const ROW_HEIGHT = 84;
-// Boundary chips match BoundaryChip's w-40 h-7 in flow units.
-const CHIP_WIDTH = 160;
+const CARD_WIDTH = 160;
+const MIN_CHIP_WIDTH = 84;
 const CHIP_HEIGHT = 28;
 const STUB_INSET = 16;
 const STUB_SPACING = 36;
@@ -48,10 +47,12 @@ export function buildProjectFocusGraph(
   ];
   const edges = [...detail.edges];
   const peers = new Map(overview.nodes.map((node) => [node.id, node]));
-  const insetX = Math.min(STUB_INSET, (bounds.right - bounds.left) / 4);
-  const insetY = Math.min(STUB_INSET, (bounds.bottom - bounds.top) / 4);
-  const top = bounds.top + insetY;
-  const bottom = Math.max(top, bounds.bottom - insetY - CHIP_HEIGHT);
+  const width = bounds.right - bounds.left;
+  const insetX = Math.min(STUB_INSET, width / 4);
+  const chipWidth = Math.min(
+    CARD_WIDTH,
+    Math.max(MIN_CHIP_WIDTH, (width - CARD_WIDTH) / 2 - insetX - 10),
+  );
   for (const direction of ["incoming", "outgoing"] as const) {
     const incoming = direction === "incoming";
     const groups = new Map<
@@ -83,7 +84,14 @@ export function buildProjectFocusGraph(
     if (!groups.size) continue;
     const x = incoming
       ? bounds.left + insetX
-      : bounds.right - insetX - CHIP_WIDTH;
+      : bounds.right - insetX - chipWidth;
+    const height = bounds.bottom - bounds.top;
+    const insetY = Math.max(
+      0,
+      Math.min(STUB_INSET, (height - groups.size * (CHIP_HEIGHT + 3)) / 2),
+    );
+    const top = bounds.top + insetY;
+    const bottom = Math.max(top, bounds.bottom - insetY - CHIP_HEIGHT);
     const gaps = Math.max(1, groups.size - 1);
     const spacing = Math.min(STUB_SPACING, (bottom - top) / gaps);
     const span = (groups.size - 1) * spacing;
@@ -101,7 +109,7 @@ export function buildProjectFocusGraph(
         label,
         detail: [label, ...descriptions].join("\n"),
         fileCount: 0,
-        boundary: { direction, peers: items },
+        boundary: { direction, width: chipWidth, peers: items },
         column: x / COLUMN_WIDTH,
         row: y / ROW_HEIGHT,
       });

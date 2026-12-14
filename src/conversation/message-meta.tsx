@@ -1,35 +1,13 @@
 import { HoverCard } from "../components/ui/hover-card";
-import type { TimelineItem } from "../engine/pi-events";
 import {
-  agentTime,
   formatDuration,
   formatSentAt,
   formatTokens,
   useRunClock,
 } from "./reply-stats";
 
-/** Session total, still counting while the agent thinks or runs tools. */
-export function AgentTimeTotal({
-  items,
-  running,
-}: {
-  items: TimelineItem[];
-  running: boolean;
-}) {
-  const total = agentTime(items, useRunClock(running));
-  return total < 1000 ? null : (
-    <HoverCard
-      content="Total time the agent spent on replies in this session"
-      side="top"
-    >
-      <span className="px-1 text-muted-foreground text-xs tabular-nums">
-        {formatDuration(total)} agent time
-      </span>
-    </HoverCard>
-  );
-}
-
-/** Time sent, estimated tokens and, for replies, agent time. */
+/** Time sent, estimated tokens and, for replies, agent time. Hidden until the
+ * message (`group/message`) is hovered or focused; always shown while running. */
 export function MessageMeta({
   sentAt,
   tokens,
@@ -54,7 +32,7 @@ export function MessageMeta({
   if (sentAt === undefined && !hasTokens && !hasDuration) return null;
   return (
     <p
-      className={`flex flex-wrap items-center gap-x-1.5 text-[0.7rem] text-muted-foreground tabular-nums [&>*+*]:before:mr-1.5 [&>*+*]:before:content-['·'] ${className}`}
+      className={`flex flex-wrap items-center gap-x-1.5 text-[0.7rem] text-muted-foreground tabular-nums [&>*+*]:before:mr-1.5 [&>*+*]:before:content-['·'] ${runningSince === undefined ? "opacity-0 transition-opacity focus-within:opacity-100 group-focus-within/message:opacity-100 group-hover/message:opacity-100 motion-reduce:transition-none" : ""} ${className}`}
     >
       {sentAt !== undefined && (
         <HoverCard content={new Date(sentAt).toLocaleString()}>

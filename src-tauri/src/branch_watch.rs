@@ -20,7 +20,7 @@ pub struct BranchWatch {
 }
 
 /// Watches the open checkout's HEAD and emits `workspace-branch-changed` with its root when HEAD moves.
-/// Stacks and SSH folders are not watched.
+/// Never start a remote member for a background watch.
 #[tauri::command]
 pub async fn watch_branch(
     app: AppHandle,
@@ -28,41 +28,36 @@ pub async fn watch_branch(
     watch: State<'_, BranchWatch>,
 ) -> Result<(), String> {
     let workspace = host.lock()?.workspace()?.clone();
-    let root = workspace.root;
-    let stack_name = workspace.stack_name;
-    let local = stack_name.is_none() && remote_server::ssh_location(&root).is_none();
-    let git_dir = if local {
-        let root = root.clone();
-        Some(
-            run_blocking(move || {
-                let git_dir = workspace::git_directory(&root, "--absolute-git-dir")?;
-                let mut reftable = Vec::new();
-                let refs = git_dir.join("reftable");
-                if refs.is_dir() {
-                    reftable.push(refs);
-                    let common_dir = workspace::git_directory(&root, "--git-common-dir")?;
-                    let shared_refs = common_dir.join("reftable");
-                    if common_dir != git_dir && shared_refs.is_dir() {
-                        reftable.push(shared_refs);
-                    }
+    let root = workspace.root.clone();
+    let stack = workspace.stack_name.is_some();
+    let dirs = run_blocking(move || {
+        if stack {
+            let mut dirs = Vec::new();
+            for (_, target, path) in crate::stack::file_repos(&workspace)? {
+                if matches!(target, crate::stack_target::Target::Local)
+                    && let Ok(dir) = branch_dirs(PathBuf::from(path))
+                {
+                    dirs.push(dir);
                 }
-                Ok((git_dir, reftable))
-            })
-            .await?,
-        )
-    } else {
-        None
-    };
+            }
+            Ok(dirs)
+        } else if remote_server::ssh_location(&workspace.root).is_none() {
+            Ok(vec![branch_dirs(workspace.root)?])
+        } else {
+            Ok(Vec::new())
+        }
+    })
+    .await?;
     let state = host.lock()?;
     let current = state.workspace()?;
-    if current.root != root || current.stack_name != stack_name {
+    if current.root != root || current.stack_name.is_some() != stack {
         return Err("The workspace has changed.".into());
     }
     let mut active = watch
         .active
         .lock()
         .map_err(|_| "Branch watch state is unavailable.")?;
-    let Some((git_dir, reftable)) = git_dir else {
+    if dirs.is_empty() {
         *active = None;
         return Ok(());
     };
@@ -70,7 +65,7 @@ pub async fn watch_branch(
         return Ok(());
     }
     let payload = root.clone();
-    let watched_reftable = reftable.clone();
+    let watched_reftable: Vec<_> = dirs.iter().flat_map(|(_, refs)| refs.clone()).collect();
     // Git replaces HEAD by renaming HEAD.lock, so watch its folder rather than the file.
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
         let moved = event.map_or(true, |event| {
@@ -85,16 +80,30 @@ pub async fn watch_branch(
         }
     })
     .map_err(|err| format!("Could not watch the Git branch: {err}"))?;
-    watcher
-        .watch(&git_dir, RecursiveMode::NonRecursive)
-        .map_err(|err| format!("Could not watch {}: {err}", git_dir.display()))?;
-    for reftable in reftable {
-        watcher
-            .watch(&reftable, RecursiveMode::NonRecursive)
-            .map_err(|err| format!("Could not watch {}: {err}", reftable.display()))?;
+    for (git_dir, refs) in dirs {
+        for dir in std::iter::once(git_dir).chain(refs) {
+            watcher
+                .watch(&dir, RecursiveMode::NonRecursive)
+                .map_err(|err| format!("Could not watch {}: {err}", dir.display()))?;
+        }
     }
     *active = Some((root, watcher));
     Ok(())
+}
+
+fn branch_dirs(root: PathBuf) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let git_dir = workspace::git_directory(&root, "--absolute-git-dir")?;
+    let mut reftable = Vec::new();
+    let refs = git_dir.join("reftable");
+    if refs.is_dir() {
+        reftable.push(refs);
+        let common_dir = workspace::git_directory(&root, "--git-common-dir")?;
+        let shared_refs = common_dir.join("reftable");
+        if common_dir != git_dir && shared_refs.is_dir() {
+            reftable.push(shared_refs);
+        }
+    }
+    Ok((git_dir, reftable))
 }
 
 /// Re-reads the open checkout's branch and records it; `root` guards against a workspace switch.
@@ -108,6 +117,9 @@ pub async fn workspace_branch(
         let state = host.lock()?;
         if state.workspace()?.root != root {
             return Err("The workspace has changed.".into());
+        }
+        if state.workspace()?.stack_name.is_some() {
+            return Ok(state.workspace()?.branch.clone());
         }
         watch.branch_read.fetch_add(1, Ordering::Relaxed) + 1
     };

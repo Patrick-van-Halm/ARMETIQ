@@ -14,7 +14,8 @@ const fakeWorker = moduleUrl(`
   export * from ${JSON.stringify(new URL("stack-worker.js", source).href)};
   export const workers = new Map();
   export async function invokeHelper() { return { text: "" }; }
-  export function delegate({ repo }, prompt, _model, _level, signal, { onReady }) {
+  export function delegate({ repo }, prompt, _model, _level, signal, run) {
+    const { onReady } = run;
     const { promise, resolve } = Promise.withResolvers();
     const messages = [];
     function acceptPrompt(error) {
@@ -24,7 +25,7 @@ const fakeWorker = moduleUrl(`
         return { disposition: "queued" };
       });
     }
-    workers.set(prompt === "Finish the fixture task" ? repo : prompt, { resolve, signal, messages, acceptPrompt });
+    workers.set(prompt === "Finish the fixture task" ? repo : prompt, { resolve, signal, messages, acceptPrompt, run });
     return promise.then((answer) => {
       signal.throwIfAborted();
       return answer;
@@ -46,7 +47,7 @@ const [{ default: registerCoordinator }, { workers }] = await Promise.all([
 
 const repos = ["1:alpha", "2:beta"];
 
-async function fixture(t) {
+async function fixture(t, model = { name: "Fixture" }) {
   const root = await mkdtemp(join(tmpdir(), "armetiq-stack-steer-"));
   t.after(() => rm(root, { force: true, recursive: true }));
   const manifest = join(root, "stack.json");
@@ -60,8 +61,10 @@ async function fixture(t) {
   const listeners = new Map();
   const tools = new Map();
   const sent = [];
+  const branch = [];
   const ctx = {
-    model: { name: "Fixture" },
+    model,
+    sessionManager: { getBranch: () => branch },
     ui: { notify() {} },
     signal: new AbortController().signal,
     hasPendingMessages: () => false,
@@ -79,7 +82,7 @@ async function fixture(t) {
     },
     registerTool: (tool) => tools.set(tool.name, tool),
     getThinkingLevel: () => "off",
-    appendEntry() {},
+    appendEntry: (customType, data) => branch.push({ type: "custom", customType, data }),
     sendMessage: (message) => sent.push(message),
   });
   t.after(async () => {
@@ -99,6 +102,7 @@ async function fixture(t) {
   return {
     emit,
     sent,
+    branch,
     execute: (repo) => start({ repo, prompt: "Finish the fixture task" }),
     start,
     steer(repo, message, id) {
@@ -136,6 +140,23 @@ async function assertReport({ emit }, repo, id) {
   assert.ok(report.content.endsWith(answer));
 }
 
+test("stack completion keeps nested worker transcripts redacted in tool results and recovery checkpoints", async (t) => {
+  const { execute, branch } = await fixture(t);
+  const call = execute(repos[0]);
+  await setImmediate();
+  const worker = workers.get(repos[0]);
+  worker.run.transcript.push({ role: "tool", text: "subagent {}", subagent: {
+    id: "1", model: "Fixture", transcript: [{ role: "assistant", text: "Authorization: Bearer private-fixture-token" }],
+  } });
+  worker.resolve("Verified result");
+  const result = await call;
+  const { subagent } = result.details;
+  assert.equal(subagent.repo, "alpha");
+  assert.equal(subagent.transcript[0].subagent.transcript[0].text, "Authorization: REDACTED");
+  assert.deepEqual(branch.at(-1).data.subagent, subagent);
+  assert.doesNotMatch(JSON.stringify({ result, branch }), /private-fixture-token/);
+});
+
 async function assertNoRepeat({ emit, sent }) {
   assert.deepEqual(await emit("agent_before_settle", { entries: [] }), [undefined]);
   await emit("agent_settled", { aborted: false });
@@ -153,6 +174,18 @@ test("steer releases all waiting repo calls, unlike an ordinary follow-up, and e
   await run.emit("input", { streamingBehavior: "steer" });
   const ids = await Promise.all(calls.map(assertReleased));
   for (const [index, repo] of repos.entries()) await assertReport(run, repo, ids[index]);
+  await assertNoRepeat(run);
+});
+
+test("Haiku can dispatch sequential MCP calls before either checkout reports", { timeout: 5000 }, async (t) => {
+  const run = await fixture(t, { provider: "claude-code", id: "claude-haiku-5-5", name: "Haiku" });
+  const first = await run.execute(repos[0]);
+  const second = await run.execute(repos[1]);
+  assert.equal(first.details.reason, "background");
+  assert.equal(second.details.reason, "background");
+  await setImmediate();
+  await assertReport(run, repos[1], second.details.subagent.id);
+  await assertReport(run, repos[0], first.details.subagent.id);
   await assertNoRepeat(run);
 });
 
@@ -197,6 +230,32 @@ test("repo_steer only reaches its ready lead and cannot reach finished or inacti
   assert.equal(workers.get(beta), betaLead);
   assert.deepEqual(alphaLead.messages, [message], "the finished lead must not be called again");
   assert.deepEqual(betaLead.messages, []);
+});
+
+test("a missed report survives restart without redoing work or leaking across repos", { timeout: 5000 }, async (t) => {
+  const run = await fixture(t);
+  const [repo, other] = repos;
+  const call = run.execute(repo);
+  await setImmediate();
+  const worker = workers.get(repo);
+  worker.resolve("Pushed revision abc123");
+  const original = await call;
+  const id = original.details.subagent.id;
+  const retry = await run.execute(repo);
+  assert.equal(retry.details.action, "replayed");
+  assert.deepEqual(retry.content, original.content);
+  assert.equal(workers.get(repo), worker);
+
+  await run.emit("session_start");
+  await run.emit("input");
+  await run.emit("before_agent_start");
+  assert.equal((await run.steer(other, undefined, id)).isError, true);
+  assert.deepEqual((await run.steer(repo, undefined, id)).content, original.content);
+  const fresh = run.execute(repo);
+  await setImmediate();
+  assert.notEqual(workers.get(repo), worker);
+  workers.get(repo).resolve("New result");
+  assert.match((await fresh).content[0].text, /New result/);
 });
 
 test("repo_steer reports an RPC rejection without ending the active worker", { timeout: 5000 }, async (t) => {

@@ -2,12 +2,14 @@
 
 use std::{
     collections::HashSet,
-    fs,
+    fs::{self, OpenOptions},
     path::{Path, PathBuf},
 };
 
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
+use uuid::Uuid;
 
 use crate::{
     remote_server::ssh_location,
@@ -33,6 +35,71 @@ pub struct MentionSession {
     stack_name: Option<String>,
 }
 
+#[derive(Serialize)]
+struct MentionDay {
+    date: Date,
+    start: i64,
+    end: i64,
+}
+
+fn yesterday(today: Date, zone: TimeZone) -> Result<MentionDay, jiff::Error> {
+    let date = today.yesterday()?;
+    Ok(MentionDay {
+        date,
+        start: date.to_zoned(zone.clone())?.timestamp().as_millisecond(),
+        end: today.to_zoned(zone)?.timestamp().as_millisecond(),
+    })
+}
+
+/// The session reader accepts day scopes only if the desktop host recorded a grant.
+pub(crate) fn grant_yesterday(current: &Path) -> Result<Uuid, String> {
+    let day = TimeZone::try_system()
+        .and_then(|zone| yesterday(Timestamp::now().to_zoned(zone.clone()).date(), zone))
+        .map_err(|error| {
+            format!("Could not determine yesterday in your local time zone: {error}")
+        })?;
+    let token = Uuid::new_v4();
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(current.join(format!(".session-day-{token}.json")))
+        .map_err(|error| format!("Could not save your session mention: {error}"))?;
+    serde_json::to_writer(file, &day)
+        .map_err(|error| format!("Could not save your session mention: {error}"))?;
+    Ok(token)
+}
+
+#[cfg(test)]
+#[test]
+fn yesterday_uses_local_midnights_on_dst_changes() {
+    let zone = TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+    for (today, date, start, end) in [
+        (
+            "2025-03-10",
+            "2025-03-09",
+            "2025-03-09T05:00:00Z",
+            "2025-03-10T04:00:00Z",
+        ),
+        (
+            "2025-11-03",
+            "2025-11-02",
+            "2025-11-02T04:00:00Z",
+            "2025-11-03T05:00:00Z",
+        ),
+    ] {
+        let grant = yesterday(today.parse().unwrap(), zone.clone()).unwrap();
+        assert_eq!(grant.date, date.parse::<Date>().unwrap());
+        assert_eq!(
+            grant.start,
+            start.parse::<Timestamp>().unwrap().as_millisecond()
+        );
+        assert_eq!(
+            grant.end,
+            end.parse::<Timestamp>().unwrap().as_millisecond()
+        );
+    }
+}
+
 /// Local managed worktrees, including those older builds created directly in `worktrees`.
 fn managed_worktrees(data: &Path, main_root: &Path) -> Vec<PathBuf> {
     if ssh_location(main_root).is_some() {
@@ -50,11 +117,21 @@ fn managed_worktrees(data: &Path, main_root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn list(data: &Path, known: Vec<KnownCheckout>) -> Vec<MentionSession> {
-    let mut checkouts: Vec<(PathBuf, PathBuf, Option<String>)> = Vec::new();
+pub(crate) struct HistoryCheckout {
+    pub root: PathBuf,
+    pub main_root: PathBuf,
+    pub stack_name: Option<String>,
+}
+
+pub(crate) fn known_checkouts(data: &Path, known: Vec<KnownCheckout>) -> Vec<HistoryCheckout> {
+    let mut checkouts: Vec<HistoryCheckout> = Vec::new();
     let mut add = |root: PathBuf, main_root: &Path, stack_name: Option<&str>| {
-        if !checkouts.iter().any(|(known, _, _)| *known == root) {
-            checkouts.push((root, main_root.to_path_buf(), stack_name.map(str::to_owned)));
+        if !checkouts.iter().any(|known| known.root == root) {
+            checkouts.push(HistoryCheckout {
+                root,
+                main_root: main_root.to_path_buf(),
+                stack_name: stack_name.map(str::to_owned),
+            });
         }
     };
     for stack in crate::stack::list(data).unwrap_or_default() {
@@ -77,9 +154,18 @@ fn list(data: &Path, known: Vec<KnownCheckout>) -> Vec<MentionSession> {
             add(worktree, &main_root, None);
         }
     }
+    checkouts
+}
+
+fn list(data: &Path, known: Vec<KnownCheckout>) -> Vec<MentionSession> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
-    for (root, main_root, stack_name) in checkouts {
+    for HistoryCheckout {
+        root,
+        main_root,
+        stack_name,
+    } in known_checkouts(data, known)
+    {
         let Ok(dir) = workspace_sessions(data, &root) else {
             continue;
         };

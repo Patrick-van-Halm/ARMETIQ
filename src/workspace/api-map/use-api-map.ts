@@ -7,6 +7,7 @@ import {
   type Repo,
   type RepoScan,
 } from "./api-map-model";
+import { useLastCompleteScan } from "./use-last-complete-scan";
 
 type WatchStatus = { id: number; watched: number; unwatched: string[] };
 
@@ -56,10 +57,10 @@ function watchFiles(
 }
 
 /** Scans the open workspace while mounted, rescanning when its files change. */
-export function useApiMap() {
+export function useApiMap(root: string) {
+  const [lastComplete, rememberComplete] = useLastCompleteScan(root, "api");
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [scanning, setScanning] = useState(false);
   const [freshness, setFreshness] = useState<Freshness>({ mode: "starting" });
   const rescan = useRef<() => void>(null);
@@ -94,7 +95,8 @@ export function useApiMap() {
         }
         if (!stopped) {
           setError(null);
-          setUpdatedAt(new Date());
+          if (scans.every(({ error, truncated }) => !error && !truncated))
+            rememberComplete();
         }
       } catch (cause) {
         if (!stopped) setError(String(cause));
@@ -131,14 +133,14 @@ export function useApiMap() {
       document.removeEventListener("visibilitychange", onVisible);
       stopWatching();
     };
-  }, []);
+  }, [rememberComplete]);
 
   const contracts = useMemo(() => buildContracts(repos ?? []), [repos]);
   return {
     repos,
     contracts,
     error,
-    updatedAt,
+    lastComplete,
     scanning,
     freshness,
     refresh: () => rescan.current?.(),

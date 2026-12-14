@@ -1,5 +1,17 @@
 use std::process::Output;
 
+#[path = "stack_git_manage.rs"]
+mod manage;
+
+pub(super) use manage::{ManagedCheckout, remove_group, rename_group};
+
+pub struct Creation<'a> {
+    pub target: &'a dyn GitTarget,
+    pub source: &'a str,
+    pub destination: &'a str,
+    pub base: &'a str,
+}
+
 pub trait GitTarget {
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Output, String>;
 
@@ -16,14 +28,20 @@ struct Member<'a> {
 }
 
 pub fn create_group(
-    targets: &[(&dyn GitTarget, &str, &str)],
+    targets: &[Creation<'_>],
     branch: &str,
     publish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let reference = format!("refs/heads/{branch}");
     let mut members: Vec<Member<'_>> = Vec::with_capacity(targets.len());
-    for &(target, source, destination) in targets {
-        let member = preflight(target, source, destination, branch, &reference)
+    for &Creation {
+        target,
+        source,
+        destination,
+        base,
+    } in targets
+    {
+        let member = preflight(target, source, destination, base, branch, &reference)
             .map_err(|error| format!("Preflight {source:?} → {destination:?}: {error}"))?;
         for prior in &members {
             if std::ptr::eq(target, prior.target)
@@ -84,21 +102,40 @@ fn preflight<'a>(
     target: &'a dyn GitTarget,
     source: &'a str,
     destination: &'a str,
+    base: &str,
     branch: &str,
     reference: &str,
 ) -> Result<Member<'a>, String> {
     if !destination.starts_with('/') && !windows_path(destination.as_bytes()) {
         return Err("Worktree destination must be absolute".into());
     }
-    let checked = git(target, source, &["check-ref-format", "--branch", branch])?;
-    if line(&checked) != branch.as_bytes() {
-        return Err("Enter a branch name, not a Git shortcut".into());
-    }
+    check_branch(target, source, branch)?;
     let common_dir = checkout_dir(target, source, "--git-common-dir")?;
-    let commit = git(target, source, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let commit = line(&commit);
+    let base = if base.is_empty() { "HEAD" } else { base };
+    let object = format!("{base}^{{commit}}");
+    let args = [
+        "-c",
+        "core.warnAmbiguousRefs=true",
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &object,
+    ];
+    let resolved = target.git(source, &args)?;
+    if !resolved.status.success() {
+        return Err(format!(
+            "Could not resolve base {base:?} to a commit: {}",
+            git_error(&args[2..], &resolved)
+        ));
+    }
+    if String::from_utf8_lossy(&resolved.stderr).contains(" is ambiguous.") {
+        return Err(format!(
+            "Base {base:?} is ambiguous. Use a full ref such as refs/heads/{base}, or a commit ID."
+        ));
+    }
+    let commit = line(&resolved.stdout);
     if !matches!(commit.len(), 40 | 64) || !commit.iter().all(u8::is_ascii_hexdigit) {
-        return Err("Git did not return a committed HEAD object ID".into());
+        return Err("Git did not return a base commit object ID".into());
     }
     let member = Member {
         target,
@@ -109,6 +146,14 @@ fn preflight<'a>(
     };
     check_available(&member, reference)?;
     Ok(member)
+}
+
+fn check_branch(target: &dyn GitTarget, cwd: &str, branch: &str) -> Result<(), String> {
+    let checked = git(target, cwd, &["check-ref-format", "--branch", branch])?;
+    if line(&checked) != branch.as_bytes() {
+        return Err("Enter a branch name, not a Git shortcut".into());
+    }
+    Ok(())
 }
 
 fn verify_source(member: &Member<'_>) -> Result<(), String> {
@@ -148,11 +193,6 @@ fn check_available(member: &Member<'_>, reference: &str) -> Result<(), String> {
     if target.path_exists(destination)? {
         return Err(format!("Destination {destination:?} already exists"));
     }
-    let refs = git(
-        target,
-        source,
-        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
-    )?;
     let worktrees = worktrees(member)?;
     for field in worktrees.split(|&byte| byte == 0) {
         if field
@@ -164,6 +204,20 @@ fn check_available(member: &Member<'_>, reference: &str) -> Result<(), String> {
             ));
         }
     }
+    check_ref_available(target, source, reference, &worktrees)
+}
+
+fn check_ref_available(
+    target: &dyn GitTarget,
+    source: &str,
+    reference: &str,
+    worktrees: &[u8],
+) -> Result<(), String> {
+    let refs = git(
+        target,
+        source,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+    )?;
     if refs
         .split(|&byte| byte == b'\n')
         .chain(
@@ -272,6 +326,16 @@ fn rollback(member: &Member<'_>, git_dir: &[u8], reference: &str) -> Result<(), 
     if verify_checkout(member, reference)? != git_dir {
         return Err("Worktree registration changed; left untouched".into());
     }
+    require_clean(target, destination)?;
+    git(target, source, &["worktree", "remove", "--", destination])?;
+    if target.path_exists(destination)? {
+        return Err("Destination still exists after Git worktree removal; kept the ref".into());
+    }
+    remove_ref(member, reference)
+        .map_err(|error| format!("Worktree removed; ref cleanup not confirmed: {error}"))
+}
+
+fn require_clean(target: &dyn GitTarget, destination: &str) -> Result<(), String> {
     // Sparse or assume-unchanged entries can hide edits from Git status.
     let index = git(target, destination, &["ls-files", "-v", "-z"])?;
     if index
@@ -298,12 +362,7 @@ fn rollback(member: &Member<'_>, git_dir: &[u8], reference: &str) -> Result<(), 
     if !status.is_empty() {
         return Err("Worktree has tracked, untracked, or ignored changes; left untouched".into());
     }
-    git(target, source, &["worktree", "remove", "--", destination])?;
-    if target.path_exists(destination)? {
-        return Err("Destination still exists after Git worktree removal; kept the ref".into());
-    }
-    remove_ref(member, reference)
-        .map_err(|error| format!("Worktree removed; ref cleanup not confirmed: {error}"))
+    Ok(())
 }
 
 fn remove_ref(member: &Member<'_>, reference: &str) -> Result<(), String> {
@@ -443,12 +502,11 @@ mod tests {
         let targets: Vec<_> = repos
             .iter()
             .zip(&destinations)
-            .map(|(repo, output)| {
-                (
-                    &runner as &dyn GitTarget,
-                    repo.to_str().unwrap(),
-                    output.to_str().unwrap(),
-                )
+            .map(|(repo, output)| Creation {
+                target: &runner,
+                source: repo.to_str().unwrap(),
+                destination: output.to_str().unwrap(),
+                base: "",
             })
             .collect();
         let edited = destinations[1].join("untracked.txt");

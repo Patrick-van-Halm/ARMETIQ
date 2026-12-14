@@ -8,7 +8,6 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { HoverCard } from "@/components/ui/hover-card";
-import { RevealLabel } from "@/components/ui/reveal-label";
 import { Button } from "../components/ui/button";
 import {
   ContextMenu,
@@ -26,7 +25,7 @@ import type { CheckoutSessions } from "../engine/pi-events";
 import type { WorktreeEdit, WorktreeRemoval } from "./pi-worktrees";
 
 const revealClass =
-  "group/reveal relative hover:z-10 focus-visible:z-10 opacity-0 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 focus-visible:opacity-100";
+  "opacity-0 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100 focus-visible:opacity-100";
 
 export function WorktreeRow({
   checkout,
@@ -35,7 +34,7 @@ export function WorktreeRow({
   label,
   current,
   main,
-  editable,
+  stack,
   canSwitch,
   onNewSession,
   canArchiveAll,
@@ -49,7 +48,7 @@ export function WorktreeRow({
   label: string;
   current: boolean;
   main: boolean;
-  editable: boolean;
+  stack: boolean;
   canSwitch: boolean;
   onNewSession: () => void;
   canArchiveAll: boolean;
@@ -98,8 +97,9 @@ export function WorktreeRow({
       </HoverCard>
     );
 
-  const removeLabel = `Delete worktree ${label}`;
-  const canEdit = editable && !main && branch;
+  const kind = stack ? "worktree group" : "worktree";
+  const removeLabel = `Delete ${kind} ${label}`;
+  const canEdit = !main && branch;
   const actions = (canEdit ? 1 : 0) + (removable ? 1 : 0);
   const archiveAll = (
     <>
@@ -116,7 +116,7 @@ export function WorktreeRow({
     children: (
       <>
         <Trash2 aria-hidden="true" />
-        {current ? "Switch away to delete" : "Delete worktree"}
+        {current ? "Switch away to delete" : `Delete ${kind}`}
       </>
     ),
   };
@@ -156,56 +156,60 @@ export function WorktreeRow({
             // Keeps the + aligned with rows that have no actions, such as Main.
             <div className="absolute top-1/2 right-14 flex -translate-y-1/2">
               {canEdit && (
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className={`size-6 focus-visible:ring-inset focus-visible:ring-offset-0 disabled:hidden [&_svg]:size-3.5 ${revealClass}`}
-                  aria-label={`${removal ? "Rename or delete" : "Rename"} worktree ${label}`}
-                  aria-haspopup="dialog"
-                  disabled={!canSwitch}
-                  onClick={() =>
-                    onEdit({
-                      root: checkout.root,
-                      branch,
-                      folder,
-                      label,
-                      removal,
-                    })
-                  }
+                <HoverCard
+                  content={removal ? "Rename or delete" : "Rename"}
+                  align="end"
                 >
-                  <RevealLabel className="pr-8">
-                    {removal ? "Rename or delete" : "Rename"}
-                  </RevealLabel>
-                  <Pencil aria-hidden="true" className="relative" />
-                </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className={`size-6 focus-visible:ring-inset focus-visible:ring-offset-0 disabled:hidden [&_svg]:size-3.5 ${revealClass}`}
+                    aria-label={`${removal ? "Rename or delete" : "Rename"} ${kind} ${label}`}
+                    aria-haspopup="dialog"
+                    disabled={!canSwitch}
+                    onClick={() =>
+                      onEdit({
+                        root: checkout.root,
+                        branch,
+                        folder,
+                        label,
+                        removal,
+                      })
+                    }
+                  >
+                    <Pencil aria-hidden="true" />
+                  </Button>
+                </HoverCard>
               )}
               {removable && (
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className={`size-6 hover:text-destructive focus-visible:ring-inset focus-visible:ring-offset-0 disabled:hidden [&_svg]:size-3.5 ${revealClass}`}
-                  aria-label={removeLabel}
-                  aria-haspopup="dialog"
-                  disabled={!canSwitch}
-                  onClick={remove}
-                >
-                  <RevealLabel className="pr-8">Delete worktree</RevealLabel>
-                  <Trash2 aria-hidden="true" className="relative" />
-                </Button>
+                <HoverCard content={<>Delete {kind}</>} align="end">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className={`size-6 hover:text-destructive focus-visible:ring-inset focus-visible:ring-offset-0 disabled:hidden [&_svg]:size-3.5 ${revealClass}`}
+                    aria-label={removeLabel}
+                    aria-haspopup="dialog"
+                    disabled={!canSwitch}
+                    onClick={remove}
+                  >
+                    <Trash2 aria-hidden="true" />
+                  </Button>
+                </HoverCard>
               )}
             </div>
           )}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label={`More actions for ${label}`}
-                className="group/reveal relative shrink-0 hover:z-10 focus-visible:z-10 [&_svg]:size-3.5"
-              >
-                <RevealLabel className="pr-9">More actions</RevealLabel>
-                <Ellipsis aria-hidden="true" className="relative" />
-              </Button>
+              <HoverCard content={"More actions"} align="end">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={`More actions for ${label}`}
+                  className="relative shrink-0 [&_svg]:size-3.5"
+                >
+                  <Ellipsis aria-hidden="true" />
+                </Button>
+              </HoverCard>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="w-48">
               <DropdownMenuItem

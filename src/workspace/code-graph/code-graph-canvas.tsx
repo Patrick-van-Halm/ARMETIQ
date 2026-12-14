@@ -1,6 +1,5 @@
 import {
   Background,
-  Controls,
   type Edge,
   Handle,
   MarkerType,
@@ -8,10 +7,9 @@ import {
   type NodeChangeset,
   type NodeProps,
   type OnMove,
-  type OnSelectionChangeFunc,
-  Panel,
   Position,
   ReactFlow,
+  type Viewport,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
@@ -22,27 +20,40 @@ import {
   Network,
   Package,
 } from "lucide-react";
-import { useCallback, useState } from "react";
+import { type PointerEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ExtendingText } from "@/components/ui/extending-text";
+import { HoverCard } from "@/components/ui/hover-card";
 import { openWebLink } from "../../browser/web-links";
 import { BoundaryChip } from "./boundary-chip";
-import type { buildCodeGraph } from "./code-graph-model";
-import type { GraphContextItem } from "./graph-context";
+import {
+  COLUMN_WIDTH,
+  ROW_HEIGHT,
+  traceGraph,
+  type VisibleGraph,
+} from "./graph-paths";
+import { OVERVIEW_MAX_FIT, OVERVIEW_MIN_FIT } from "./use-workspace-viewport";
 
-type Graph = Pick<ReturnType<typeof buildCodeGraph>, "nodes" | "edges">;
-type GraphNode = Graph["nodes"][number];
+type MentionDrag = (event: PointerEvent, token: string, label: string) => void;
+type GraphNode = VisibleGraph["nodes"][number];
 type FlowNode = Node<
-  { node: GraphNode; onFocusItem: (id: string) => void },
+  {
+    node: GraphNode;
+    onOpen?: ((id: string) => void) | undefined;
+    onFocusItem: (id: string) => void;
+    /** The `@path` mention this card inserts into the prompt. */
+    mention?: string | undefined;
+    onMentionDrag: MentionDrag;
+  },
   "code"
 >;
 
 const fitOptions = {
   padding: { top: "24px", right: "24px", bottom: "24px", left: "56px" },
-  maxZoom: 0.82,
-  minZoom: 0.025,
+  maxZoom: OVERVIEW_MAX_FIT,
+  minZoom: OVERVIEW_MIN_FIT,
 } as const;
-// Above this, only project-to-project links stay visible until a card is hovered or selected.
+// Keep workspace and boundary links visible even with many local connections.
 const DENSE_EDGES = 40;
 const hiddenHandle = { opacity: 0, pointerEvents: "none" } as const;
 const handles = (["source", "target"] as const).flatMap((type) =>
@@ -59,7 +70,7 @@ const handles = (["source", "target"] as const).flatMap((type) =>
 );
 
 function FileNode({
-  data: { node, onFocusItem },
+  data: { node, onFocusItem, onOpen, mention, onMentionDrag },
   selected,
 }: NodeProps<FlowNode>) {
   if (node.kind === "boundary") {
@@ -77,67 +88,98 @@ function FileNode({
     );
   }
   const isFolder = node.kind === "folder";
-  const canOpen = isFolder || node.kind === "repository";
+  const isProject = node.kind === "repository";
+  const openLabel = isProject
+    ? "Open project"
+    : isFolder
+      ? "Open folder"
+      : "Open file";
   const Icon =
     node.kind === "package"
       ? Package
       : node.kind === "api"
         ? Network
-        : canOpen
+        : isFolder || isProject
           ? Folder
           : FileCode;
   return (
-    <div
-      data-code-folder={canOpen ? node.id : undefined}
-      className={`w-40 rounded-lg border bg-card px-3 py-2 ${selected ? "border-primary ring-2 ring-primary/30" : node.kind === "repository" ? "border-primary/45" : "border-border"}`}
+    <HoverCard
+      content={
+        mention ? "Drag into the prompt or press M to mention" : undefined
+      }
     >
-      {handles}
-      <div className="flex items-center gap-2">
-        <Icon
-          aria-hidden="true"
-          className="size-3.5 shrink-0 text-muted-foreground"
-        />
-        <p className="min-w-0 flex-1 text-sm font-medium">
-          <ExtendingText>{node.label}</ExtendingText>
-        </p>
-        {node.packageUrl && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            className="nodrag nopan"
-            aria-label={`Open ${node.label} package page`}
-            aria-description={node.subtitle}
-            title="Open package page in Browser"
-            onClick={(event) => {
-              event.stopPropagation();
-              if (node.packageUrl) openWebLink(node.packageUrl);
-            }}
-          >
-            <ExternalLink aria-hidden="true" />
-          </Button>
-        )}
-        {canOpen && (
-          <ChevronRight
+      <div
+        data-code-open={onOpen ? node.id : undefined}
+        data-code-mention={mention}
+        onPointerDown={
+          mention
+            ? (event) => onMentionDrag(event, mention, node.label)
+            : undefined
+        }
+        className={`w-40 rounded-lg border bg-card px-3 py-2 ${mention ? "cursor-grab active:cursor-grabbing " : ""}${selected ? "border-primary ring-2 ring-primary/30" : node.kind === "repository" ? "border-primary/45" : "border-border"}`}
+      >
+        {handles}
+        <div className="flex items-center gap-2">
+          <Icon
             aria-hidden="true"
-            className="size-3 shrink-0 text-muted-foreground"
+            className={`size-3.5 shrink-0 ${isProject || node.kind === "api" ? "text-primary" : "text-muted-foreground"}`}
           />
+          <p className="min-w-0 flex-1 text-sm font-medium">
+            <ExtendingText>{node.label}</ExtendingText>
+          </p>
+          {onOpen && (
+            <HoverCard content={openLabel} side="top">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="nodrag nopan"
+                aria-label={`${openLabel}: ${node.label}`}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpen(node.id);
+                }}
+              >
+                <ChevronRight aria-hidden="true" />
+              </Button>
+            </HoverCard>
+          )}
+        </div>
+        {isFolder && (
+          <p className="mt-1 text-xs text-muted-foreground">
+            {node.fileCount} {node.fileCount === 1 ? "file" : "files"}
+          </p>
+        )}
+        {node.subtitle && (
+          <div className="mt-1 flex items-center justify-between gap-1">
+            <p
+              className={`min-w-0 text-xs text-muted-foreground ${node.kind === "package" ? "font-mono" : ""}`}
+            >
+              <ExtendingText>{node.subtitle}</ExtendingText>
+            </p>
+            {node.packageUrl && (
+              <HoverCard content="Open package page in Browser" side="top">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  className="nodrag nopan"
+                  aria-label={`Open ${node.label} package page`}
+                  aria-description={node.subtitle}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (node.packageUrl) openWebLink(node.packageUrl);
+                  }}
+                >
+                  <ExternalLink aria-hidden="true" />
+                </Button>
+              </HoverCard>
+            )}
+          </div>
         )}
       </div>
-      {isFolder && (
-        <p className="mt-1 text-xs text-muted-foreground">
-          {node.fileCount} {node.fileCount === 1 ? "file" : "files"}
-        </p>
-      )}
-      {node.subtitle && (
-        <p
-          className={`mt-1 truncate text-xs text-muted-foreground ${node.kind === "package" ? "font-mono" : ""}`}
-          title={node.subtitle}
-        >
-          {node.subtitle}
-        </p>
-      )}
-    </div>
+    </HoverCard>
   );
 }
 
@@ -145,113 +187,110 @@ const nodeTypes = { code: FileNode };
 
 export function CodeGraphCanvas({
   graph,
-  onOpenFolder,
-  onSelectionChange,
+  onOpenNode,
+  focusedProject,
+  selectedIds,
+  onSelect,
   onMoveEnd,
   onFocusItem,
-  focusRequest,
+  initialViewport,
+  mentionFor,
+  onMentionDrag,
 }: {
-  graph: Graph;
-  onOpenFolder?: (id: string) => void;
+  graph: VisibleGraph;
+  mentionFor: (node: GraphNode) => string | undefined;
+  onMentionDrag: MentionDrag;
+  onOpenNode: (id: string) => void;
+  focusedProject: string;
   onFocusItem: (id: string) => void;
-  /** A new object selects its id, even when the same item is requested again. */
-  focusRequest?: { id: string } | undefined;
-  onSelectionChange: (items: GraphContextItem[]) => void;
+  selectedIds: string[];
+  onSelect: (ids: string[]) => void;
   onMoveEnd: OnMove;
+  initialViewport: Viewport | null;
 }) {
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const selected = new Set(selectedIds);
   const [hovered, setHovered] = useState<string | null>(null);
-  const [handledRequest, setHandledRequest] = useState(focusRequest);
-  if (focusRequest !== handledRequest) {
-    setHandledRequest(focusRequest);
-    if (focusRequest) setSelected(new Set([focusRequest.id]));
-  }
   // Nodes are rebuilt each render; pass back measured sizes so edges keep their anchors.
   const [measured, setMeasured] = useState<
     ReadonlyMap<string, { width: number; height: number }>
   >(() => new Map());
-  const kinds = new Map(graph.nodes.map(({ id, kind }) => [id, kind]));
-  const dense = graph.edges.length > DENSE_EDGES;
-  const active = new Set(selected);
-  if (hovered) active.add(hovered);
-  const touchesActive = ({ source, target }: Graph["edges"][number]) =>
-    active.has(source) || active.has(target);
+  const graphNodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  const dense = graph.edges.length > (focusedProject ? DENSE_EDGES : 16);
+  const active = new Set([...selected].filter((id) => graphNodes.has(id)));
+  if (hovered && graphNodes.has(hovered)) active.add(hovered);
+  const trace = traceGraph(graph.edges, active);
+  const isContextLink = ({ source, target }: VisibleGraph["edges"][number]) => {
+    const from = graphNodes.get(source)?.kind;
+    const to = graphNodes.get(target)?.kind;
+    return (
+      (from === "repository" && to === "repository") ||
+      from === "boundary" ||
+      to === "boundary"
+    );
+  };
   const shownEdges = dense
     ? graph.edges.filter(
-        (edge) =>
-          touchesActive(edge) ||
-          (kinds.get(edge.source) === "repository" &&
-            kinds.get(edge.target) === "repository"),
+        (edge) => trace.links.has(edge.id) || isContextLink(edge),
       )
     : graph.edges;
-  const related = new Set(active);
-  for (const edge of shownEdges) {
-    if (!touchesActive(edge)) continue;
-    related.add(edge.source);
-    related.add(edge.target);
-  }
-  const dimNodes = dense && active.size > 0;
+  const tracing = trace.links.size > 0;
   const nodes: FlowNode[] = graph.nodes.map((node) => {
     const size = measured.get(node.id);
+    const mention = mentionFor(node);
+    const onOpen =
+      node.kind === "folder" ||
+      node.kind === "file" ||
+      (node.kind === "repository" && node.id !== focusedProject)
+        ? onOpenNode
+        : undefined;
     return {
       selected: selected.has(node.id),
       selectable: node.kind !== "boundary",
       focusable: node.kind !== "boundary",
       className: "nopan transition-opacity",
-      ...(dimNodes && !related.has(node.id) && { style: { opacity: 0.3 } }),
+      ...(tracing &&
+        !trace.nodes.has(node.id) &&
+        node.kind !== "boundary" && { style: { opacity: 0.35 } }),
       ...(size && { measured: size }),
       id: node.id,
       type: "code",
-      data: { node, onFocusItem },
-      position: { x: node.column * 216, y: node.row * 84 },
+      data: { node, onFocusItem, onOpen, mention, onMentionDrag },
+      position: { x: node.column * COLUMN_WIDTH, y: node.row * ROW_HEIGHT },
       ariaLabel:
         node.kind === "folder"
-          ? `${node.label}, folder, ${node.fileCount} files. Enter to open.`
-          : `${node.label}, ${node.kind}${node.subtitle ? `, ${node.subtitle}` : ""}${node.kind === "repository" ? ". Enter to zoom in." : ""}`,
+          ? `${node.label}, folder, ${node.fileCount} files. Enter to open.${mention ? " M to mention." : ""}`
+          : `${node.label}, ${node.kind === "repository" ? "project" : node.kind}${node.subtitle ? `, ${node.subtitle}` : ""}${onOpen ? ". Enter to open." : ""}${mention ? ". M to mention." : ""}`,
     };
   });
-  const columns = new Map(graph.nodes.map(({ id, column }) => [id, column]));
   const edges: Edge[] = shownEdges.map((edge) => {
-    const source = columns.get(edge.source) ?? 0;
-    const target = columns.get(edge.target) ?? 0;
-    const stroke =
-      dimNodes && touchesActive(edge)
-        ? "var(--primary)"
-        : "var(--muted-foreground)";
+    const source = graphNodes.get(edge.source)?.column ?? 0;
+    const target = graphNodes.get(edge.target)?.column ?? 0;
+    const highlighted = trace.links.has(edge.id);
+    const context = isContextLink(edge);
+    const stroke = highlighted ? "var(--primary)" : "var(--muted-foreground)";
     return {
       id: edge.id,
       source: edge.source,
       target: edge.target,
       sourceHandle: target < source ? Position.Left : Position.Right,
       targetHandle: target > source ? Position.Left : Position.Right,
-      label: edge.label,
+      label: highlighted || (!tracing && context) ? edge.label : undefined,
       ariaLabel: edge.description,
       selectable: false,
       markerEnd: {
         type: MarkerType.ArrowClosed,
         color: stroke,
       },
-      style: { stroke, strokeWidth: 1.5 },
+      style: {
+        stroke,
+        strokeWidth: highlighted ? 2 : 1.5,
+        opacity: highlighted || context ? 1 : tracing ? 0.18 : 0.65,
+      },
       labelStyle: { fill: "var(--foreground)", fontSize: 11 },
       labelBgStyle: { fill: "var(--card)" },
       labelBgPadding: [4, 2],
     };
   });
-
-  const handleSelection = useCallback<OnSelectionChangeFunc<FlowNode>>(
-    ({ nodes }) => {
-      onSelectionChange(
-        nodes.map(
-          ({
-            data: {
-              node: { id, label, detail },
-            },
-          }) => ({ id, label, detail }),
-        ),
-      );
-    },
-    [onSelectionChange],
-  );
 
   function selectNodes(changes: NodeChangeset<FlowNode>) {
     const sizes = changes.getByType("dimensions");
@@ -266,14 +305,12 @@ export function CodeGraphCanvas({
     }
     const selection = changes.getByType("select");
     if (!selection.length) return;
-    setSelected((previous) => {
-      const next = new Set(previous);
-      for (const change of selection) {
-        if (change.selected) next.add(change.id);
-        else next.delete(change.id);
-      }
-      return next;
-    });
+    const next = new Set(selectedIds.filter((id) => graphNodes.has(id)));
+    for (const change of selection) {
+      if (change.selected) next.add(change.id);
+      else next.delete(change.id);
+    }
+    onSelect([...next]);
   }
 
   return (
@@ -282,14 +319,18 @@ export function CodeGraphCanvas({
       edges={edges}
       onNodesChange={selectNodes}
       nodeTypes={nodeTypes}
-      fitView
+      fitView={!initialViewport}
       fitViewOptions={fitOptions}
+      {...(initialViewport && { defaultViewport: initialViewport })}
       minZoom={0.025}
       maxZoom={3}
       nodesDraggable={false}
       zoomOnDoubleClick={false}
       onlyRenderVisibleElements
-      onMoveEnd={onMoveEnd}
+      onMoveEnd={(event, viewport) => {
+        setHovered(null);
+        onMoveEnd(event, viewport);
+      }}
       proOptions={{ hideAttribution: true }}
       nodesConnectable={false}
       nodesFocusable
@@ -297,24 +338,11 @@ export function CodeGraphCanvas({
       deleteKeyCode={null}
       selectionKeyCode="Shift"
       multiSelectionKeyCode={["Control", "Meta"]}
-      onSelectionChange={handleSelection}
       onNodeMouseEnter={(_, { id }) => setHovered(id)}
       onNodeMouseLeave={() => setHovered(null)}
-      onNodeDoubleClick={(_, { data: { node } }) => {
-        if (node.kind === "folder" || node.kind === "repository")
-          onOpenFolder?.(node.id);
-      }}
+      onNodeDoubleClick={(_, { data: { node, onOpen } }) => onOpen?.(node.id)}
     >
       <Background gap={20} size={1} />
-      <Controls showInteractive={false} showFitView={false} />
-      {dense && !active.size && (
-        <Panel
-          position="bottom-right"
-          className="pointer-events-none rounded-md bg-background/90 px-2 py-1 text-xs text-muted-foreground"
-        >
-          Hover or select a card to see its connections
-        </Panel>
-      )}
     </ReactFlow>
   );
 }

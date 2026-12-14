@@ -3,7 +3,7 @@ import { realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { SymbolLookupError } from "./code-navigation.js";
+import { checkWorkspacePath, SymbolLookupError, workspacePathProblem } from "./code-navigation.js";
 import { lspCodeActions, lspSymbolAction } from "./lsp-actions.js";
 import { projectSetupIssue, serverProject, serverSetupIssue } from "./lsp-discovery.js";
 import { prepareLauncher } from "./lsp-launchers.js";
@@ -142,6 +142,7 @@ export class LspNavigator {
   }
 
   label(path) {
+    checkWorkspacePath(path);
     return relative(this.cwd, path).replaceAll("\\", "/");
   }
 
@@ -207,6 +208,7 @@ export class LspNavigator {
     const file = await realpath(resolved);
     const workspace = await realpath(this.cwd);
     if (!inside(workspace, file)) throw new SymbolLookupError("Pass a source file inside the workspace.");
+    checkWorkspacePath(file);
     const angular = id === "angular";
     const language = angular && action === "diagnostics" ? "html" : server.language ?? id;
     const root = serverProject(id, workspace, file);
@@ -352,7 +354,7 @@ export class LspNavigator {
     const barrier = project.server.referencesBarrier;
     if (barrier) await project.client.request(barrier.method, barrier.params, signal);
     const refs = await navigate("textDocument/references", { position, context: { includeDeclaration: true } });
-    const locations = locationsOf(refs, project, workspace);
+    const locations = locationsOf(refs, project, workspace).filter(({ file }) => !workspacePathProblem(file));
     const page = locations.slice(skip, skip + pageSize);
     const text = await referenceLabels(page, project, workspace, (file) => this.label(file), signal);
     if (skip + pageSize < locations.length) text.push(`[Use skip=${skip + pageSize} for more.]`);

@@ -3,7 +3,10 @@ import { App } from "./app";
 import { Button } from "./components/ui/button";
 import { ToastProvider } from "./components/ui/toast";
 import { initializeTracePreference } from "./engine/run-trace";
-import { loadDesktopPreferences } from "./settings/desktop-preferences";
+import {
+  loadDesktopPreferences,
+  recoverDesktopPreferences,
+} from "./settings/desktop-preferences";
 import "./styles.css";
 
 const root = document.getElementById("root");
@@ -27,6 +30,18 @@ void loadDesktopPreferences()
         </h1>
         <p role="alert">{String(error)}</p>
         <Button onClick={() => location.reload()}>Try again</Button>
+        {String(error).includes("Desktop settings file is invalid") && (
+          <Button
+            variant="outline"
+            onClick={() =>
+              void recoverDesktopPreferences()
+                .then(() => location.reload())
+                .catch((failure: unknown) => window.alert(String(failure)))
+            }
+          >
+            Back up and reset settings
+          </Button>
+        )}
       </main>,
     );
   });

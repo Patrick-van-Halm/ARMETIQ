@@ -2,8 +2,8 @@ import { ChevronDown, ChevronUp, Plus, Repeat2, X } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { OptionSelect } from "../components/option-select";
 import { Button } from "../components/ui/button";
+import { HoverCard } from "../components/ui/hover-card";
 import { Label } from "../components/ui/label";
-import { RevealLabel } from "../components/ui/reveal-label";
 import { Textarea } from "../components/ui/textarea";
 import { firstLoopStep, type LoopPlan } from "../engine/iterative-prompt";
 
@@ -89,21 +89,18 @@ export function IterativePromptPanel({
             Runs these prompts in order. Each step waits for the previous reply.
           </p>
         </div>
-        <Button
-          type="button"
-          size="icon-sm"
-          variant="ghost"
-          aria-label="Close loop editor"
-          aria-keyshortcuts="Escape"
-          className="group/reveal relative hover:z-10 focus-visible:z-10"
-          onClick={onClose}
-        >
-          <RevealLabel className="pr-9">
-            Close
-            <span className="font-normal text-muted-foreground">Esc</span>
-          </RevealLabel>
-          <X aria-hidden="true" className="relative" />
-        </Button>
+        <HoverCard content="Close (Esc)" side="bottom" align="end">
+          <Button
+            type="button"
+            size="icon-sm"
+            variant="ghost"
+            aria-label="Close loop editor"
+            aria-keyshortcuts="Escape"
+            onClick={onClose}
+          >
+            <X aria-hidden="true" />
+          </Button>
+        </HoverCard>
       </div>
       {prompts.length ? (
         <ol className="space-y-2">
@@ -137,46 +134,48 @@ export function IterativePromptPanel({
                 }}
               />
               <div className="mt-0.5 flex shrink-0 items-center gap-0.5">
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  aria-label={`Move prompt ${index + 1} up`}
-                  aria-disabled={index === 0}
-                  className="aria-disabled:opacity-50 group/reveal relative hover:z-10 focus-visible:z-10"
-                  onClick={() => move(index, -1)}
-                >
-                  <RevealLabel className="pr-9">Move up</RevealLabel>
-                  <ChevronUp aria-hidden="true" className="relative" />
-                </Button>
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  aria-label={`Move prompt ${index + 1} down`}
-                  aria-disabled={index === prompts.length - 1}
-                  className="aria-disabled:opacity-50 group/reveal relative hover:z-10 focus-visible:z-10"
-                  onClick={() => move(index, 1)}
-                >
-                  <RevealLabel className="pr-9">Move down</RevealLabel>
-                  <ChevronDown aria-hidden="true" className="relative" />
-                </Button>
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  aria-label={`Remove prompt ${index + 1}`}
-                  className="group/reveal relative hover:z-10 focus-visible:z-10"
-                  onClick={() =>
-                    onChange({
-                      ...plan,
-                      prompts: prompts.filter((row) => row.id !== id),
-                    })
-                  }
-                >
-                  <RevealLabel className="pr-9">Remove prompt</RevealLabel>
-                  <X aria-hidden="true" className="relative" />
-                </Button>
+                <HoverCard content="Move up" side="top">
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={`Move prompt ${index + 1} up`}
+                    aria-disabled={index === 0}
+                    className="aria-disabled:opacity-50"
+                    onClick={() => move(index, -1)}
+                  >
+                    <ChevronUp aria-hidden="true" />
+                  </Button>
+                </HoverCard>
+                <HoverCard content="Move down" side="top">
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={`Move prompt ${index + 1} down`}
+                    aria-disabled={index === prompts.length - 1}
+                    className="aria-disabled:opacity-50"
+                    onClick={() => move(index, 1)}
+                  >
+                    <ChevronDown aria-hidden="true" />
+                  </Button>
+                </HoverCard>
+                <HoverCard content="Remove prompt" side="top" align="end">
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={`Remove prompt ${index + 1}`}
+                    onClick={() =>
+                      onChange({
+                        ...plan,
+                        prompts: prompts.filter((row) => row.id !== id),
+                      })
+                    }
+                  >
+                    <X aria-hidden="true" />
+                  </Button>
+                </HoverCard>
               </div>
             </li>
           ))}

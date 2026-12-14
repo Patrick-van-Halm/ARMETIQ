@@ -3,13 +3,18 @@ import { isDialogOpen } from "@/lib/modal";
 import type { CheckoutSessions } from "../engine/pi-events";
 import { canChangeSession } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
-import { visibleSessions } from "./checkout-session-list";
+import {
+  groupedSidebarSessions,
+  visibleSessions,
+} from "./history/history-groups";
 
 export function useWorkspaceNavigation(
   pi: ReturnType<typeof usePiWorkspace>,
   checkouts: CheckoutSessions[],
   blocked: boolean,
   showArchived: boolean,
+  today: Date,
+  pins: readonly string[],
 ) {
   useEffect(() => {
     const { state } = pi;
@@ -49,7 +54,12 @@ export function useWorkspaceNavigation(
       ) {
         event.preventDefault();
         // Ignore selection priority so moving between sessions doesn't reshuffle the shortcut order.
-        const sessions = visibleSessions(active, pi);
+        const sessions = groupedSidebarSessions(
+          visibleSessions(active, pi),
+          today,
+          pins,
+          false,
+        );
         const current = sessions.findIndex(({ item }) => item.id === activeId);
         const next =
           event.key === "ArrowDown"
@@ -62,5 +72,5 @@ export function useWorkspaceNavigation(
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [pi, checkouts, blocked, showArchived]);
+  }, [pi, checkouts, blocked, showArchived, today, pins]);
 }

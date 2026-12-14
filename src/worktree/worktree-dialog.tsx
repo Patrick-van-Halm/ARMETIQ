@@ -1,30 +1,41 @@
-import { FolderX, GitBranch, MessageSquare, Trash2 } from "lucide-react";
-import { useRef, useState } from "react";
-import { ExtendingText } from "@/components/ui/extending-text";
+import { invoke } from "@tauri-apps/api/core";
+import { Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "../components/ui/dialog";
 import { InlineError } from "../components/ui/inline-error";
-import { Input } from "../components/ui/input";
-import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupInput,
-} from "../components/ui/input-group";
 import { Label } from "../components/ui/label";
 import { ModalToaster } from "../components/ui/toast";
+import { displayPath } from "../display-path";
+import { errorText } from "../engine/pi-events";
 import { canChangeSession } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
 import type { WorktreeEdit, WorktreeRemoval } from "./pi-worktrees";
+import {
+  type MemberChoice,
+  StackWorktreeMembers,
+} from "./stack-worktree-members";
+import { WorktreeNameFields } from "./worktree-name-fields";
+import {
+  useWorktreeDestination,
+  WorktreeDetails,
+  type WorktreePreview,
+} from "./worktree-preview";
+import { WorktreeRemovalSummary } from "./worktree-removal-summary";
 import { branchPrefix, saveWorktreeLabel } from "./worktree-settings";
 
 export function WorktreeDialog({
   pi,
   target,
+  initialMember,
+  onCreated,
   onClose,
 }: {
   pi: ReturnType<typeof usePiWorkspace>;
   target: WorktreeEdit | WorktreeRemoval | undefined;
+  initialMember?: string | undefined;
+  onCreated?: (root: string) => void;
   onClose: () => void;
 }) {
   // Editing can hand off to deletion without closing the dialog.
@@ -32,8 +43,21 @@ export function WorktreeDialog({
   const removal = current && "action" in current ? current : undefined;
   const edit = current && !("action" in current) ? current : undefined;
   const cleanup = removal?.action === "cleanup";
-  const removeLabel = cleanup ? "Clean up worktree" : "Delete worktree";
-  const sessionCount = removal?.sessions;
+  const [workspace] = useState(() => pi.state.workspace);
+  const stack = Boolean(workspace?.stackName);
+  const kind = stack ? "worktree group" : "worktree";
+  const removeLabel = cleanup ? "Clean up worktree" : `Delete ${kind}`;
+  const branchReadOnly = stack && edit?.root === workspace?.root;
+  const [choices, setChoices] = useState<MemberChoice[]>(() =>
+    (workspace?.stackRepos ?? []).map((repository, index) => ({
+      repository,
+      index,
+      base: "",
+      included:
+        !initialMember ||
+        workspace?.stackMembers?.[index]?.label === initialMember,
+    })),
+  );
   const [prefix] = useState(() => {
     const configuredPrefix = branchPrefix();
     return !edit || edit.branch.startsWith(configuredPrefix)
@@ -55,8 +79,72 @@ export function WorktreeDialog({
       ? document.activeElement
       : null,
   );
-  const pending = pi.state.operation === "worktree";
+  const destination = useWorktreeDestination(!current);
+  const inspectionTarget = removal ?? edit?.removal;
+  const [inspection, setInspection] = useState<
+    { preview: WorktreePreview } | { error: string }
+  >();
+  const [attempt, setAttempt] = useState(0);
+  const [closingSession, setClosingSession] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: attempt explicitly retries this inspection.
+  useEffect(() => {
+    if (!inspectionTarget) return;
+    let live = true;
+    void invoke<WorktreePreview>("inspect_worktree", {
+      root: inspectionTarget.root,
+      cleanup: inspectionTarget.action === "cleanup",
+    }).then(
+      (preview) => {
+        if (live) setInspection({ preview });
+      },
+      (error: unknown) => {
+        if (live)
+          setInspection({
+            error: errorText(error, "Could not inspect the worktree."),
+          });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [inspectionTarget, attempt]);
+  const preview =
+    inspection && "preview" in inspection ? inspection.preview : undefined;
+  const pending = pi.state.operation === "worktree" || closingSession;
+  const folderName = name.trim() || "(generated name)";
+  const separator = destination?.includes("\\") ? "\\" : "/";
+  const folderPreview = displayPath(
+    destination ? `${destination}${separator}${folderName}` : folderName,
+  );
+
+  async function closeSession(checkout: string, id: string) {
+    setError(null);
+    setClosingSession(true);
+    try {
+      const failure = await pi.closeSavedSession(checkout, id);
+      if (failure) setError(failure);
+      setCanForce(false);
+      setForce(false);
+      setInspection(undefined);
+      setAttempt((value) => value + 1);
+    } catch (failure) {
+      setError(errorText(failure, "Could not close the saved session."));
+    } finally {
+      setClosingSession(false);
+    }
+  }
+
+  function titleFor(checkout: string, id: string) {
+    const found = pi.state.checkouts.find(({ root }) => root === checkout);
+    return found?.sessions.find((session) => session.id === id)?.title || id;
+  }
   const branchValue = branch.trim() || (edit ? "" : name.trim());
+  const members = choices.flatMap(({ included, index, base }) =>
+    included ? [{ index, base: base.trim() }] : [],
+  );
+  const canSave =
+    canChangeSession(pi.state) &&
+    (!stack || Boolean(edit) || members.length > 0);
 
   function close() {
     onClose();
@@ -71,7 +159,15 @@ export function WorktreeDialog({
   async function save() {
     setError(null);
     const result = await pi.saveWorktree(
-      { name, branch: branch.trim(), prefix },
+      {
+        name,
+        branch: branch.trim(),
+        prefix,
+        stackSelection:
+          stack && workspace && !edit
+            ? { checkout: workspace.root, members }
+            : undefined,
+      },
       edit,
     );
     if (result.error) {
@@ -79,7 +175,10 @@ export function WorktreeDialog({
       return;
     }
     if (edit) saveWorktreeLabel(edit.root, name, edit.folder);
-    close();
+    if (!edit && onCreated && result.root) {
+      onClose();
+      onCreated(result.root);
+    } else close();
   }
 
   async function remove() {
@@ -95,6 +194,8 @@ export function WorktreeDialog({
       return;
     }
     if (result.status === "needsForce") setCanForce(true);
+    setInspection(undefined);
+    setAttempt((value) => value + 1);
     setError(result.message);
   }
 
@@ -129,14 +230,16 @@ export function WorktreeDialog({
       >
         <DialogTitle id="worktree-title" className="mb-4 text-lg font-semibold">
           {removalWarning
-            ? "Worktree removed"
+            ? stack
+              ? "Worktree group removed"
+              : "Worktree removed"
             : removal
               ? cleanup
                 ? "Clean up missing worktree?"
-                : "Delete worktree?"
+                : `Delete ${kind}?`
               : edit
-                ? "Edit worktree"
-                : "New worktree"}
+                ? `Edit ${kind}`
+                : `New ${kind}`}
         </DialogTitle>
         {removalWarning ? (
           <div className="space-y-4">
@@ -149,66 +252,45 @@ export function WorktreeDialog({
           </div>
         ) : removal ? (
           <div className="space-y-4">
-            <div id="worktree-removal-help" className="space-y-3 text-sm">
-              <p className="wrap-anywhere">
-                <strong className="font-medium">{removal.label}</strong>
-                <span className="mt-0.5 block font-mono text-xs text-muted-foreground">
-                  {removal.path}
-                </span>
+            <WorktreeRemovalSummary
+              removal={removal}
+              stack={stack}
+              clearConversations={clearConversations}
+              pending={pending}
+              onClearConversationsChange={setClearConversations}
+            />
+            {!inspection && (
+              <p role="status" className="text-sm text-muted-foreground">
+                Inspecting worktree…
               </p>
-              <ul className="space-y-1.5 text-muted-foreground">
-                <li className="flex gap-2">
-                  <FolderX
-                    aria-hidden="true"
-                    className="mt-0.5 size-4 shrink-0"
-                  />
-                  {cleanup
-                    ? "The folder is already gone. This removes it from Git and the sidebar."
-                    : "Deletes the worktree folder from disk."}
-                </li>
-                {removal.branch && (
-                  <li className="flex gap-2">
-                    <GitBranch
-                      aria-hidden="true"
-                      className="mt-0.5 size-4 shrink-0"
-                    />
-                    <span className="min-w-0 wrap-anywhere">
-                      Keeps the branch{" "}
-                      <code className="font-mono text-foreground">
-                        {removal.branch}
-                      </code>
-                      .
-                    </span>
-                  </li>
-                )}
-                <li className="flex gap-2">
-                  <MessageSquare
-                    aria-hidden="true"
-                    className="mt-0.5 size-4 shrink-0"
-                  />
-                  {sessionCount === 0
-                    ? "Has no saved sessions."
-                    : clearConversations
-                      ? `Permanently deletes ${sessionCount === undefined ? "its" : sessionCount} saved ${sessionCount === 1 ? "session" : "sessions"}.`
-                      : `Keeps ${sessionCount === undefined ? "its" : sessionCount} saved ${sessionCount === 1 ? "session" : "sessions"} in Archived.`}
-                </li>
-              </ul>
-            </div>
-            {sessionCount !== 0 && (
-              <Label className="font-normal">
-                <Checkbox
-                  checked={clearConversations}
-                  disabled={pending}
-                  onCheckedChange={(checked) =>
-                    setClearConversations(checked === true)
-                  }
-                />
-                Delete the sessions permanently instead
-              </Label>
+            )}
+            {inspection && "error" in inspection && (
+              <div className="space-y-2">
+                <InlineError message={inspection.error} />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setInspection(undefined);
+                    setAttempt((value) => value + 1);
+                  }}
+                >
+                  Inspect again
+                </Button>
+              </div>
+            )}
+            {preview && (
+              <WorktreeDetails
+                preview={preview}
+                root={removal.root}
+                pending={pending}
+                titleFor={titleFor}
+                closeSession={closeSession}
+              />
             )}
             {error && !canForce && <InlineError message={error} />}
             {canForce && (
-              <div className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm">
+              <div className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm">
                 <p className="wrap-anywhere">{error}</p>
                 <Label className="items-start font-normal">
                   <Checkbox
@@ -233,7 +315,7 @@ export function WorktreeDialog({
                 className="mr-auto text-xs text-muted-foreground"
               >
                 {pending &&
-                  (cleanup ? "Cleaning up worktree…" : "Deleting worktree…")}
+                  (cleanup ? "Cleaning up worktree…" : `Deleting ${kind}…`)}
               </div>
               <Button
                 ref={cancel}
@@ -245,7 +327,13 @@ export function WorktreeDialog({
               </Button>
               <Button
                 variant="destructive"
-                disabled={!canChangeSession(pi.state) || (canForce && !force)}
+                disabled={
+                  pending ||
+                  !preview ||
+                  preview.blockers.length > 0 ||
+                  !canChangeSession(pi.state) ||
+                  (canForce && !force)
+                }
                 onClick={() => void remove()}
               >
                 {force ? "Delete anyway" : removeLabel}
@@ -257,77 +345,55 @@ export function WorktreeDialog({
             className="space-y-4"
             onSubmit={(event) => {
               event.preventDefault();
-              if (canChangeSession(pi.state)) void save();
+              if (canSave) void save();
             }}
           >
-            <div className="space-y-1.5">
-              <Label htmlFor="worktree-name">Worktree name</Label>
-              <Input
-                ref={input}
-                id="worktree-name"
-                value={name}
-                maxLength={48}
-                placeholder={edit?.folder ?? "e.g. login-fix"}
-                autoComplete="off"
-                spellCheck={false}
-                aria-describedby="worktree-name-help"
-                readOnly={pending}
-                onChange={(event) => setName(event.target.value)}
+            <WorktreeNameFields
+              inputRef={input}
+              stack={stack}
+              editing={Boolean(edit)}
+              editFolder={edit?.folder}
+              name={name}
+              branch={branch}
+              prefix={prefix}
+              branchValue={branchValue}
+              branchReadOnly={branchReadOnly}
+              pending={pending}
+              onNameChange={setName}
+              onBranchChange={setBranch}
+            />
+            {!edit && (
+              <p className="text-sm text-muted-foreground">
+                {stack ? "Group folder" : "Worktree folder"}:{" "}
+                <code className="wrap-anywhere font-mono text-foreground">
+                  {folderPreview}
+                </code>
+              </p>
+            )}
+            {edit && preview && (
+              <WorktreeDetails
+                preview={preview}
+                root={edit.root}
+                pending={pending}
+                titleFor={titleFor}
               />
-              <p
-                id="worktree-name-help"
-                className="text-sm text-muted-foreground"
-              >
-                {edit
-                  ? "Changes the sidebar name. The folder and sessions stay in place."
-                  : "Names the folder. Leave blank to generate a name."}
-              </p>
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="worktree-branch">Branch name</Label>
-              <InputGroup>
-                {prefix && (
-                  <InputGroupAddon className="max-w-[45%] font-mono text-xs">
-                    <ExtendingText>{prefix}</ExtendingText>
-                  </InputGroupAddon>
-                )}
-                <InputGroupInput
-                  id="worktree-branch"
-                  value={branch}
-                  required={Boolean(edit)}
-                  maxLength={255}
-                  placeholder={
-                    edit ? undefined : name.trim() || "Same as worktree"
-                  }
-                  autoComplete="off"
-                  spellCheck={false}
-                  aria-describedby="worktree-branch-help"
-                  readOnly={pending}
-                  onChange={(event) => setBranch(event.target.value)}
-                />
-              </InputGroup>
-              <p
-                id="worktree-branch-help"
-                className="text-sm wrap-anywhere text-muted-foreground"
-              >
-                {branchValue ? (
-                  <>
-                    Full branch:{" "}
-                    <code className="font-mono text-foreground">
-                      {prefix}
-                      {branchValue}
-                    </code>
-                  </>
-                ) : edit ? (
-                  "Enter a branch name."
-                ) : (
-                  "Uses the worktree name."
-                )}
-              </p>
-            </div>
+            )}
+            {stack && !edit && (
+              <StackWorktreeMembers
+                choices={choices}
+                pending={pending}
+                onChange={(choice) =>
+                  setChoices((current) =>
+                    current.map((entry) =>
+                      entry.index === choice.index ? choice : entry,
+                    ),
+                  )
+                }
+              />
+            )}
             {error && <InlineError message={error} />}
             <div role="status" className="text-sm text-muted-foreground">
-              {pending && (edit ? "Saving worktree…" : "Creating worktree…")}
+              {pending && (edit ? `Saving ${kind}…` : `Creating ${kind}…`)}
             </div>
             <div className="flex flex-wrap justify-end gap-2">
               {edit?.removal && (
@@ -344,14 +410,14 @@ export function WorktreeDialog({
                   <Trash2 aria-hidden="true" />
                   {edit.removal.action === "cleanup"
                     ? "Clean up worktree…"
-                    : "Delete worktree…"}
+                    : `Delete ${kind}…`}
                 </Button>
               )}
               <Button variant="ghost" disabled={pending} onClick={close}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={!canChangeSession(pi.state)}>
-                {edit ? "Save changes" : "Create worktree"}
+              <Button type="submit" disabled={!canSave}>
+                {edit ? "Save changes" : `Create ${kind}`}
               </Button>
             </div>
           </form>

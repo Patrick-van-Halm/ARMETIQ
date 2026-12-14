@@ -8,11 +8,14 @@ export function useBranchWatch(
   root: string | undefined,
   update: (reduce: (state: Model) => Model) => void,
   refreshSessions: (showLoading?: boolean) => Promise<void>,
+  refreshFiles: () => void,
+  stack: boolean,
 ) {
   useEffect(() => {
     if (!root) return;
     let active = true;
     const sync = async () => {
+      if (stack) return;
       const branch = await invoke<string | null>("workspace_branch", { root });
       let changed = false;
       update((state) => {
@@ -26,7 +29,9 @@ export function useBranchWatch(
       if (changed) await refreshSessions(false);
     };
     const unlisten = listen<string>("workspace-branch-changed", (event) => {
-      if (event.payload === root) sync().catch(() => undefined);
+      if (!active || event.payload !== root) return;
+      refreshFiles();
+      sync().catch(() => undefined);
     });
     unlisten
       .then(() => invoke("watch_branch"))
@@ -37,5 +42,5 @@ export function useBranchWatch(
       active = false;
       unlisten.then((stop) => stop()).catch(() => undefined);
     };
-  }, [root, update, refreshSessions]);
+  }, [root, update, refreshSessions, refreshFiles, stack]);
 }

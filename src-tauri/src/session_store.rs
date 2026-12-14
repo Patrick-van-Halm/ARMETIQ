@@ -12,6 +12,17 @@ use uuid::Uuid;
 use crate::{SessionSummary, workspace::Workspace};
 
 pub(crate) fn app_data(app: &AppHandle) -> Result<PathBuf, String> {
+    // Let off-screen development checks use throwaway history and preferences.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ARMETIQ_BACKGROUND_WINDOW").is_some()
+        && let Some(sandbox) = std::env::var_os("ARMETIQ_UI_TEST_DATA")
+    {
+        let path = PathBuf::from(sandbox);
+        if !path.is_absolute() || !path.starts_with(std::env::temp_dir()) {
+            return Err("The test profile must be in the temporary directory.".into());
+        }
+        return Ok(path);
+    }
     app.path()
         .app_data_dir()
         .map_err(|err| format!("Could not locate desktop app data: {err}"))
@@ -149,6 +160,23 @@ fn archiving_checkout_conversations_preserves_history() {
 
 #[cfg(test)]
 #[test]
+fn draft_survives_pruning_and_manual_name_takes_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join(Uuid::new_v4().to_string());
+    fs::create_dir(&session).unwrap();
+    fs::write(session.join("composer.json"), r#"{"draft":"not sent"}"#).unwrap();
+    prune_unused_sessions(dir.path(), |_| false);
+    let list = load_sessions(dir.path()).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].empty);
+    assert_eq!(list[0].title, "Unsent draft");
+    fs::write(session.join("manual-title.txt"), "My own name").unwrap();
+    fs::write(session.join("title.txt"), "Generated later").unwrap();
+    assert_eq!(load_sessions(dir.path()).unwrap()[0].title, "My own name");
+}
+
+#[cfg(test)]
+#[test]
 fn pruning_removes_only_unused_session_folders() {
     let fixture = tempfile::tempdir().unwrap();
     let unused = fixture.path().join(Uuid::new_v4().to_string());
@@ -280,7 +308,8 @@ pub(crate) fn load_sessions(dir: &Path) -> Result<Vec<SessionSummary>, String> {
             })
             .collect();
         // A session folder exists from the moment it opens; these markers mean it was used.
-        let empty = logs.is_empty() && !path.join("title.txt").exists();
+        let draft = path.join("composer.json").is_file();
+        let empty = logs.is_empty() && !draft && !path.join("title.txt").exists();
         let updated = logs
             .into_iter()
             .max()
@@ -289,11 +318,14 @@ pub(crate) fn load_sessions(dir: &Path) -> Result<Vec<SessionSummary>, String> {
         let updated_at = updated
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_millis().min(u64::MAX as u128) as u64);
-        let title = fs::read_to_string(path.join("title.txt"))
+        let title = fs::read_to_string(path.join("manual-title.txt"))
+            .or_else(|_| fs::read_to_string(path.join("title.txt")))
             .ok()
             .filter(|text| !text.trim().is_empty())
             .unwrap_or_else(|| {
-                if empty {
+                if draft && times.last.is_none() {
+                    "Unsent draft"
+                } else if empty {
                     "New session"
                 } else {
                     "Untitled session"

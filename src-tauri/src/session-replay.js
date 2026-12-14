@@ -1,3 +1,4 @@
+import { checkpointType } from "./stack-task-state.js";
 import { redactTranscriptValue, registerTranscriptRedaction } from "./transcript-redaction.js";
 
 const notice = "armetiq-history:";
@@ -7,6 +8,18 @@ const maxBatchBytes = 6 * 1024 * 1024;
 function encodedBytes(json) {
   // The notification embeds JSON as a string, so count its escaped UTF-8 bytes.
   return Buffer.byteLength(JSON.stringify(json)) - 2;
+}
+
+function* replayMessages(manager) {
+  yield* manager.buildSessionProjection().messages;
+  if (!manager.getBranch) return;
+  const latest = new Map();
+  for (const { type, customType, data } of manager.getBranch()) {
+    if (type !== "custom" || customType !== checkpointType || typeof data?.id !== "string") continue;
+    latest.delete(data.id);
+    latest.set(data.id, { id: data.id, repo: data.repo, status: data.status, result: data.result, pullRequests: data.pullRequests, subagent: data.subagent });
+  }
+  for (const data of latest.values()) yield { type: "custom", customType: checkpointType, data };
 }
 
 export default function (pi) {
@@ -64,15 +77,23 @@ export default function (pi) {
         batch = [];
         bytes = 2;
       };
-      for (const message of ctx.sessionManager.buildSessionProjection().messages) {
-        let json = JSON.stringify(message.role === "toolResult" ? redactTranscriptValue(message) : message);
+      for (const message of replayMessages(ctx.sessionManager)) {
+        const checkpoint = message.customType === checkpointType && message.type === "custom";
+        const workerReport = message.customType === "armetiq-subagent";
+        let json = JSON.stringify(checkpoint || workerReport || message.role === "toolResult" ? redactTranscriptValue(message) : message);
         let size = encodedBytes(json);
         if (size + 2 > maxBatchBytes) {
-          json = JSON.stringify({
-            role: message.role,
-            timestamp: message.timestamp,
-            content: [{ type: "text", text: "[Message too large to display.]" }],
-          });
+          if (checkpoint) {
+            const { id, repo, status } = message.data;
+            json = JSON.stringify(redactTranscriptValue({ type: "custom", customType: checkpointType, data: { id, repo, status } }));
+            if (encodedBytes(json) + 2 > maxBatchBytes) continue;
+          } else {
+            json = JSON.stringify({
+              role: message.role,
+              timestamp: message.timestamp,
+              content: [{ type: "text", text: "[Message too large to display.]" }],
+            });
+          }
           size = encodedBytes(json);
         }
         if (bytes + size + 1 > maxBatchBytes) flush();

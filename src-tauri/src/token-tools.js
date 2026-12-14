@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import {
   createFindToolDefinition,
   createGrepToolDefinition,
@@ -9,7 +9,7 @@ import {
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { CodeNavigator, findTsServer } from "./code-navigation.js";
+import { CodeNavigator, excludedWorkspaceGlobs, findTsServer } from "./code-navigation.js";
 import { registerCodeTool } from "./code-tool.js";
 import { registerCodeGraph } from "./graph-tool.js";
 import { auditInstructions } from "./instruction-audit.js";
@@ -17,12 +17,13 @@ import { localContracts } from "./local-contracts.js";
 import { LspNavigator } from "./lsp-navigation.js";
 import { offerLanguageServerSetup } from "./lsp-install.js";
 import { installedServers } from "./lsp-servers.js";
-import { MutationChecker } from "./mutation-check.js";
-import { outputStyle } from "./output-style.js";
-import { ripgrepOptions, searchWithRipgrep, workspacePath } from "./ripgrep-options.js";
+import { MutationChecker, noteEdits } from "./mutation-check.js";
+import { restorePlanCheckpoint, sessionOutputStyle } from "./output-style.js";
+import { isRipgrepReadError, ripgrepOptions, searchWithRipgrep, workspacePath } from "./ripgrep-options.js";
 import { clipScriptOutput, plainCodemodeResult } from "./codemode-output.js";
 import { enclosingBlocks } from "./enclosing-blocks.js";
 import { registerFileTools } from "./file-tools.js";
+import { checkoutLogPath, checkoutLogReference } from "./run-output.js";
 import { shellLookup, shellLookupReason } from "./shell-lookup.js";
 import { registerWorkspaceTools } from "./workspace-tools.js";
 import { exposure } from "./tool-exposure.js";
@@ -53,7 +54,7 @@ function collapseRepeated(lines) {
   return rows.join("\n");
 }
 
-export function condenseOutput(text, save, status) {
+export function condenseOutput(text, save, status, directCheckout = false) {
   if (text.length <= condenseAfterChars) return null;
   const lines = text.split("\n");
   const head = lines[0].slice(0, 180).trimEnd();
@@ -79,7 +80,7 @@ export function condenseOutput(text, save, status) {
   if (!path) return null;
   return [
     `${status ? `${status} · ` : ""}Preview of ${text.length} characters`,
-    `Full log: ${path} (grep or read; do not rerun for output)`,
+    `Full log: ${path} (${directCheckout ? "grep or read in this checkout" : "grep or read"}; do not rerun for output)`,
     head,
     ...(signals.size ? ["Diagnostics:", ...signals] : []),
     "[Output omitted]",
@@ -125,12 +126,12 @@ export function groupGrep(text, fileName) {
   return grouped.length < text.length ? grouped : null;
 }
 
-function registerDiscoveryTools(pi, cwd) {
+export function registerDiscoveryTools(pi, cwd) {
   const grep = createGrepToolDefinition(cwd);
   const find = createFindToolDefinition(cwd);
   const ls = createLsToolDefinition(cwd);
   const tools = [
-    [grep, "Search file contents. Returns matching lines with paths and line numbers. Respects .gitignore by default. Pass options for ripgrep flags or compact modes like -l and -c."],
+    [grep, "Search files and logs. Returns path:line matches and reports unreadable files. Respects .gitignore. Use options for ripgrep flags like -l or -c."],
     [find, "Find files by glob. Returns paths relative to the search directory. Respects .gitignore."],
     [ls, "List one directory alphabetically, including dotfiles. Directories end with '/'."],
   ];
@@ -151,13 +152,31 @@ function registerDiscoveryTools(pi, cwd) {
       async execute(id, input, signal, onUpdate, ctx) {
         const { enclosing, ...rest } = input;
         const args = { ...rest, path: input.path ?? ".", limit: input.limit ?? 20 };
+        const root = ctx?.cwd ?? cwd;
+        const log = tool.name === "grep" && checkoutLogPath(args.path);
+        if (log) {
+          const result = await searchWithRipgrep({ ...args, path: basename(log) }, dirname(log), signal);
+          const text = textOf(result.content).replaceAll(log, args.path).replaceAll(basename(log), args.path);
+          return { ...result, ...replace(redactTranscriptText(text)) };
+        }
+        const exclusions = tool.name === "ls" ? [] : excludedWorkspaceGlobs(resolve(root, args.path.replace(/^@/, "")));
         if (tool.name === "grep" && args.options?.length) {
-          const result = await searchWithRipgrep(args, ctx?.cwd ?? cwd, signal);
+          const result = await searchWithRipgrep(args, root, signal, exclusions);
           return enclosing && !result.isError
             ? { ...result, ...replace(`${textOf(result.content)}\n[Enclosing blocks are not available with ripgrep options.]`) }
             : result;
         }
-        const result = await tool.execute(id, enclosing ? { ...args, context: 0 } : args, signal, onUpdate, ctx);
+        let result;
+        try {
+          const request = enclosing ? { ...args, context: 0 } : args;
+          result = exclusions.length ? await searchWithRipgrep(request, root, signal, exclusions, tool.name === "find")
+            : await tool.execute(id, request, signal, onUpdate, ctx);
+        } catch (error) {
+          if (tool.name !== "grep" || signal?.aborted || !isRipgrepReadError(error.message)) throw error;
+          const partial = await searchWithRipgrep(args, ctx?.cwd ?? cwd, signal);
+          if (partial.isError) throw error;
+          return enclosing ? replace(`${textOf(partial.content)}\n[Enclosing blocks unavailable for partial results.]`) : partial;
+        }
         const text = textOf(result.content);
         if (result.isError || text === null) return result;
         if (enclosing) {
@@ -175,6 +194,8 @@ function registerDiscoveryTools(pi, cwd) {
 
 export default function (pi) {
   const cwd = process.cwd();
+  const stackCheckout = process.env.ARMETIQ_STACK_CHECKOUT === "1";
+  const directCheckout = process.env.ARMETIQ_STACK_DIRECT === "1";
   registerDiscoveryTools(pi, cwd);
   registerFileTools(pi, cwd);
   registerWorkspaceTools(pi, cwd);
@@ -194,12 +215,20 @@ export default function (pi) {
   }
 
   const setup = new AbortController();
-  // Detect needed language servers when the project opens; install them only after one prompt.
+  let setupRequest;
+  function setupServers(ctx, callerSignal) {
+    if (!ctx?.hasUI) return;
+    const signal = callerSignal ? AbortSignal.any([setup.signal, callerSignal]) : setup.signal;
+    setupRequest ??= offerLanguageServerSetup({ cwd, servers, navigator: external, ctx, signal }).catch((error) => {
+      if (signal.aborted) setupRequest = undefined;
+      else ctx.ui.notify(`Language server setup failed: ${error instanceof Error ? error.message : "unknown error"}`, "warning");
+    });
+    return setupRequest;
+  }
+  // Normal sessions offer setup on open; stack workers wait until a checkout caller can answer.
   pi.on("session_start", (event, ctx) => {
     if (process.env.ARMETIQ_SUBAGENT_ROLE === "worker" || !["startup", "new", "resume"].includes(event.reason)) return;
-    offerLanguageServerSetup({ cwd, servers, navigator: external, ctx, signal: setup.signal }).catch((error) => {
-      if (!setup.signal.aborted) ctx.ui.notify(`Language server setup failed: ${error instanceof Error ? error.message : "unknown error"}`, "warning");
-    });
+    void setupServers(ctx);
   });
   pi.on("session_shutdown", async () => {
     setup.abort();
@@ -211,7 +240,7 @@ export default function (pi) {
   pi.on("before_agent_start", (event) => {
     event.systemPromptOptions.sections ??= {};
     // Workers report to the orchestrator, which applies the user-facing reply format.
-    if (process.env.ARMETIQ_SUBAGENT_ROLE !== "worker") event.systemPromptOptions.sections.response_style = outputStyle;
+    if (process.env.ARMETIQ_SUBAGENT_ROLE !== "worker") event.systemPromptOptions.sections.response_style = sessionOutputStyle;
     // The read rule below and the edit and write descriptions cover Pi's own guidelines for them.
     for (const name of ["read", "edit", "write"]) delete event.systemPromptOptions.toolGuidelines?.[name];
     event.systemPromptOptions.promptGuidelines ??= [];
@@ -221,8 +250,15 @@ export default function (pi) {
       if (!event.systemPromptOptions.promptGuidelines.includes(rule)) event.systemPromptOptions.promptGuidelines.push(rule);
     }
   });
-  // Keep Pi's built-in schemas and execution; only change the declarations sent to the model.
-  pi.on("context_with_system", ({ messages }) => ({ messages: reviseSystemMessages(messages, pi.getActiveTools()) }));
+  // Keep Pi's stored session and tool execution unchanged; adjust only the model's view.
+  pi.on("context_with_system", ({ messages }, ctx) => {
+    const revised = reviseSystemMessages(messages, pi.getActiveTools());
+    return {
+      messages: process.env.ARMETIQ_SUBAGENT_ROLE !== "worker" && revised.some(({ role }) => role === "compactionSummary")
+        ? restorePlanCheckpoint(revised, ctx.sessionManager.getBranch())
+        : revised,
+    };
+  });
   // After compaction, earlier results are no longer in the model's context.
   pi.on("session_compact", () => reads.clear());
 
@@ -256,11 +292,12 @@ export default function (pi) {
 
   const isShell = (name) => name === "bash" || name === "powershell";
   const isFileChange = (name) => name === "edit" || name === "write";
+  const nestedShell = (event) => event.parentToolCallId && !directCheckout;
 
   pi.on("tool_call", async (event, ctx) => {
     const lookup = isShell(event.toolName) ? shellLookup(event.input?.command) : undefined;
     if (lookup) return { block: true, reason: shellLookupReason(lookup) };
-    if (!checker || (isShell(event.toolName) && event.parentToolCallId)) return undefined;
+    if (!checker || (isShell(event.toolName) && nestedShell(event))) return undefined;
     // A failed baseline must never block the user's change.
     try {
       if (isFileChange(event.toolName) && checker.supported(event.input?.path)) {
@@ -284,7 +321,7 @@ export default function (pi) {
     return {
       ...patch,
       content: [...(patch?.content ?? event.content), { type: "text", text: `\n${note}` }],
-      ...(patch?.content ? {} : { structuredContent: event.structuredContent }),
+      structuredContent: patch?.structuredContent ?? event.structuredContent,
     };
   }
 
@@ -293,18 +330,33 @@ export default function (pi) {
     // A failed command is where long logs matter most, so it is condensed too.
     if (isShell(event.toolName)) {
       // Codemode needs Pi's original structured shell result, including non-zero exits.
-      if (event.parentToolCallId) return undefined;
-      const exitCode = event.structuredContent?.exit_code;
+      if (nestedShell(event)) return undefined;
+      const structuredContent = event.structuredContent;
+      const path = structuredContent?.full_output_path ?? event.details?.fullOutputPath;
+      const reference = checkoutLogReference(path);
+      const recovery = reference && reference !== path ? {
+        details: { ...event.details, fullOutputPath: reference },
+        structuredContent: { ...structuredContent, full_output_path: reference },
+      } : undefined;
+      const exitCode = structuredContent?.exit_code;
       const status = Number.isInteger(exitCode) ? `Exit ${exitCode}` : event.isError ? "Command failed" : "Command succeeded";
       let output;
       try {
-        output = text === null ? null : condenseOutput(redactTranscriptText(text), (body) => event.structuredContent?.full_output_path ?? saveLog(body), status);
+        const display = text !== null && reference && reference !== path ? text.replaceAll(path, reference) : text;
+        output = display === null ? null : condenseOutput(
+          redactTranscriptText(display), (body) => reference ?? checkoutLogReference(saveLog(body)), status, directCheckout,
+        );
+        if (!output && display !== text) output = display;
       } catch {
         output = `[Could not save a recovery log. Original tool output follows.]\n${text}`;
       }
-      return withLspNote(event, ctx, output ? { ...replace(output), structuredContent: event.structuredContent } : undefined);
+      const patch = output ? { ...replace(output), structuredContent, ...recovery } : recovery;
+      return withLspNote(event, ctx, patch);
     }
-    if (isFileChange(event.toolName)) return withLspNote(event, ctx, undefined);
+    if (isFileChange(event.toolName)) {
+      if (!event.isError && !text?.startsWith("Already applied")) await noteEdits(ctx.cwd, event.input);
+      return withLspNote(event, ctx, undefined);
+    }
     if (event.toolName === "grep" && event.isError && event.parentToolCallId && text && /^(?:rg: )?(?:regex parse error:|PCRE2: error compiling pattern)/i.test(text)) {
       return replace(`${text}\nUse literal: true for exact text. For a regex in codemode, use a String.raw template or double each backslash in a JS string.`);
     }
@@ -326,7 +378,12 @@ export default function (pi) {
     return undefined;
   });
 
-  registerCodeTool(pi, cwd, navigator, external, servers);
+  registerCodeTool(pi, cwd, navigator, external, servers, stackCheckout ? setupServers : undefined);
+  registerAudit(pi, cwd);
+  registerCodeGraph(pi, (signal) => localContracts(cwd, signal));
+}
+
+export function registerAudit(pi, cwd) {
   pi.registerTool({
     name: "instructions_audit",
     exposure: exposure("instructions_audit"),
@@ -340,5 +397,4 @@ export default function (pi) {
       return { content: [{ type: "text", text: await auditInstructions(cwd, path) }], details: {} };
     },
   });
-  registerCodeGraph(pi, (signal) => localContracts(cwd, signal));
 }

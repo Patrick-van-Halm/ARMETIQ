@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { Type } from "typebox";
-import { benchmarkTitleObserver, generateTitle } from "./name-session.js";
+import { benchmarkTitleObserver, generateTitle, modelUsage, usageNumbers } from "./name-session.js";
 import { findingsGuidance } from "./output-style.js";
 import { redactTranscriptText, redactTranscriptValue } from "./transcript-redaction.js";
 
@@ -11,6 +11,69 @@ const speedPrefix = "armetiq-subagent-speed:";
 const dialogs = ["select", "confirm", "input", "editor"];
 const entryLimit = 4_000;
 const transcriptLimit = 200;
+const transcriptBytes = 512 * 1024;
+const workerNotice = "armetiq-subagent:";
+const usageNotice = "armetiq-bench-worker-usage:";
+
+// Keep nested runs when they fit, but never let one oversized child hide the final report.
+export function durableWorker(run) {
+  const { transcript, ...details } = redactTranscriptValue(run);
+  let bytes = 0;
+  const retained = [];
+  for (const entry of [...transcript].reverse()) {
+    let next = entry;
+    let size = Buffer.byteLength(JSON.stringify(next));
+    if (size + bytes > transcriptBytes && entry.subagent) {
+      const { subagent, ...call } = entry;
+      next = { ...call, subagent: { ...subagent, transcript: [] } };
+      size = Buffer.byteLength(JSON.stringify(next));
+    }
+    if (size + bytes > transcriptBytes) break;
+    bytes += size;
+    retained.push(next);
+  }
+  return { ...details, transcript: retained.reverse() };
+}
+
+export function publishWorker(ui, snapshot) {
+  ui?.notify(`${workerNotice}${JSON.stringify(durableWorker({ ...snapshot, updatedAt: Date.now() }))}`);
+}
+
+export function workerUpdates(publish) {
+  let timer;
+  const flush = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    publish();
+  };
+  return {
+    schedule() { timer ??= setTimeout(flush, 250); },
+    flush,
+    cancel() { clearTimeout(timer); timer = undefined; },
+  };
+}
+
+function addWorkerUsage(sub, usage) {
+  for (const [key, count] of Object.entries(usage)) {
+    sub.usage ??= {};
+    sub.usage[key] = (sub.usage[key] ?? 0) + count;
+  }
+}
+
+function observeWorkerMessage(sub, message) {
+  const usage = usageNumbers(modelUsage(message));
+  addWorkerUsage(sub, usage);
+  if (process.env.ARMETIQ_BENCH_USAGE !== "1" || !sub.benchmarkWorker) return;
+  sub.ui?.notify(`${usageNotice}${JSON.stringify({
+    workerId: sub.id, provider: message?.provider ?? sub.model.provider,
+    model: message?.model ?? sub.model.id, stopReason: message?.stopReason ?? "error", ...usage,
+  })}`);
+}
+
+export function finishWorkerUsage(sub) {
+  if (sub.pendingAssistant > 0) observeWorkerMessage(sub);
+  sub.pendingAssistant = 0;
+}
 
 export const result = (text, details, isError = false) => ({ content: [{ type: "text", text }], details, ...(isError ? { isError } : {}) });
 const firstLine = (text) => [...(text.trim().split("\n")[0] ?? "")].slice(0, 72).join("");
@@ -29,10 +92,17 @@ export function nameSubagent(sub, task, ctx, model = sub.model, observeTitle) {
 
 // A finished result can't change later, so it waits briefly for a pending model title.
 const nameWait = 5_000;
-export async function settleName(sub) {
+export async function settleName(sub, signal) {
+  if (signal?.aborted || !sub.naming) return;
   let timer;
-  await Promise.race([sub.naming, new Promise((resolve) => { timer = setTimeout(resolve, nameWait); })]);
+  let cancel;
+  await Promise.race([sub.naming, new Promise((resolve) => {
+    timer = setTimeout(resolve, nameWait);
+    cancel = resolve;
+    signal?.addEventListener("abort", cancel, { once: true });
+  })]);
   clearTimeout(timer);
+  signal?.removeEventListener("abort", cancel);
 }
 
 export const problem = (error) => (error instanceof Error ? error.message : "The subagent failed.");
@@ -108,7 +178,7 @@ export function registerWorkerTools(pi) {
 // Names the asking subagent so the user knows whose question it is. ARMETIQ's other
 // prefixed requests must pass through unchanged.
 function labelDialog(sub, request) {
-  const label = (text) => `Subagent ${sub.id}: ${text}`;
+  const label = (text) => `${sub.repo ? `Repository worker ${sub.repo}` : `Subagent ${sub.id}`}: ${text}`;
   if (!request.title?.startsWith("armetiq-")) return { ...request, title: label(request.title ?? "") };
   if (!request.title.startsWith(askPrefix)) return request;
   try {
@@ -150,7 +220,9 @@ function recordNestedCall(sub, event) {
   const previous = sub.transcript[index];
   const args = event.args && JSON.stringify(redactTranscriptValue(event.args));
   const ended = type === "tool_execution_end";
-  const content = (ended ? event.result : event.partialResult)?.content;
+  const result = ended ? event.result : event.partialResult;
+  const content = result?.content;
+  const child = result?.details?.subagent ?? previous?.subagent;
   const output = content?.flatMap((block) =>
     block.type === "text" ? [block.text] : block.type === "image" ? ["[Image output not shown]"] : [],
   ).join("\n\n");
@@ -158,6 +230,7 @@ function recordNestedCall(sub, event) {
     role: "tool",
     text: args && toolName.length + args.length < entryLimit ? `${toolName} ${args}` : previous?.text ?? toolName,
     id,
+    ...(child && { subagent: redactTranscriptValue(child) }),
     nested: {
       parentId,
       startedAt: previous?.nested.startedAt ?? (ended ? undefined : Date.now()),
@@ -173,6 +246,10 @@ function recordNestedCall(sub, event) {
 }
 
 export function onWorkerRecord(sub, event) {
+  if (event?.type === "tool_execution_end" && event.toolName === "subagent") {
+    // Stack leads include child spend in their observed totals, including calls inside codemode.
+    addWorkerUsage(sub, usageNumbers(event.result?.details?.subagent?.usage));
+  }
   if (event?.parentToolCallId && (
     event.type === "tool_execution_start" ||
     event.type === "tool_execution_update" ||
@@ -187,7 +264,11 @@ export function onWorkerRecord(sub, event) {
       entry.subagent = redactTranscriptValue(run);
       sub.update?.();
     }
+  } else if (event?.type === "message_start" && event.message?.role === "assistant") {
+    sub.pendingAssistant = (sub.pendingAssistant ?? 0) + 1;
   } else if (event?.type === "message_end" && event.message?.role === "assistant") {
+    sub.pendingAssistant = Math.max(0, (sub.pendingAssistant ?? 0) - 1);
+    observeWorkerMessage(sub, event.message);
     const { usage, thinkingLevel } = event.message;
     if (Number.isSafeInteger(usage?.totalTokens) && usage.totalTokens > 0) {
       sub.tokens = (sub.tokens ?? 0) + usage.totalTokens;
@@ -221,6 +302,15 @@ export function onWorkerRecord(sub, event) {
     } else if (method === "notify" && event.message?.startsWith(speedPrefix)) {
       sub.speed = event.message.slice(speedPrefix.length);
       sub.update?.();
+    } else if (method === "notify" && sub.benchmarkWorker && event.message?.startsWith(usageNotice)) {
+      // The legacy benchmark observer also publishes message_end. Only its
+      // out-of-band compaction failure is not already counted by this parent.
+      try {
+        const notice = JSON.parse(event.message.slice(usageNotice.length));
+        if (!notice.provider && notice.stopReason === "error") sub.ui?.notify(event.message);
+      } catch {
+        observeWorkerMessage(sub);
+      }
     } else if (method === "notify") {
       // Also carries ARMETIQ's agent-install requests from the subagent.
       sub.ui?.notify(event.message, event.notifyType);
@@ -228,43 +318,36 @@ export function onWorkerRecord(sub, event) {
   }
 }
 
-// Runs one turn and resolves when the subagent finishes or pauses with a question.
-export function runTurn(sub, begin, signal) {
+// Keep one settlement and cancellation listener for the whole turn, including question pauses.
+export function runTurn(sub, begin, signal, onQuestion) {
   return new Promise((resolve, reject) => {
-    // A settle from an earlier, paused turn must not end this one.
-    const turn = {};
-    sub.turn = turn;
+    let active = true;
     const stop = () => {
-      if (sub.turn !== turn) return false;
+      if (!active) return false;
+      active = false;
       signal.removeEventListener("abort", cancel);
-      sub.turn = undefined;
       sub.pause = undefined;
       sub.signal = undefined;
       return true;
     };
-    sub.signal = signal;
     const fail = (error) => {
       if (stop()) reject(error);
     };
-    sub.pause = () => {
-      if (stop()) resolve({ question: sub.question });
-    };
-    const cancel = () => {
-      if (!stop()) return;
-      sub.worker.close("The subagent was stopped. Any running command may have changed the checkout.");
-      reject(new Error(sub.worker.error));
-    };
+    const cancel = () => fail(signal.reason);
     if (signal.aborted) {
       cancel();
       return;
     }
+    sub.signal = signal;
+    sub.pause = () => {
+      if (active) onQuestion(sub.question);
+    };
     signal.addEventListener("abort", cancel, { once: true });
     sub.worker.settled().then(() => {
-      if (sub.turn === turn) {
-        const answer = sub.worker.answer();
-        stop();
-        resolve({ answer });
-      }
+      if (!active) return;
+      const answer = sub.worker.answer();
+      stop();
+      resolve(answer);
     }).catch(fail);
     begin().catch(fail);
   });

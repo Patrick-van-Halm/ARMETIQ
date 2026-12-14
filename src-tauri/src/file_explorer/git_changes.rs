@@ -18,16 +18,30 @@ pub struct FileDiff {
 
 /// Uncommitted changes under `root`, with paths relative to it. Empty outside a Git repository.
 pub(super) fn changes(root: &Path) -> Result<Vec<FileDiff>, String> {
-    let inside = crate::workspace::git(root, &["rev-parse", "--is-inside-work-tree"])?;
+    read_changes(root, false)
+}
+
+pub(super) fn stack_changes(root: &Path) -> Result<Vec<FileDiff>, String> {
+    read_changes(root, true)
+}
+
+fn read_changes(root: &Path, require_root: bool) -> Result<Vec<FileDiff>, String> {
+    let inside = crate::workspace::git(
+        root,
+        &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
+    )?;
     if !inside.status.success() {
         let detail = String::from_utf8_lossy(&inside.stderr);
-        if detail.starts_with("fatal: not a git repository") {
+        if !require_root && detail.starts_with("fatal: not a git repository") {
             return Ok(Vec::new());
         }
         return Err(format!(
             "Could not find the Git worktree: {}",
             detail.trim()
         ));
+    }
+    if require_root && inside.stdout != b"true\n\n" {
+        return Err("The saved folder is no longer the root of a Git checkout.".into());
     }
     if !inside.stdout.starts_with(b"true") {
         return Ok(Vec::new());
@@ -98,6 +112,18 @@ fn line_count(bytes: &[u8]) -> u64 {
     }
     let breaks = bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
     breaks + u64::from(bytes.last().is_some_and(|byte| *byte != b'\n'))
+}
+
+#[test]
+fn stack_git_changes_reject_a_directory_that_is_not_its_own_checkout() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    crate::workspace::checked_git(root, &["init"]).unwrap();
+    let child = root.join("missing-member");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(root.join("guide.md"), "guide").unwrap();
+    assert_eq!(stack_changes(root).unwrap()[0].path, "guide.md");
+    assert!(stack_changes(&child).is_err());
 }
 
 #[test]

@@ -1,43 +1,39 @@
 import {
-  ArrowLeft,
   BookOpen,
   Bot,
   GitBranch,
   Globe,
   Info,
   ListChecks,
+  Monitor,
   PanelsTopLeft,
   Plug,
   Server,
   Shield,
 } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { McpSettings } from "../agent-tools/mcp-settings";
 import { SkillSettings } from "../agent-tools/skill-settings";
-import { BrowserAlwaysAllowSetting } from "../browser/browser-always-allow";
 import { BrowserEmulationSettings } from "../browser/browser-emulation-settings";
 import { Button } from "../components/ui/button";
-import { Label } from "../components/ui/label";
+import { InlineError } from "../components/ui/inline-error";
 import { Modal } from "../components/ui/modal";
-import { Switch } from "../components/ui/switch";
-import { SessionTimelines } from "../conversation/run-telemetry";
-import type { CheckoutSessions } from "../engine/pi-events";
-import {
-  getTraceEnabled,
-  setTraceEnabled,
-  subscribeTrace,
-} from "../engine/run-trace";
+import { DesktopPreferencesPanel } from "../desktop/command-dialog";
+import { canChangeSession } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
 import { TodoSettings } from "../todos/todo-settings";
 import { WorktreeSettings } from "../worktree/worktree-settings";
 import { AboutPanel } from "./about-panel";
 import { AgentSettings } from "./agents/agent-settings";
 import {
-  getConfirmOneOffClose,
-  setConfirmOneOffClose,
+  hasUnsavedDesktopPreferences,
+  retryDesktopPreferences,
+  subscribeDesktopPreferences,
 } from "./desktop-preferences";
+import { PrivacySettings } from "./privacy-settings";
 import { ProviderSettings } from "./settings-page";
+import { SettingsSearch } from "./settings-search";
 import { WebSearchSettings } from "./web-search-settings";
 
 const tabs = [
@@ -49,165 +45,13 @@ const tabs = [
   { id: "browser", label: "Browser", Icon: PanelsTopLeft },
   { id: "worktrees", label: "Worktrees", Icon: GitBranch },
   { id: "todos", label: "Todos", Icon: ListChecks },
+  { id: "desktop", label: "Desktop", Icon: Monitor },
   { id: "privacy", label: "Privacy", Icon: Shield },
   { id: "about", label: "About", Icon: Info },
 ] as const;
 
 export type SettingsTab = (typeof tabs)[number]["id"];
 type Tab = SettingsTab;
-
-function PrivacySettings({
-  checkouts,
-}: {
-  checkouts: readonly CheckoutSessions[];
-}) {
-  const enabled = useSyncExternalStore(subscribeTrace, getTraceEnabled);
-  const [mode, setMode] = useState(false);
-  const [clearFailed, setClearFailed] = useState(false);
-  const [confirmClose, setConfirmClose] = useState(getConfirmOneOffClose);
-  const showingTimelines = enabled && mode;
-  const recordingSwitch = useRef<HTMLButtonElement>(null);
-  const openButton = useRef<HTMLButtonElement>(null);
-  const backButton = useRef<HTMLButtonElement>(null);
-  const focusAfterNavigation = useRef(false);
-
-  useEffect(() => {
-    if (!focusAfterNavigation.current) return;
-    focusAfterNavigation.current = false;
-    (showingTimelines ? backButton : openButton).current?.focus();
-  }, [showingTimelines]);
-
-  function navigate(next: boolean) {
-    focusAfterNavigation.current = true;
-    setMode(next);
-  }
-
-  function changeRecording(next: boolean) {
-    setClearFailed(false);
-    void setTraceEnabled(next).catch(() => setClearFailed(true));
-  }
-
-  if (showingTimelines) {
-    return (
-      <section
-        aria-labelledby="telemetry-timelines-heading"
-        className="flex h-full flex-col"
-      >
-        <div className="mb-3 shrink-0 space-y-2 px-4">
-          <Button
-            ref={backButton}
-            size="sm"
-            variant="ghost"
-            className="-ml-2"
-            onClick={() => navigate(false)}
-          >
-            <ArrowLeft aria-hidden="true" />
-            Back to privacy
-          </Button>
-          <h2
-            id="telemetry-timelines-heading"
-            className="text-sm font-semibold"
-          >
-            Telemetry timelines
-          </h2>
-          <p className="text-sm text-muted-foreground">
-            Recent activity recorded on this device. Choose a session to see its
-            timeline without opening the chat. Copy JSON exports only the events
-            in this view.
-          </p>
-        </div>
-        <SessionTimelines checkouts={checkouts} />
-      </section>
-    );
-  }
-
-  return (
-    <div className="space-y-6">
-      <BrowserAlwaysAllowSetting />
-      <div className="flex items-start justify-between gap-4">
-        <div className="min-w-0">
-          <Label htmlFor="confirm-one-off-close">
-            Confirm before closing one-off sessions
-          </Label>
-          <p
-            id="confirm-one-off-close-help"
-            className="mt-1 text-sm text-muted-foreground"
-          >
-            Closing discards the conversation. Shift-click Close to skip
-            confirmation once.
-          </p>
-        </div>
-        <Switch
-          id="confirm-one-off-close"
-          aria-describedby="confirm-one-off-close-help"
-          checked={confirmClose}
-          onCheckedChange={(checked) => {
-            setConfirmClose(checked);
-            setConfirmOneOffClose(checked);
-          }}
-        />
-      </div>
-      <section aria-labelledby="run-telemetry-heading">
-        <h2 id="run-telemetry-heading" className="text-sm font-semibold">
-          Run telemetry
-        </h2>
-        <div className="mt-3 flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <Label htmlFor="record-run-telemetry">Record run telemetry</Label>
-            <p
-              id="run-telemetry-scope"
-              className="mt-1 text-sm text-muted-foreground"
-            >
-              Store run and tool timings, model token usage, and failures on
-              this device. No prompts, replies, or tool inputs or outputs are
-              recorded.
-            </p>
-            <p
-              id="run-telemetry-clear"
-              className="mt-2 text-sm text-muted-foreground"
-            >
-              Turning this off deletes all collected run telemetry on this
-              device.
-            </p>
-          </div>
-          <Switch
-            ref={recordingSwitch}
-            id="record-run-telemetry"
-            aria-describedby="run-telemetry-scope run-telemetry-clear"
-            checked={enabled}
-            onCheckedChange={changeRecording}
-          />
-        </div>
-        {clearFailed && !enabled && (
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <p role="alert" className="text-sm text-destructive">
-              Some run telemetry could not be deleted.
-            </p>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                recordingSwitch.current?.focus();
-                changeRecording(false);
-              }}
-            >
-              Retry deletion
-            </Button>
-          </div>
-        )}
-        <div className="mt-4">
-          <Button
-            ref={openButton}
-            disabled={!enabled}
-            onClick={() => navigate(true)}
-          >
-            Open telemetry
-          </Button>
-        </div>
-      </section>
-    </div>
-  );
-}
 
 export function SettingsDialog({
   pi,
@@ -221,6 +65,42 @@ export function SettingsDialog({
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<Tab>("providers");
+  const [mcpDirty, setMcpDirty] = useState(false);
+  const [discardPrompt, setDiscardPrompt] = useState(false);
+  const unsaved = useSyncExternalStore(
+    subscribeDesktopPreferences,
+    hasUnsavedDesktopPreferences,
+  );
+  const canRestart = Boolean(
+    pi.state.workspace &&
+      pi.state.session &&
+      !pi.state.session.setup &&
+      !pi.state.run &&
+      !pi.state.dialogs.length &&
+      canChangeSession(pi.state),
+  );
+  function selectSettings(next: Tab, target?: string) {
+    setTab(next);
+    requestAnimationFrame(() => {
+      (
+        (target ? document.getElementById(target) : null) ??
+        document.querySelector<HTMLElement>(`[data-settings-tab="${next}"]`)
+      )?.focus();
+    });
+  }
+  function closeSettings() {
+    if (mcpDirty) {
+      setDiscardPrompt(true);
+      return;
+    }
+    setDiscardPrompt(false);
+    onClose();
+  }
+  function restartSession() {
+    if (!canRestart || mcpDirty) return;
+    onClose();
+    window.dispatchEvent(new Event("armetiq:restart-session"));
+  }
   useEffect(() => {
     if (!open || !initialTab) return;
     // aislop-ignore-next-line react/set-state-in-effect -- opens on the requested tab each time the dialog opens
@@ -237,7 +117,7 @@ export function SettingsDialog({
       id="settings-dialog"
       title="Settings"
       open={open}
-      onClose={onClose}
+      onClose={closeSettings}
       initialFocus={'[aria-selected="true"]'}
       className="h-[min(38rem,calc(100dvh-2rem))] w-[min(54rem,calc(100vw-2rem))]"
       onKeyDown={(event) => {
@@ -249,10 +129,48 @@ export function SettingsDialog({
         ) {
           event.preventDefault();
           event.stopPropagation();
-          onClose();
+          closeSettings();
         }
       }}
     >
+      {open && <SettingsSearch onSelect={selectSettings} />}
+      {unsaved && (
+        <div className="px-3 py-2">
+          <InlineError
+            message="Some preferences couldn’t be saved. They may reset when ARMETIQ closes."
+            action={{ label: "Retry save", onClick: retryDesktopPreferences }}
+          />
+        </div>
+      )}
+      {discardPrompt && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 border-b border-border p-3 text-sm"
+        >
+          <p className="mr-auto">Close and discard your unsaved MCP edits?</p>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setDiscardPrompt(false);
+              selectSettings("mcp");
+            }}
+          >
+            Keep editing
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setDiscardPrompt(false);
+              setMcpDirty(false);
+              onClose();
+            }}
+          >
+            Discard and close
+          </Button>
+        </div>
+      )}
       <Tabs
         orientation="vertical"
         value={tab}
@@ -304,17 +222,43 @@ export function SettingsDialog({
                 }}
               />
             ) : id === "skills" ? (
-              open && tab === id && <SkillSettings />
+              open &&
+              tab === id && (
+                <SkillSettings
+                  restartSession={canRestart ? restartSession : undefined}
+                />
+              )
             ) : id === "mcp" ? (
-              open && <McpSettings />
+              open && (
+                <McpSettings
+                  onDirtyChange={setMcpDirty}
+                  restartSession={
+                    canRestart && !mcpDirty ? restartSession : undefined
+                  }
+                  canCheck={Boolean(
+                    pi.state.session?.connected &&
+                      !pi.state.session.setup &&
+                      !pi.state.workspace?.stackName &&
+                      canChangeSession(pi.state),
+                  )}
+                />
+              )
             ) : id === "web" ? (
               open && tab === id && <WebSearchSettings />
             ) : id === "browser" ? (
               open && <BrowserEmulationSettings />
             ) : id === "worktrees" ? (
-              <WorktreeSettings />
+              <div className="space-y-3">
+                <p className="text-sm text-muted-foreground">
+                  A worktree gives you a separate checkout and branch, so you
+                  can switch tasks without moving changes in your main folder.
+                </p>
+                <WorktreeSettings />
+              </div>
             ) : id === "todos" ? (
               <TodoSettings />
+            ) : id === "desktop" ? (
+              open && tab === id && <DesktopPreferencesPanel />
             ) : id === "privacy" ? (
               open &&
               tab === id && <PrivacySettings checkouts={pi.state.checkouts} />

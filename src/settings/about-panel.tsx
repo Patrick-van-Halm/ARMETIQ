@@ -5,6 +5,7 @@ import logo from "../assets/logo.png";
 import { Button } from "../components/ui/button";
 import { InlineError } from "../components/ui/inline-error";
 import { errorText } from "../engine/pi-events";
+import { DesktopMaintenance } from "./desktop-maintenance";
 import { type UpdateComponent, useUpdateStatus } from "./use-update-status";
 
 function phaseText({ phase, target }: UpdateComponent) {
@@ -54,6 +55,26 @@ export function AboutPanel({ active }: { active: boolean }) {
       </div>
       {status ? (
         <>
+          <p className="mt-4 text-sm text-muted-foreground">
+            ARMETIQ desktop releases are separate from Pi engine, runtime, and
+            agent updates.
+          </p>
+          <Button
+            className="mt-2"
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              void invoke("open_external_link", {
+                url: "https://github.com/Patrick-van-Halm/ARMETIQ/releases",
+              }).catch((error: unknown) =>
+                setCheckError(
+                  errorText(error, "Could not open release notes."),
+                ),
+              )
+            }
+          >
+            Release notes
+          </Button>
           <dl className="mt-5 divide-y divide-border border-t border-border text-sm">
             <div className="flex justify-between gap-4 py-2.5">
               <dt>ARMETIQ version</dt>
@@ -95,8 +116,8 @@ export function AboutPanel({ active }: { active: boolean }) {
               {status.checking
                 ? "Checking for updates…"
                 : status.checkedAt
-                  ? `Updates install automatically. Last checked ${new Date(status.checkedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
-                  : "Updates install automatically."}
+                  ? `Runtime updates install automatically. Last checked ${new Date(status.checkedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
+                  : "Runtime updates install automatically."}
             </p>
             <Button
               variant="outline"
@@ -108,7 +129,7 @@ export function AboutPanel({ active }: { active: boolean }) {
                 aria-hidden="true"
                 className={status.checking ? "animate-spin" : undefined}
               />
-              {status.checking ? "Checking…" : "Check now"}
+              {status.checking ? "Checking…" : "Check runtime updates"}
             </Button>
           </div>
           {checkError && <InlineError className="mt-3" message={checkError} />}
@@ -120,6 +141,7 @@ export function AboutPanel({ active }: { active: boolean }) {
             : "Loading version information…"}
         </p>
       )}
+      {active && <DesktopMaintenance status={status} />}
     </section>
   );
 }

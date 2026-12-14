@@ -1,20 +1,89 @@
-use std::{fs, path::Path};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::State;
 
 use crate::{
-    Host, run_blocking,
-    runtime::SettingsSession,
+    Host, iterative_prompt, prompt_image, run_blocking,
+    runtime::{MAX_PROMPT_BYTES, SettingsSession},
     session_store::{find_session_dir, session_is_archived, transcript_path, valid_id},
     workspace,
 };
 
 pub const SESSION_MENTIONS_TAG: &str = "armetiq_session_mentions";
 
-/// Advertises `#<session-id>` mentions without exposing transcripts or their paths.
-pub fn expand_session_mentions(message: &str, current: &Path) -> Result<Option<String>, String> {
+#[tauri::command(async)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri passes each prompt option as its own command argument."
+)]
+pub fn send_prompt(
+    host: State<'_, Host>,
+    session_id: String,
+    process_id: String,
+    message: String,
+    steer_id: Option<String>,
+    images: Option<Vec<prompt_image::PromptImage>>,
+    validation: Option<iterative_prompt::Attempt>,
+    allow_day_mention: Option<bool>,
+) -> Result<(), String> {
+    if message.trim().is_empty() || message.len() > MAX_PROMPT_BYTES {
+        return Err("Enter a nonempty prompt no larger than 256 KiB.".into());
+    }
+    let images = images.unwrap_or_default();
+    prompt_image::validate_all(&images)?;
+    if validation.is_some() && (steer_id.is_some() || !images.is_empty()) {
+        return Err("Loop validation requires a standalone text prompt.".into());
+    }
+    let mut state = host.lock()?;
+    let session = state.session(&session_id, &process_id)?;
+    let expanded = if session.one_off {
+        None
+    } else {
+        expand_session_mentions(
+            &message,
+            &session.dir,
+            allow_day_mention == Some(true) && steer_id.is_none() && validation.is_none(),
+        )?
+    };
+    session.process.prompt(
+        expanded.as_deref().unwrap_or(&message),
+        steer_id.as_deref(),
+        &images,
+        validation,
+    )?;
+    if steer_id.is_some() || session.one_off {
+        return Ok(());
+    }
+    if let Ok(mut title) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(session.dir.join("title.txt"))
+    {
+        let title_text: String = message
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(72)
+            .collect();
+        let _ = title.write_all(title_text.as_bytes());
+    }
+    Ok(())
+}
+
+/// Resolves explicit session mentions without exposing transcripts or their paths.
+fn expand_session_mentions(
+    message: &str,
+    current: &Path,
+    allow_day_mention: bool,
+) -> Result<Option<String>, String> {
     let Some(storage) = current.parent() else {
         return Ok(None);
     };
@@ -48,11 +117,28 @@ pub fn expand_session_mentions(message: &str, current: &Path) -> Result<Option<S
         }
         has_mentions = true;
     }
-    if !has_mentions {
+    let mut guidance = Vec::new();
+    if has_mentions {
+        guidance.push("If a #session matters, use read_session. Search first; read only relevant messages or tools.".to_owned());
+    }
+    if message
+        .split_whitespace()
+        .any(|token| token == "#yesterday")
+    {
+        if !allow_day_mention {
+            return Err("Send #yesterday directly while the conversation is idle to authorize day analytics.".into());
+        }
+        let grant = crate::mention_sessions::grant_yesterday(current)?;
+        guidance.push(format!(
+            "For #yesterday, use read_session with session=\"#yesterday\" and view=\"route\" for day-scoped analytics. A reference does not authorize reading its transcript.\nDay grant: {grant}\n"
+        ));
+    }
+    if guidance.is_empty() {
         return Ok(None);
     }
     Ok(Some(format!(
-        "{message}\n\n<{SESSION_MENTIONS_TAG}>If a #session matters, use read_session. Search first; read only relevant messages or tools.</{SESSION_MENTIONS_TAG}>"
+        "{message}\n\n<{SESSION_MENTIONS_TAG}>{}</{SESSION_MENTIONS_TAG}>",
+        guidance.join("\n")
     )))
 }
 
@@ -70,17 +156,47 @@ fn session_mentions_list_open_transcripts_only() {
     crate::session_store::archive_session(&archived).unwrap();
 
     assert_eq!(
-        expand_session_mentions("no mentions #1", &current),
+        expand_session_mentions("no mentions #1", &current, false),
         Ok(None)
     );
-    let text = expand_session_mentions(&format!("see #{}, thanks", id(2)), &current)
+    let text = expand_session_mentions(&format!("see #{}, thanks", id(2)), &current, false)
         .unwrap()
         .unwrap();
     assert!(text.contains("use read_session"));
     assert_eq!(text.matches(&id(2)).count(), 1);
     assert!(!text.contains("log.jsonl"));
     assert!(!text.contains("Private session title"));
-    assert!(expand_session_mentions(&format!("#{}", id(3)), &current).is_err());
+    assert!(expand_session_mentions(&format!("#{}", id(3)), &current, false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn yesterday_requires_an_exact_user_mention() {
+    let fixture = tempfile::tempdir().unwrap();
+    let current = fixture.path().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&current).unwrap();
+    for message in [
+        "review yesterday",
+        "#yesterday-old",
+        "`#yesterday`",
+        "#Yesterday",
+    ] {
+        assert_eq!(expand_session_mentions(message, &current, true), Ok(None));
+    }
+    assert!(expand_session_mentions("review #yesterday please", &current, false).is_err());
+    assert_eq!(fs::read_dir(&current).unwrap().count(), 0);
+    let expanded = expand_session_mentions("review #yesterday please", &current, true)
+        .unwrap()
+        .unwrap();
+    let token = expanded
+        .split_once("\nDay grant: ")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    assert!(valid_id(token));
+    assert!(current.join(format!(".session-day-{token}.json")).is_file());
 }
 
 #[cfg(test)]
@@ -94,10 +210,13 @@ fn session_mentions_find_other_checkouts() {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("log.jsonl"), "{}").unwrap();
     }
-    let text = expand_session_mentions(&format!("see #{}", id(2)), &current).unwrap();
+    let text = expand_session_mentions(&format!("see #{}", id(2)), &current, false).unwrap();
     assert!(text.is_some_and(|text| text.contains("use read_session")));
-    assert!(expand_session_mentions(&format!("#{}", id(4)), &current).is_err());
+    assert!(expand_session_mentions(&format!("#{}", id(4)), &current, false).is_err());
 }
+
+mod paths;
+use paths::{WorkspacePathMatches, find_stack_paths};
 
 #[tauri::command]
 pub async fn find_workspace_paths(
@@ -105,60 +224,33 @@ pub async fn find_workspace_paths(
     session_id: String,
     process_id: String,
     query: String,
-) -> Result<Vec<String>, String> {
+) -> Result<WorkspacePathMatches, String> {
     let (root, stack) = {
         let mut state = host.lock()?;
         let root = {
             let session = state.session(&session_id, &process_id)?;
             if session.one_off {
-                return Ok(Vec::new());
+                return Ok(WorkspacePathMatches::default());
             }
             session.root.clone()
         };
-        (root, state.workspace().ok().cloned())
+        let stack = state
+            .workspace()
+            .ok()
+            .filter(|workspace| workspace.root == root && workspace.stack_name.is_some())
+            .cloned();
+        (root, stack)
     };
     run_blocking(move || {
-        let Some(workspace) = stack.filter(|workspace| workspace.stack_name.is_some()) else {
-            return workspace::find_paths(&root, &query);
+        let Some(workspace) = stack else {
+            let mut matches = WorkspacePathMatches::default();
+            matches.paths = workspace::find_paths(&root, &query)?;
+            return Ok(matches);
         };
-        let mut matches = Vec::new();
-        for (label, member_root) in crate::stack::member_roots(&workspace)? {
-            let member_query = query.strip_prefix(&format!("{label}/")).unwrap_or_else(|| {
-                if label.starts_with(&query) {
-                    ""
-                } else {
-                    &query
-                }
-            });
-            let query_lower = query.to_lowercase();
-            let label_lower = label.to_lowercase();
-            if query_lower.is_empty()
-                || label_lower.starts_with(&query_lower)
-                || label_lower.contains(&query_lower)
-            {
-                let rank = if query_lower.is_empty() || label_lower.starts_with(&query_lower) {
-                    0
-                } else {
-                    1
-                };
-                matches.push((rank, format!("{label}/")));
-            }
-            for path in workspace::find_paths(&member_root, member_query)? {
-                let full = format!("{label}/{path}");
-                let lower = full.to_lowercase();
-                let rank = if query_lower.is_empty() || lower.starts_with(&query_lower) {
-                    0
-                } else if lower.contains(&query_lower) {
-                    1
-                } else {
-                    continue;
-                };
-                matches.push((rank, full));
-            }
-        }
-        matches.sort_unstable();
-        matches.dedup();
-        Ok(matches.into_iter().take(12).map(|(_, path)| path).collect())
+        Ok(find_stack_paths(
+            crate::stack::file_repos(&workspace)?,
+            &query,
+        ))
     })
     .await
 }

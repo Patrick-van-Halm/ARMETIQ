@@ -1,15 +1,18 @@
 // project_info, git and check: the orientation, repository and verification steps models otherwise
 // spread over several shell lookups, each returned as short cleaned text.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { release, tmpdir } from "node:os";
 import { delimiter, extname, join, resolve } from "node:path";
 import { createLocalBashOperations } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { workspacePathProblem } from "./code-navigation.js";
+import { otherSessionEdits } from "./mutation-check.js";
+import { programFinder } from "./program-finder.js";
 import { registerProcessStatus } from "./process-status.js";
 import { registerWaitFor } from "./wait-for.js";
-import { cleanDiff, cleanStatus, diffHeader, list, summarizeRun } from "./run-output.js";
+import { checkoutLogReference, cleanDiff, cleanStatus, diffHeader, list, summarizeRun } from "./run-output.js";
 import { exposure } from "./tool-exposure.js";
 import { redactTranscriptText } from "./transcript-redaction.js";
 
@@ -29,7 +32,7 @@ function registerGit(pi, cwd) {
     name: "git",
     exposure: exposure("git"),
     label: "Git",
-    description: "Read-only Git: status (branch, upstream, ahead/behind), diff (staged/ref), log, show.",
+    description: "Read-only Git: status (branch, upstream, ahead/behind), diff (staged/ref), log, show (commit patch, default HEAD).",
     promptSnippet: "Repository status, diffs and history",
     parameters: Type.Object({
       action: Type.Union([Type.Literal("status"), Type.Literal("diff"), Type.Literal("log"), Type.Literal("show")]),
@@ -48,7 +51,7 @@ function registerGit(pi, cwd) {
         if (!status.ok) return text(firstLine(status.stderr), true);
         const stat = await git(["diff", "--shortstat", "HEAD", ...scope], root, signal);
         const summary = stat.ok && stat.stdout.trim() ? `\n${stat.stdout.trim().replace(/ changed|\(\+\)|\(-\)/g, "")}` : "";
-        return text(cleanStatus(status.stdout) + summary);
+        return text(cleanStatus(status.stdout) + summary + await otherSessionEdits(root, status.stdout));
       }
       if (action === "log") {
         const log = await git(["log", `-n${limit ?? 10}`, "--date=short", "--format=%h %ad %an: %s", ...refs, ...scope], root, signal);
@@ -96,15 +99,17 @@ function walk(root, limit = 20_000) {
       continue;
     }
     for (const entry of entries) {
+      const path = join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (!skipDirs.has(entry.name) && !entry.name.startsWith(".") && depth < 6) queue.push([join(dir, entry.name), depth + 1]);
-      } else files.push(join(dir, entry.name).slice(root.length + 1).replaceAll("\\", "/"));
+        if (!skipDirs.has(entry.name) && !entry.name.startsWith(".") && depth < 6 && !workspacePathProblem(path)) queue.push([path, depth + 1]);
+      } else if (!entry.isSymbolicLink() || !workspacePathProblem(path)) files.push(path.slice(root.length + 1).replaceAll("\\", "/"));
     }
   }
   return files;
 }
 
 const readJson = (file) => {
+  if (workspacePathProblem(file)) return null;
   try {
     return JSON.parse(readFileSync(file, "utf8"));
   } catch {
@@ -112,6 +117,7 @@ const readJson = (file) => {
   }
 };
 const readText = (file) => {
+  if (workspacePathProblem(file)) return "";
   try {
     return readFileSync(file, "utf8");
   } catch {
@@ -200,9 +206,9 @@ async function projectInfo(root, signal) {
     }
   })();
   if (!top) return text(`Not a folder: ${root}`, true);
-  const has = (name) => top.includes(name);
-  const tracked = await git(["ls-files", "--cached", "--others", "--exclude-standard"], root, signal);
-  const files = tracked.ok ? tracked.stdout.split("\n").filter(Boolean) : walk(root);
+  const has = (name) => top.includes(name) && !workspacePathProblem(join(root, name));
+  const tracked = await git(["ls-files", "--cached", "--others", "--exclude-standard", "-z"], root, signal);
+  const files = tracked.ok ? tracked.stdout.split("\0").filter((file) => file && !workspacePathProblem(join(root, file))) : walk(root);
   const counts = new Map();
   for (const file of files) {
     const language = languages[extname(file).toLowerCase()];
@@ -241,26 +247,116 @@ async function projectInfo(root, signal) {
   return text(lines.join("\n"));
 }
 
+const windows = process.platform === "win32";
+const wsl = process.platform === "linux" && /microsoft/i.test(release());
+const checkPlatform = windows ? "Windows" : wsl ? "WSL" : ({ darwin: "macOS", linux: "Linux" })[process.platform] ?? process.platform;
+
+function windowsExecutable(program, cwd) {
+  // Bun can resolve a bare name such as npm to a shell shim even with shell:false.
+  const extensions = /\.(exe|com)$/i.test(program) ? [""] : [".exe", ".com"];
+  const dirs = /[\\/:]/.test(program) ? [cwd] : (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const ext of extensions) {
+      const file = resolve(cwd, dir.replace(/^"|"$/g, ""), program + ext);
+      if (existsSync(file)) return file;
+    }
+  }
+  throw new Error("No native Windows executable found. Use an .exe or .com; for .cmd/.bat wrappers, use command instead.");
+}
+
+function runProgram(program, args, cwd, { onData, signal, timeout }) {
+  signal?.throwIfAborted();
+  if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2_147_483) throw new Error("Expected a positive timeout in seconds.");
+  const npm = windows && /^npm(?:\.cmd)?$/i.test(program) ? programFinder(cwd).npm(args) : undefined;
+  const executable = npm?.file ?? (windows ? windowsExecutable(program, cwd) : program);
+  // WSL inherits Windows PATH entries whose shims can mistake Linux paths for UNC paths.
+  const env = wsl && process.env.PATH !== undefined ? {
+    ...process.env, PATH: process.env.PATH.split(delimiter).filter((dir) => !/^\/mnt\/[a-z](\/|$)/i.test(dir)).join(delimiter),
+  } : process.env;
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, npm?.args ?? args, { cwd, env, shell: false, windowsHide: true,
+      detached: !windows, stdio: ["ignore", "pipe", "pipe"] });
+    let stopping = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    };
+    const stop = (error) => {
+      if (stopping) return;
+      stopping = true;
+      cleanup();
+      const finish = () => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        reject(error);
+      };
+      if (windows && child.pid && process.env.SystemRoot) {
+        execFile(join(process.env.SystemRoot, "System32", "taskkill.exe"), ["/pid", String(child.pid), "/t", "/f"],
+          { windowsHide: true, timeout: 5000 }, (killError) => {
+            if (killError) child.kill("SIGKILL");
+            finish();
+          });
+      } else {
+        try {
+          if (!windows && child.pid) process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
+        } catch (killError) {
+          if (killError?.code !== "ESRCH") child.kill("SIGKILL");
+        }
+        finish();
+      }
+    };
+    const abort = () => stop(signal.reason);
+    const timer = setTimeout(() => stop(new Error(`Timed out after ${timeout} seconds.`)), timeout * 1000);
+    signal?.addEventListener("abort", abort, { once: true });
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onData);
+    child.on("error", (error) => {
+      if (stopping) return;
+      cleanup();
+      reject(error);
+    });
+    child.on("close", (exitCode, signalName) => {
+      if (stopping) return;
+      cleanup();
+      if (signalName) reject(new Error(`Program terminated by ${signalName}.`));
+      else resolve({ exitCode });
+    });
+  });
+}
+
 function registerCheck(pi, cwd) {
   const shell = createLocalBashOperations();
   let logs;
+  if (process.env.ARMETIQ_STACK_DIRECT === "1") pi.on("session_shutdown", () => {
+    if (logs) rmSync(logs, { recursive: true, force: true });
+  });
   pi.registerTool({
     name: "check",
     label: "Check",
-    description: "Verify with a test, build or lint command. Returns the exit code, failure locations and totals; read or grep the saved log if clipped.",
-    promptSnippet: "Run tests or builds and summarize failures",
+    description: `Run checks on ${checkPlatform}. For literal arguments pass program and args directly, not a shell wrapper. Returns exit, failures and totals; read the log if clipped.`,
+    promptSnippet: "Run checks with literal program arguments or a shell command",
     parameters: Type.Object({
-      command: Type.String({ description: "Test, build or lint command" }),
+      command: Type.Optional(Type.String({ description: "Shell syntax or wrappers only; omit program/args" })),
+      program: Type.Optional(Type.String({ description: windows ? "npm or native .exe/.com name or path" : "Executable name or path" })),
+      args: Type.Optional(Type.Array(Type.String(), { description: "Literal argv, no shell quoting" })),
       timeout: Type.Optional(Type.Number({ description: "Seconds; default 300" })),
     }),
-    async execute(_id, { command, timeout }, signal, _onUpdate, ctx) {
+    async execute(_id, { command, program, args, timeout }, signal, _onUpdate, ctx) {
+      signal?.throwIfAborted();
+      if (command === undefined ? !program?.trim() : program !== undefined || args !== undefined) {
+        return { ...text("Supply either command, or program with optional args, not both.", true), details: { exit_code: null } };
+      }
       const root = ctx?.cwd ?? cwd;
       const chunks = [];
       const started = Date.now();
       let exitCode = null;
       let failure = "";
       try {
-        ({ exitCode } = await shell.exec(command, root, { onData: (data) => chunks.push(Buffer.from(data)), signal, timeout: timeout ?? 300 }));
+        const options = { onData: (data) => chunks.push(Buffer.from(data)), signal, timeout: timeout ?? 300 };
+        ({ exitCode } = command === undefined
+          ? await runProgram(program, args ?? [], root, options)
+          : await shell.exec(command, root, options));
       } catch (error) {
         if (signal?.aborted) throw error;
         failure = error instanceof Error ? error.message : String(error);
@@ -276,6 +372,7 @@ function registerCheck(pi, cwd) {
       // Before the first commit every file is untracked, so the list would say nothing.
       const committed = (await git(["rev-parse", "--verify", "-q", "HEAD"], root, signal)).ok;
       const status = committed ? await git(["status", "--porcelain=v1"], root, signal) : { ok: false };
+      signal?.throwIfAborted();
       const changed = status.ok ? status.stdout.split("\n").filter(Boolean).map((row) => row.slice(3)) : [];
       const seconds = ((Date.now() - started) / 1000).toFixed(1);
       const head = failure ? `Did not finish after ${seconds} s: ${failure}` : `Exit ${exitCode} · ${exitCode === 0 ? "passed" : "failed"} · ${seconds} s`;
@@ -283,7 +380,7 @@ function registerCheck(pi, cwd) {
         ...text([
         head,
         body || "(no output)",
-        ...(clipped ? [`[Summary of ${output.length} characters. Full log: ${log}]`] : []),
+        ...(clipped ? [`[Summary of ${output.length} characters. Full log: ${checkoutLogReference(log)} (grep or read in this checkout)]`] : []),
         ...(status.ok ? [`Changed files: ${changed.length ? list(changed) : "none"}`] : []),
         ].join("\n"), exitCode !== 0 || Boolean(failure)),
         details: { exit_code: exitCode },

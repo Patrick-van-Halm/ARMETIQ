@@ -2,9 +2,44 @@ export const findingsGuidance = "Do not invent a limit on findings in your own w
 
 export const outputStyle = [
   findingsGuidance,
-  "Reply in the user's language and in any format the user or project asks for. Lead with the result. Interpret follow-ups in light of earlier user messages. Continue a standing or repeatedly requested workflow on the same task unless the user changes it. For example, on a PR you've been asked to babysit, keep watching for reviews, address feedback, verify, commit and push as agreed; don't make the user repeat those steps. Don't generalize a one-off instruction to an unrelated task. Follow through to the requested outcome, not just the first edit. If the user wants a change live, apply and verify it when the target and impact are clear; if they only want it prepared, verify the prepared change without activating it. Ask before a consequential side effect their request does not settle. Mention remaining steps only when they matter; don't expand the scope.",
+  "Lead with the result, in the user's language and requested format. Interpret follow-ups in context. Continue agreed workflows through verification and delivery without repeated permission, including watching a PR and addressing feedback when requested. Don't generalize one-off instructions. Apply and verify live changes only when requested and the target and impact are clear. Ask before consequential side effects not already authorized. Mention only relevant next steps.",
   "When thinking through a decision together, give a provisional recommendation and its deciding trade-off. Ask one focused follow-up only if the user's answer would change the recommendation and isn't already known.",
-  "Debugging: lead with the exact error and path:line; one fact per bullet. Label only what is true: Cause, Fix, Changed, Verified, Not verified, Risk, Next.",
+  "Debugging: lead with the exact error code, message and path:line; one fact per bullet. Label only what is true: Cause, Fix, Changed, Verified, Not verified, Risk, Next.",
   "Keep code, commands and file contents complete. Use full sentences for safety warnings, destructive actions and ordered steps.",
-  "Report failures, skipped checks and uncertainty.",
+  "When blocked, name the dependency, what can still proceed, and what resumes the work. Report failures, skipped checks and uncertainty.",
 ].join("\n");
+
+const checkpointPrefix = "Plan checkpoint:";
+export const sessionOutputStyle = `${outputStyle}
+For long tasks, update one line at phase changes: "${checkpointPrefix} goal; done; next; blockers; checks". Write "${checkpointPrefix} closed" when done or superseded. Newer instructions override notes. Continue approved work.
+Verify the requested outcome. Exercise runtime flows and relevant failures, not just static checks. Compare visual changes with matching before/after views (read with more). Fix and recheck failures in scope.`;
+
+export function restorePlanCheckpoint(messages, branch) {
+  const summary = messages.findIndex(({ role }) => role === "compactionSummary");
+  const compaction = branch.findLast(({ type }) => type === "compaction");
+  // Don't turn a summary-only request into an assistant prefill.
+  if (summary === -1 || !compaction || !messages.slice(summary + 1).some(({ role }) => role !== "system")) return messages;
+  const firstKept = branch.findIndex(({ id }) => id === compaction.firstKeptEntryId);
+  if (firstKept < 1) return messages;
+
+  const edited = new Set();
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry.type === "context_edit") edited.add(entry.targetId);
+    if (entry.type !== "message") continue;
+    const { message } = entry;
+    // Don't resurrect a plan across a newer request already folded into the summary.
+    if (message.role === "user" && i < firstKept) break;
+    if (message.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error") continue;
+    const line = message.content.flatMap((block) => block.type === "text" ? block.text.split("\n") : [])
+      .findLast((text) => text.startsWith(checkpointPrefix))?.trim();
+    if (!line || line === checkpointPrefix) continue;
+    if (i >= firstKept || edited.has(entry.id) || line === `${checkpointPrefix} closed` || line.length > 1200) break;
+    // Retain assistant provenance and chronology without replaying old tool calls or signatures.
+    const { api, provider, model, usage, timestamp } = message;
+    return messages.toSpliced(summary + 1, 0, {
+      role: "assistant", content: [{ type: "text", text: line }], api, provider, model, usage, timestamp, stopReason: "stop",
+    });
+  }
+  return messages;
+}

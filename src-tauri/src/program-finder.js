@@ -1,6 +1,6 @@
 import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
 import { release } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { inside } from "./lsp-roots.js";
 
 const windows = process.platform === "win32";
@@ -30,7 +30,14 @@ export function programFinder(cwd, path = process.env.PATH ?? "") {
   }
   const executable = (name) => directories.map((dir) => join(dir, binary(name)))
     .find((file) => outsideWorkspace(file, constants.X_OK)) ?? appAlias(directories, name);
-  return { directories, executable, outsideWorkspace };
+  // Invoke npm's CLI directly on Windows: npm.cmd needs a shell and reparses argv.
+  function npm(args) {
+    const file = executable(windows ? "node" : "npm");
+    if (!file || !windows) return file && { file, args };
+    const cli = outsideWorkspace(join(dirname(file), "node_modules", "npm", "bin", "npm-cli.js"), constants.R_OK);
+    return cli && { file, args: [cli, ...args] };
+  }
+  return { directories, executable, outsideWorkspace, npm };
 }
 
 // Windows app execution aliases (winget, MSIX installs) cannot be stat'ed, only detected and run.

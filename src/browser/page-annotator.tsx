@@ -3,14 +3,22 @@ import {
   Circle,
   MapPin,
   Pencil,
+  Redo2,
   Square,
   Trash2,
+  Undo2,
   X,
 } from "lucide-react";
-import { type PointerEvent, useEffect, useRef, useState } from "react";
+import {
+  type PointerEvent,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "@/components/ui/button";
 import { ExtendingText } from "@/components/ui/extending-text";
-import { RevealLabel } from "@/components/ui/reveal-label";
+import { HoverCard } from "@/components/ui/hover-card";
 import { Textarea } from "@/components/ui/textarea";
 import { isDialogOpen } from "@/lib/modal";
 import {
@@ -249,16 +257,17 @@ function MarkList({
                     ? `<${element.tag}> ${element.selector}`
                     : "No element found"}
               </ExtendingText>
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                className="group/reveal relative size-6 hover:z-10 focus-visible:z-10"
-                aria-label={`Remove mark ${index + 1}`}
-                onClick={() => marks.remove(id)}
-              >
-                <RevealLabel className="pr-8">Remove mark</RevealLabel>
-                <X aria-hidden="true" className="relative" />
-              </Button>
+              <HoverCard content={"Remove mark"} align="end">
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  className="relative size-6"
+                  aria-label={`Remove mark ${index + 1}`}
+                  onClick={() => marks.remove(id)}
+                >
+                  <X aria-hidden="true" />
+                </Button>
+              </HoverCard>
             </div>
             <Textarea
               id={`mark-note-${id}`}
@@ -267,9 +276,8 @@ function MarkList({
               rows={2}
               className="min-h-0 resize-none text-xs"
               value={note}
-              onChange={(event) =>
-                marks.update(id, { note: event.target.value })
-              }
+              onChange={(event) => marks.updateNote(id, event.target.value)}
+              onBlur={marks.finishNote}
             />
           </li>
         ))}
@@ -293,19 +301,25 @@ function Annotator({
   const [focusId, setFocusId] = useState<number | null>(null);
   const [tool, setTool] = useState<DrawTool>("rectangle");
   const { frame, scale } = useFitScale(shot);
+  const historyShortcut = useEffectEvent((event: KeyboardEvent) => {
+    const key = event.key.toLowerCase();
+    if (!event.ctrlKey || event.metaKey || (key !== "z" && key !== "y")) return;
+    event.preventDefault();
+    if (event.shiftKey || key === "y") marks.redo();
+    else marks.undo();
+  });
   useEffect(() => {
     function choose(event: KeyboardEvent) {
       if (
         event.defaultPrevented ||
         event.altKey ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.shiftKey ||
         isDialogOpen() ||
         (event.target instanceof HTMLElement &&
           event.target.closest("input, textarea, select, [contenteditable]"))
       )
         return;
+      historyShortcut(event);
+      if (event.ctrlKey || event.metaKey || event.shiftKey) return;
       const choice = tools.find(({ key }) => key === event.key);
       if (choice) {
         event.preventDefault();
@@ -322,23 +336,77 @@ function Annotator({
         className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1"
       >
         {tools.map(({ id, key, label, Icon }) => (
-          <Button
+          <HoverCard
             key={id}
-            size="icon-sm"
-            type="button"
-            variant={tool === id ? "secondary" : "ghost"}
-            aria-label={label}
-            aria-pressed={tool === id}
-            aria-keyshortcuts={key}
-            title={`${label} (${key})`}
-            onClick={() => setTool(id)}
+            content={
+              <>
+                {label}{" "}
+                <span className="font-normal text-muted-foreground">{key}</span>
+              </>
+            }
+            align="start"
           >
-            <Icon aria-hidden="true" />
-          </Button>
+            <Button
+              size="icon-sm"
+              type="button"
+              variant={tool === id ? "secondary" : "ghost"}
+              aria-label={label}
+              aria-pressed={tool === id}
+              aria-keyshortcuts={key}
+              className="relative"
+              onClick={() => setTool(id)}
+            >
+              <Icon aria-hidden="true" />
+            </Button>
+          </HoverCard>
         ))}
         <span className="px-1 text-xs text-muted-foreground">
           {tools.find(({ id }) => id === tool)?.label}
         </span>
+        <HoverCard
+          content={
+            <>
+              Undo{" "}
+              <span className="font-normal text-muted-foreground">Ctrl+Z</span>
+            </>
+          }
+          align="end"
+        >
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            className="ml-auto relative"
+            aria-label="Undo mark change"
+            aria-keyshortcuts="Control+Z"
+            disabled={!marks.canUndo}
+            onClick={marks.undo}
+          >
+            <Undo2 aria-hidden="true" />
+          </Button>
+        </HoverCard>
+        <HoverCard
+          content={
+            <>
+              Redo{" "}
+              <span className="font-normal text-muted-foreground">
+                Ctrl+Shift+Z
+              </span>
+            </>
+          }
+          align="end"
+        >
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="Redo mark change"
+            aria-keyshortcuts="Control+Shift+Z Control+Y"
+            className="relative"
+            disabled={!marks.canRedo}
+            onClick={marks.redo}
+          >
+            <Redo2 aria-hidden="true" />
+          </Button>
+        </HoverCard>
       </fieldset>
       <div className="flex min-h-0 flex-1 @max-3xl:flex-col">
         <div

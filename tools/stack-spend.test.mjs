@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,8 +55,12 @@ test("stack usage keeps the repo_work call ID and accounts for a titled child wh
   const root = await mkdtemp(join(tmpdir(), "armetiq-stack-spend-"));
   const manifest = join(root, "stack.json");
   await writeFile(manifest, JSON.stringify({ members: [{ label: "repo", path: root, target: { kind: "local" } }] }));
+  const mcp = join(root, "stack-mcp", `local-${createHash("sha256").update(root).digest("hex")}.json`);
+  await mkdir(join(root, "stack-mcp"));
+  await writeFile(mcp, "{}");
   const env = {
-    ARMETIQ_STACK_MANIFEST: manifest, ARMETIQ_STACK_WORKER_SCRATCH: root, ARMETIQ_STACK_USAGE: "1",
+    PI_CODING_AGENT_DIR: join(root, "coordinator-agent"), OPENAI_API_KEY: "fixture-key",
+    ARMETIQ_STACK_MANIFEST: manifest, ARMETIQ_STACK_WORKER_SCRATCH: join(root, "bundle"), ARMETIQ_STACK_USAGE: "1",
     ARMETIQ_STACK_PI: "fixture", ARMETIQ_STACK_HELPER_EXE: "fixture", ARMETIQ_STACK_NATIVE: "", ARMETIQ_STACK_SKILLS: "",
   };
   const previous = Object.keys(env).map((key) => [key, process.env[key]]);
@@ -83,8 +88,15 @@ test("stack usage keeps the repo_work call ID and accounts for a titled child wh
   const ctx = { model, signal, ui: { notify(message) {
     if (message.startsWith(prefix)) usage.push(JSON.parse(message.slice(prefix.length)));
   } } };
-  setup(async ({ env, onRecord, steps }) => {
+  const agentDirs = new Set();
+  setup(async ({ args, env, onRecord, steps }) => {
     assert.equal(env.ARMETIQ_STACK_USAGE, undefined);
+    assert.equal(env.OPENAI_API_KEY, undefined);
+    assert.equal(env.ARMETIQ_EXTERNAL_MCP, mcp);
+    assert.ok(args.includes("--no-approve") && args.includes("builtin:mcp"));
+    assert.ok(env.PI_CODING_AGENT_DIR.startsWith(join(root, "worker-agent")));
+    assert.ok(!agentDirs.has(env.PI_CODING_AGENT_DIR));
+    agentDirs.add(env.PI_CODING_AGENT_DIR);
     const init = steps[0].command.message;
     const assignment = JSON.parse(init.slice("/armetiq-stack-init ".length));
     const message = assignment.lead ? turn(0.25) : turn(0.5, "aborted");
@@ -116,4 +128,5 @@ test("stack usage keeps the repo_work call ID and accounts for a titled child wh
     ]);
   }
   assert.equal(usage.length, 9);
+  assert.equal(agentDirs.size, 2);
 });

@@ -131,15 +131,6 @@ export async function redeemUsageReset(provider: string, credit: string) {
   };
 }
 
-/** The most used window, which decides when the provider stops answering. */
-export function tightestWindow(reading: ProviderUsage | undefined) {
-  return reading?.windows.reduce<UsageWindow | null>(
-    (top, window) =>
-      !top || window.usedPercent > top.usedPercent ? window : top,
-    null,
-  );
-}
-
 const dateTime = new Intl.DateTimeFormat(undefined, {
   month: "short",
   day: "numeric",

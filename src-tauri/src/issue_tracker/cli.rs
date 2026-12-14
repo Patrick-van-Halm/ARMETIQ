@@ -191,9 +191,15 @@ pub(crate) fn configure_engine(command: &mut Command, app_data: &Path) {
     if let Ok(Some(token)) = GitlabAccounts::active_token(app_data) {
         command.env("GITLAB_TOKEN", token);
     }
-    let mut path = Vec::new();
     for tool in TOOLS {
         command.env(tool.config_var(), config_dir(app_data, tool));
+    }
+    configure_engine_path(command, app_data);
+}
+
+pub(crate) fn configure_engine_path(command: &mut Command, app_data: &Path) {
+    let mut path = Vec::new();
+    for tool in TOOLS {
         if let Some(bin) = installed(app_data, tool)
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
             .filter(|bin| !bin.as_os_str().is_empty())

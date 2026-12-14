@@ -1,85 +1,21 @@
-import { Archive, Trash2 } from "lucide-react";
-import { type KeyboardEvent, useState } from "react";
+import { Archive, Pin, Trash2 } from "lucide-react";
+import { Fragment, type KeyboardEvent, useState } from "react";
 import { HoverCard } from "@/components/ui/hover-card";
-import { RevealLabel } from "@/components/ui/reveal-label";
 import { Button } from "../components/ui/button";
 import { InlineError } from "../components/ui/inline-error";
 import { Modal } from "../components/ui/modal";
 import { useToast } from "../components/ui/toast";
-import type { CheckoutSessions } from "../engine/pi-events";
+import { type CheckoutSessions, errorText } from "../engine/pi-events";
 import { canChangeSession } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
+import {
+  groupedSidebarSessions,
+  visibleSessions,
+} from "./history/history-groups";
+import { exportConversations } from "./history/history-state";
+import { RenameConversationDialog } from "./history/rename-conversation-dialog";
+import type { ConversationNavigation } from "./history/use-conversation-navigation";
 import { SessionRow } from "./session-row";
-
-export function visibleSessions(
-  checkout: CheckoutSessions,
-  pi: Pick<ReturnType<typeof usePiWorkspace>, "getSessionView">,
-  activeId?: string,
-  archived = false,
-) {
-  const summaries = checkout.sessions.slice();
-  if (!archived && activeId && !summaries.some(({ id }) => id === activeId)) {
-    summaries.push({
-      id: activeId,
-      title: "Untitled session",
-      updatedAt: 0,
-      lastMessageAt: null,
-      lastUserMessageAt: null,
-      empty: true,
-      archived: false,
-    });
-  }
-
-  return summaries
-    .flatMap((item) => {
-      if (item.archived !== archived) return [];
-      const view = pi.getSessionView(item.id);
-      const active = item.id === activeId;
-      const blank =
-        item.empty &&
-        !view?.draft.trim() &&
-        !view?.draftImages.length &&
-        !view?.unread &&
-        !view?.dialogs.length &&
-        !view?.run &&
-        !view?.items.length &&
-        !view?.queue.length;
-      if (!archived && blank && !active) return [];
-      // Order by my last send (including queues and steers), my last composer
-      // edit, or the agent's last finished reply; selecting a session or progress
-      // during a run must not reorder.
-      const sentAt = Math.max(
-        item.lastUserMessageAt ?? 0,
-        view?.lastUserMessageAt ?? 0,
-      );
-      const changedAt = Math.max(
-        sentAt,
-        view?.draftedAt ?? 0,
-        view?.run ? 0 : (view?.lastMessageAt ?? 0),
-        view?.run ? 0 : (item.lastMessageAt ?? 0),
-      );
-      return [
-        {
-          item,
-          view,
-          blank,
-          // New session, drafts, needs attention (working, waiting or unread), read.
-          priority: blank
-            ? 0
-            : view?.draft.trim() || view?.draftImages.length
-              ? 1
-              : view?.run || view?.dialogs.length || view?.unread
-                ? 2
-                : 3,
-          changedAt: changedAt || item.updatedAt,
-        },
-      ];
-    })
-    .sort(
-      (a, b) =>
-        (archived ? 0 : a.priority - b.priority) || b.changedAt - a.changedAt,
-    );
-}
 
 export function CheckoutSessionList({
   pi,
@@ -87,6 +23,7 @@ export function CheckoutSessionList({
   today,
   archived,
   shiftHeld,
+  history,
   onRowRemoved,
 }: {
   pi: ReturnType<typeof usePiWorkspace>;
@@ -94,6 +31,7 @@ export function CheckoutSessionList({
   today: Date;
   archived: boolean;
   shiftHeld: boolean;
+  history: ConversationNavigation;
   onRowRemoved: () => void;
 }) {
   const { state } = pi;
@@ -107,8 +45,17 @@ export function CheckoutSessionList({
     label: string;
   } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<{
+    id: string;
+    label: string;
+  } | null>(null);
   const changing = state.operation === "session-history";
-  const sessions = visibleSessions(checkout, pi, session?.id, archived);
+  const sessions = groupedSidebarSessions(
+    visibleSessions(checkout, pi, session?.id, archived),
+    today,
+    history.pins,
+    archived,
+  );
 
   async function change(
     id: string,
@@ -159,125 +106,250 @@ export function CheckoutSessionList({
       {error && <InlineError compact className="mt-1" message={error} />}
       {sessions.length > 0 && (
         <ul className="mt-1 ml-[0.9rem] space-y-0.5 border-l border-border pl-1.5">
-          {sessions.map(({ item, view, blank, changedAt }, position) => {
-            const active = session?.id === item.id;
-            const label = blank
-              ? "New session"
-              : item.empty
-                ? "Untitled session"
-                : item.title.trim() || "Untitled session";
-            const disabled =
-              !canSwitch ||
-              Boolean(
-                view?.run ||
-                  view?.dialogs.length ||
-                  (view?.session?.connected && !view.session.ready),
+          {sessions.map(
+            (
+              { item, view, blank, changedAt, heading, groupSize },
+              position,
+            ) => {
+              const active = session?.id === item.id;
+              const label = blank
+                ? "New session"
+                : item.empty
+                  ? "Untitled session"
+                  : item.title.trim() || "Untitled session";
+              const disabled =
+                !canSwitch ||
+                Boolean(
+                  view?.run ||
+                    view?.dialogs.length ||
+                    (view?.session?.connected && !view.session.ready),
+                );
+              const rename =
+                !blank && !item.empty
+                  ? () => setRenaming({ id: item.id, label })
+                  : undefined;
+              const historyKey = { checkout: checkout.root, id: item.id };
+              const workspace = state.workspace;
+              const pinned = history.pins.includes(item.id);
+              const actions = item.empty
+                ? []
+                : [
+                    ...(rename
+                      ? [{ label: "Rename (F2)", onSelect: rename }]
+                      : []),
+                    {
+                      label: pinned ? "Unpin conversation" : "Pin conversation",
+                      onSelect: () => history.togglePin(item.id),
+                    },
+                    ...(archived
+                      ? [
+                          {
+                            label: "Restore conversation",
+                            onSelect: () =>
+                              void change(item.id, "restore", label),
+                            disabled,
+                          },
+                        ]
+                      : []),
+                    ...(!archived && workspace && view?.session?.connected
+                      ? [
+                          {
+                            label: "Close without archiving",
+                            disabled,
+                            onSelect: () => {
+                              void history
+                                .close({
+                                  id: item.id,
+                                  root: checkout.root,
+                                  mainRoot: workspace.mainRoot,
+                                  stackName: workspace.stackName ?? null,
+                                })
+                                .then((error) => {
+                                  if (error) setError(error);
+                                });
+                            },
+                          },
+                        ]
+                      : []),
+                    {
+                      label: "Export Markdown…",
+                      onSelect: () => {
+                        void exportConversations([historyKey]).catch(
+                          (error: unknown) =>
+                            setError(
+                              errorText(
+                                error,
+                                "Could not export the conversation.",
+                              ),
+                            ),
+                        );
+                      },
+                    },
+                  ];
+              const shortcuts = `${rename ? "F2 " : ""}${archived ? "Shift+Delete" : "Delete Shift+Delete"}`;
+              const requestDelete = () => {
+                setDeleteError(null);
+                setDeleting({ id: item.id, label });
+              };
+              const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+                if (
+                  rename &&
+                  event.key === "F2" &&
+                  !event.repeat &&
+                  !event.altKey &&
+                  !event.ctrlKey &&
+                  !event.metaKey &&
+                  !event.shiftKey
+                ) {
+                  event.preventDefault();
+                  rename();
+                  return;
+                }
+                if (
+                  disabled ||
+                  event.key !== "Delete" ||
+                  event.altKey ||
+                  event.ctrlKey ||
+                  event.metaKey
+                )
+                  return;
+                event.preventDefault();
+                if (event.repeat) return;
+                if (event.shiftKey) requestDelete();
+                else if (!archived) void change(item.id, "archive", label);
+              };
+              const showDelete = archived || shiftHeld;
+              const actionLabel = showDelete
+                ? `Delete ${label}`
+                : `Archive ${label}`;
+              // Same opacity mechanism for both icons so Shift swaps never animate a flash.
+              // Locked icons stay at opacity 0 so lock and unlock never fade through disabled:opacity-50.
+              // The active row's icon has no hover fade, so it shows and hides instantly.
+              const actionVisibility = `${active ? "transition-colors" : ""} ${
+                disabled
+                  ? "invisible disabled:opacity-0"
+                  : active
+                    ? ""
+                    : `opacity-0 group-hover/session:opacity-100 focus-visible:opacity-100 ${showDelete ? "group-has-[:focus-visible]/session:opacity-100" : ""}`
+              }`;
+              return (
+                <Fragment key={item.id}>
+                  {heading && (
+                    <li
+                      className={`flex items-center gap-1.5 px-2 pb-1 text-xs font-semibold text-foreground/80 ${position ? "pt-4" : "pt-1"}`}
+                    >
+                      {heading === "In progress" && (
+                        <span
+                          aria-hidden="true"
+                          className="size-1.5 shrink-0 rounded-full bg-primary motion-safe:animate-pulse"
+                        />
+                      )}
+                      {heading === "Pinned" && (
+                        <Pin aria-hidden="true" className="size-3 shrink-0" />
+                      )}
+                      <span className="shrink-0">{heading}</span>
+                      <span className="shrink-0 font-normal text-muted-foreground tabular-nums">
+                        {groupSize}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className="h-px min-w-2 flex-1 bg-border"
+                      />
+                    </li>
+                  )}
+                  <li className="group/session flex min-w-0 items-center gap-0.5">
+                    <SessionRow
+                      active={active}
+                      archived={archived}
+                      label={label}
+                      // Show the sort key so displayed times always match the row order.
+                      timestamp={
+                        item.lastMessageAt || view?.lastMessageAt
+                          ? changedAt
+                          : null
+                      }
+                      today={today}
+                      position={position}
+                      waiting={!archived && Boolean(view?.dialogs.length)}
+                      busy={!archived && Boolean(view?.run)}
+                      unread={!archived && Boolean(view?.unread)}
+                      disabled={!canSwitch}
+                      shortcuts={disabled ? undefined : shortcuts}
+                      onKeyDown={onKeyDown}
+                      onRename={rename}
+                      pinned={pinned}
+                      actions={actions}
+                      transcript={
+                        item.empty
+                          ? undefined
+                          : { checkout: checkout.root, id: item.id }
+                      }
+                      // Archived sessions open as-is; typing a draft restores them.
+                      onClick={() => {
+                        if (active && session?.connected)
+                          document
+                            .getElementById("prompt")
+                            ?.focus({ preventScroll: true });
+                        else void pi.startSession(item.id, checkout.root);
+                      }}
+                    />
+                    {archived && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5"
+                        disabled={disabled}
+                        onClick={() => void change(item.id, "restore", label)}
+                      >
+                        Restore
+                      </Button>
+                    )}
+                    <HoverCard
+                      content={
+                        showDelete
+                          ? `Delete\n${archived ? "Shift+Delete" : "Shift-click or Shift+Delete"}`
+                          : `${actionLabel} (Delete)\nPermanently delete: Shift-click or Shift+Delete`
+                      }
+                      side="left"
+                      align="center"
+                    >
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={actionLabel}
+                        aria-keyshortcuts={shortcuts}
+                        disabled={disabled}
+                        onKeyDown={onKeyDown}
+                        onClick={(event) => {
+                          if (archived || event.shiftKey) requestDelete();
+                          else void change(item.id, "archive", label);
+                        }}
+                        className={`size-6 focus-visible:ring-inset focus-visible:ring-offset-0 [&_svg]:size-3.5 ${showDelete ? "hover:text-destructive" : ""} ${actionVisibility}`}
+                      >
+                        {showDelete ? (
+                          <Trash2 aria-hidden="true" />
+                        ) : (
+                          <Archive aria-hidden="true" />
+                        )}
+                      </Button>
+                    </HoverCard>
+                  </li>
+                </Fragment>
               );
-            const shortcuts = archived ? "Shift+Delete" : "Delete Shift+Delete";
-            const requestDelete = () => {
-              setDeleteError(null);
-              setDeleting({ id: item.id, label });
-            };
-            const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-              if (
-                disabled ||
-                event.key !== "Delete" ||
-                event.altKey ||
-                event.ctrlKey ||
-                event.metaKey
-              )
-                return;
-              event.preventDefault();
-              if (event.repeat) return;
-              if (event.shiftKey) requestDelete();
-              else if (!archived) void change(item.id, "archive", label);
-            };
-            const showDelete = archived || shiftHeld;
-            const actionLabel = showDelete
-              ? `Delete ${label}`
-              : `Archive ${label}`;
-            // Same opacity mechanism for both icons so Shift swaps never animate a flash.
-            // Locked icons stay at opacity 0 so lock and unlock never fade through disabled:opacity-50.
-            // The active row's icon has no hover fade, so it shows and hides instantly.
-            const actionVisibility = `${active ? "transition-colors" : ""} ${
-              disabled
-                ? "invisible disabled:opacity-0"
-                : active
-                  ? ""
-                  : `opacity-0 group-hover/session:opacity-100 focus-visible:opacity-100 ${showDelete ? "group-has-[:focus-visible]/session:opacity-100" : ""}`
-            }`;
-            return (
-              <li
-                key={item.id}
-                className="group/session flex min-w-0 items-center gap-0.5"
-              >
-                <SessionRow
-                  active={active}
-                  archived={archived}
-                  label={label}
-                  // Show the sort key so displayed times always match the row order.
-                  timestamp={
-                    item.lastMessageAt || view?.lastMessageAt ? changedAt : null
-                  }
-                  today={today}
-                  position={position}
-                  waiting={!archived && Boolean(view?.dialogs.length)}
-                  busy={!archived && Boolean(view?.run)}
-                  unread={!archived && Boolean(view?.unread)}
-                  disabled={!canSwitch || (active && session?.connected)}
-                  shortcuts={disabled ? undefined : shortcuts}
-                  onKeyDown={onKeyDown}
-                  transcript={
-                    item.empty
-                      ? undefined
-                      : { checkout: checkout.root, id: item.id }
-                  }
-                  // Archived sessions open as-is; typing a draft restores them.
-                  onClick={() => void pi.startSession(item.id, checkout.root)}
-                />
-                <HoverCard
-                  content={
-                    showDelete
-                      ? undefined
-                      : `${actionLabel} (Delete)\nPermanently delete: Shift-click or Shift+Delete`
-                  }
-                  side="left"
-                  align="center"
-                >
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={actionLabel}
-                    aria-keyshortcuts={shortcuts}
-                    disabled={disabled}
-                    onKeyDown={onKeyDown}
-                    onClick={(event) => {
-                      if (archived || event.shiftKey) requestDelete();
-                      else void change(item.id, "archive", label);
-                    }}
-                    className={`group/reveal relative hover:z-10 focus-visible:z-10 size-6 focus-visible:ring-inset focus-visible:ring-offset-0 [&_svg]:size-3.5 ${showDelete ? "hover:text-destructive" : ""} ${actionVisibility}`}
-                  >
-                    {showDelete && (
-                      <RevealLabel className="pr-9">
-                        Delete{" "}
-                        <span className="font-normal text-muted-foreground">
-                          {archived
-                            ? "Shift+Delete"
-                            : "Shift-click or Shift+Delete"}
-                        </span>
-                      </RevealLabel>
-                    )}
-                    {showDelete ? (
-                      <Trash2 aria-hidden="true" className="relative" />
-                    ) : (
-                      <Archive aria-hidden="true" className="relative" />
-                    )}
-                  </Button>
-                </HoverCard>
-              </li>
-            );
-          })}
+            },
+          )}
         </ul>
+      )}
+      {renaming && (
+        <RenameConversationDialog
+          target={{ checkout: checkout.root, id: renaming.id }}
+          title={renaming.label}
+          onClose={() => setRenaming(null)}
+          onSaved={() => {
+            setRenaming(null);
+            void pi.refreshSessions();
+          }}
+        />
       )}
       {deleting && (
         <Modal

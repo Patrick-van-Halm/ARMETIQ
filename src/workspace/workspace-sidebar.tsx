@@ -1,11 +1,8 @@
 import {
   Archive,
-  BookOpen,
+  ChevronDown,
   ChevronRight,
-  FolderOpen,
-  Layers,
-  Plus,
-  Server,
+  Search,
   Settings,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -17,7 +14,7 @@ import { Button } from "../components/ui/button";
 import { DeferredDialog, lazyDialog } from "../components/ui/deferred-dialog";
 import { InlineError } from "../components/ui/inline-error";
 import { useToast } from "../components/ui/toast";
-import { displayPath, folderName, remoteFolder } from "../display-path";
+import { displayPath, folderName } from "../display-path";
 import type { CheckoutSessions } from "../engine/pi-events";
 import { canChangeSession } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
@@ -26,8 +23,10 @@ import type { WorktreeEdit, WorktreeRemoval } from "../worktree/pi-worktrees";
 import { WorktreeRow } from "../worktree/worktree-row";
 import { worktreeLabel } from "../worktree/worktree-settings";
 import { CheckoutSessionList } from "./checkout-session-list";
+import { useConversationNavigation } from "./history/use-conversation-navigation";
 import { OtherWorkspaceSessions } from "./other-workspace-sessions";
-import { RemoteFolderIcon } from "./remote/remote-folder-icon";
+import { SidebarWorkspaceSection } from "./sidebar-workspace-section";
+import { useShiftHeld, useToday } from "./use-sidebar-clock";
 import { useWorkspaceNavigation } from "./use-workspace-navigation";
 
 const WorkspaceToolsDialog = lazyDialog("Workspace tools", () =>
@@ -38,6 +37,12 @@ const WorkspaceToolsDialog = lazyDialog("Workspace tools", () =>
 const WorktreeDialog = lazyDialog("Worktree", () =>
   import("../worktree/worktree-dialog").then(
     ({ WorktreeDialog }) => WorktreeDialog,
+  ),
+);
+
+const ConversationHistoryDialog = lazyDialog("Conversation history", () =>
+  import("./history/conversation-history-dialog").then(
+    ({ ConversationHistoryDialog }) => ConversationHistoryDialog,
   ),
 );
 
@@ -68,34 +73,21 @@ export function WorkspaceSidebar({
   >(null);
   const session = state.session?.setup ? null : state.session;
   const mainPath = displayPath(workspace?.mainRoot ?? "");
-  const remote =
-    workspace && !workspace.stackName ? remoteFolder(workspace.mainRoot) : null;
   const canSwitch = canChangeSession(state);
-  const [today, setToday] = useState(() => new Date());
+  const today = useToday();
   const [showArchived, setShowArchived] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => new Set<string>());
+  const history = useConversationNavigation(pi, navigationBlocked);
   const [toolsTab, setToolsTab] = useState<WorkspaceToolsTab | null>(null);
-  const [shiftHeld, setShiftHeld] = useState(false);
-  useEffect(() => {
-    // Ignore Shift while typing so capitalization never toggles delete icons.
-    const syncShift = (event: KeyboardEvent) =>
-      setShiftHeld(
-        event.shiftKey &&
-          !(
-            event.target instanceof HTMLElement &&
-            event.target.closest("input, textarea, [contenteditable]")
-          ),
-      );
-    const resetShift = () => setShiftHeld(false);
-    window.addEventListener("keydown", syncShift, true);
-    window.addEventListener("keyup", syncShift, true);
-    window.addEventListener("blur", resetShift);
-    return () => {
-      window.removeEventListener("keydown", syncShift, true);
-      window.removeEventListener("keyup", syncShift, true);
-      window.removeEventListener("blur", resetShift);
-    };
-  }, []);
-  useWorkspaceNavigation(pi, checkouts, navigationBlocked, showArchived);
+  const shiftHeld = useShiftHeld();
+  useWorkspaceNavigation(
+    pi,
+    checkouts,
+    navigationBlocked || history.mode !== null,
+    showArchived,
+    today,
+    history.pins,
+  );
   const archiveToggle = useRef<HTMLButtonElement>(null);
   const archivedCount = checkouts.reduce(
     (count, { sessions }) =>
@@ -117,15 +109,6 @@ export function WorkspaceSidebar({
       setShowArchived(false);
     openSession.current = { id: session?.id, archived: openArchived };
   }, [session?.id, openArchived]);
-  useEffect(() => {
-    const midnight = new Date(today);
-    midnight.setHours(24, 0, 0, 0);
-    const timer = window.setTimeout(
-      () => setToday(new Date()),
-      Math.max(0, midnight.getTime() - Date.now()),
-    );
-    return () => window.clearTimeout(timer);
-  }, [today]);
   async function archiveAll(root: string, label: string, ids: string[]) {
     const error = await pi.archiveWorktreeSessions(root, ids);
     toast.show({
@@ -150,113 +133,16 @@ export function WorkspaceSidebar({
         </p>
       </div>
 
-      <section aria-label="Workspace" className="shrink-0 p-2">
-        <HoverCard
-          content={
-            workspace?.stackName
-              ? `${workspace.stackName}\n${workspace.stackRepos?.map(displayPath).join("\n") ?? ""}\nChange workspace (Ctrl+O)`
-              : workspace
-                ? `${mainPath}\nChange folder (Ctrl+O)`
-                : "Open folder (Ctrl+O)"
-          }
-        >
-          <button
-            id="workspace-button"
-            type="button"
-            disabled={!canSwitch}
-            aria-haspopup="dialog"
-            aria-keyshortcuts="Control+O"
-            aria-expanded={workspaceMenuOpen}
-            onClick={(event) => onOpenWorkspace(event.currentTarget)}
-            className={`group flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-md border border-border bg-card px-2.5 py-2 text-left transition-colors hover:border-input hover:bg-accent disabled:cursor-default ${openingSession ? "" : "disabled:opacity-60"}`}
-          >
-            {workspace?.stackName ? (
-              <Layers
-                aria-hidden="true"
-                className="size-4 shrink-0 text-primary"
-              />
-            ) : remote ? (
-              <RemoteFolderIcon kind={remote.kind} />
-            ) : (
-              <FolderOpen
-                aria-hidden="true"
-                className="size-4 shrink-0 text-primary"
-              />
-            )}
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm font-medium">
-                {workspace?.stackName ??
-                  (workspace
-                    ? folderName(remote?.path ?? mainPath)
-                    : "Open folder…")}
-              </span>
-              <span className="block truncate font-mono text-[0.7rem] text-muted-foreground">
-                {workspace?.stackName
-                  ? `${workspace.stackRepos?.length ?? 0} repositories`
-                  : workspace
-                    ? (remote?.path ?? mainPath)
-                    : "No folder open"}
-              </span>
-              {remote && (
-                <span className="block truncate text-[0.625rem] leading-tight text-muted-foreground/80">
-                  <span className="sr-only">Remote folder, </span>
-                  {remote.kind === "ssh" ? "SSH" : "WSL"} · {remote.connection}
-                </span>
-              )}
-            </span>
-            <Kbd className="hidden sm:group-hover:inline">Ctrl+O</Kbd>
-            <ChevronRight
-              aria-hidden="true"
-              className="size-4 shrink-0 text-muted-foreground"
-            />
-          </button>
-        </HoverCard>
-        <div className="mt-1 flex min-w-0 items-center gap-0.5">
-          <HoverCard content={workspace ? undefined : "Open a folder first"}>
-            <span className="flex min-w-0 flex-1">
-              <Button
-                variant="ghost"
-                size="sm"
-                id="new-worktree-button"
-                aria-haspopup="dialog"
-                disabled={!workspace || !canSwitch}
-                onClick={() => setWorktreeModal("new")}
-                className="min-w-0 flex-1 justify-start px-2.5"
-              >
-                <Plus aria-hidden="true" />
-                <span className="truncate">New worktree</span>
-              </Button>
-            </span>
-          </HoverCard>
-          {workspace &&
-            (
-              [
-                ["skills", "Skills", BookOpen],
-                ["mcp", "MCP", Server],
-              ] as const
-            ).map(([id, text, Icon]) => (
-              <HoverCard key={id} content={`${text} for this workspace`}>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-haspopup="dialog"
-                  aria-expanded={toolsTab === id}
-                  aria-label={`${text} for this workspace`}
-                  onClick={() => setToolsTab(id)}
-                  className="gap-1.5 px-2"
-                >
-                  <Icon aria-hidden="true" />
-                  <span className="hidden lg:inline">{text}</span>
-                </Button>
-              </HoverCard>
-            ))}
-        </div>
-        {workspace?.initialized && (
-          <p className="mt-1.5 px-1 text-xs text-muted-foreground">
-            Git repository initialized.
-          </p>
-        )}
-      </section>
+      <SidebarWorkspaceSection
+        workspace={workspace}
+        canSwitch={canSwitch}
+        opening={Boolean(openingSession)}
+        menuOpen={workspaceMenuOpen}
+        toolsTab={toolsTab}
+        onOpenWorkspace={onOpenWorkspace}
+        onNewWorktree={() => setWorktreeModal("new")}
+        onOpenTools={setToolsTab}
+      />
 
       <nav
         aria-labelledby="sessions-heading"
@@ -271,6 +157,19 @@ export function WorkspaceSidebar({
             >
               Sessions
             </h2>
+          </HoverCard>
+          <HoverCard content="Find conversations (Ctrl+Shift+F)">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() => history.setMode("search")}
+              aria-label="Find conversations"
+              aria-keyshortcuts="Control+Shift+F"
+              aria-haspopup="dialog"
+              className="ml-auto"
+            >
+              <Search aria-hidden="true" />
+            </Button>
           </HoverCard>
           {workspace && (
             <Button
@@ -324,8 +223,16 @@ export function WorkspaceSidebar({
               className="px-2 pb-2 text-xs leading-5 text-muted-foreground"
             >
               {archivedCount
-                ? "Select a session to restore it. Shift+Delete deletes it permanently."
-                : "No archived sessions. Archive one with Delete or the archive button."}
+                ? "Open a conversation to read it, or use Restore to bring it back."
+                : "No archived conversations in current worktrees."}{" "}
+              <Button
+                variant="link"
+                size="sm"
+                className="h-auto p-0 text-xs"
+                onClick={() => history.setMode("archived")}
+              >
+                Browse all archives
+              </Button>
             </p>
           )}
           <ul>
@@ -346,6 +253,12 @@ export function WorkspaceSidebar({
               );
 
               const current = checkout.root === workspace?.root;
+              const canCollapse =
+                !current &&
+                checkout.sessions.some(
+                  ({ archived }) => archived === showArchived,
+                );
+              const expanded = !canCollapse || !collapsed.has(checkout.root);
 
               // `contents` lets the active row stick across the whole list, not just its own item.
               return (
@@ -354,44 +267,72 @@ export function WorkspaceSidebar({
                   className={current ? "contents" : undefined}
                 >
                   <div
-                    className={`mt-3 [li:first-child>&]:mt-0 ${current ? "sticky top-0 z-10 bg-sidebar" : ""}`}
+                    className={`mt-3 flex min-w-0 items-center [li:first-child>&]:mt-0 ${current ? "sticky top-0 z-10 bg-sidebar" : ""}`}
                   >
-                    <WorktreeRow
-                      checkout={checkout}
-                      path={path}
-                      folder={folder}
-                      label={label}
-                      current={current}
-                      main={main}
-                      editable={!workspace?.stackName}
-                      canSwitch={canSwitch}
-                      onNewSession={() => void pi.newSession(checkout.root)}
-                      canArchiveAll={
-                        canSwitch &&
-                        !state.listing &&
-                        !state.listError &&
-                        unarchivedIds.length > 0
-                      }
-                      onArchiveAll={() =>
-                        void archiveAll(checkout.root, label, unarchivedIds)
-                      }
-                      onEdit={setWorktreeModal}
-                      onRemove={setWorktreeModal}
-                    />
+                    {canCollapse && (
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-expanded={expanded}
+                        aria-label={`${expanded ? "Collapse" : "Expand"} ${label}`}
+                        onClick={() =>
+                          setCollapsed((previous) => {
+                            const next = new Set(previous);
+                            if (next.has(checkout.root))
+                              next.delete(checkout.root);
+                            else next.add(checkout.root);
+                            return next;
+                          })
+                        }
+                      >
+                        {expanded ? (
+                          <ChevronDown aria-hidden="true" />
+                        ) : (
+                          <ChevronRight aria-hidden="true" />
+                        )}
+                      </Button>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <WorktreeRow
+                        checkout={checkout}
+                        path={path}
+                        folder={folder}
+                        label={label}
+                        current={current}
+                        main={main}
+                        stack={Boolean(workspace?.stackName)}
+                        canSwitch={canSwitch}
+                        onNewSession={() => void pi.newSession(checkout.root)}
+                        canArchiveAll={
+                          canSwitch &&
+                          !state.listing &&
+                          !state.listError &&
+                          unarchivedIds.length > 0
+                        }
+                        onArchiveAll={() =>
+                          void archiveAll(checkout.root, label, unarchivedIds)
+                        }
+                        onEdit={setWorktreeModal}
+                        onRemove={setWorktreeModal}
+                      />
+                    </div>
                   </div>
-                  <CheckoutSessionList
-                    key={String(showArchived)}
-                    pi={pi}
-                    checkout={checkout}
-                    today={today}
-                    archived={showArchived}
-                    shiftHeld={shiftHeld}
-                    onRowRemoved={() =>
-                      requestAnimationFrame(() =>
-                        archiveToggle.current?.focus(),
-                      )
-                    }
-                  />
+                  {expanded && (
+                    <CheckoutSessionList
+                      key={String(showArchived)}
+                      pi={pi}
+                      checkout={checkout}
+                      today={today}
+                      archived={showArchived}
+                      shiftHeld={shiftHeld}
+                      history={history}
+                      onRowRemoved={() =>
+                        requestAnimationFrame(() =>
+                          archiveToggle.current?.focus(),
+                        )
+                      }
+                    />
+                  )}
                 </li>
               );
             })}
@@ -416,6 +357,17 @@ export function WorkspaceSidebar({
           <Kbd className="shrink-0">Ctrl+,</Kbd>
         </button>
       </div>
+      {history.mode && (
+        <DeferredDialog>
+          <ConversationHistoryDialog
+            key={history.mode}
+            pi={pi}
+            history={history}
+            mode={history.mode}
+            onClose={() => history.setMode(null)}
+          />
+        </DeferredDialog>
+      )}
       {toolsTab && workspace && (
         <DeferredDialog>
           <WorkspaceToolsDialog

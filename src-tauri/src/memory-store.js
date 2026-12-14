@@ -338,9 +338,9 @@ export async function openMemoryStore(dataDir, cwd) {
   const expectation = (scope, title, revision) => revision === undefined ? inspected.get(lookupKey(scope, title)) : revision;
 
   return {
-    async list() {
+    async list(selected) {
       const notes = [];
-      for (const scope of scopes) {
+      for (const scope of selected ? [selected] : scopes) {
         let dir;
         try {
           dir = await directory(scope);

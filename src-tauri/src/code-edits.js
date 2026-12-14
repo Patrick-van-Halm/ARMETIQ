@@ -1,6 +1,6 @@
 import { readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
-import { SymbolLookupError } from "./code-navigation.js";
+import { checkWorkspacePath, SymbolLookupError } from "./code-navigation.js";
 import { inside } from "./lsp-roots.js";
 
 const maxEditFiles = 200;
@@ -68,6 +68,7 @@ export async function planEdits(edits, workspace, signal) {
   const plan = [];
   for (const [path, fileEdits] of byFile) {
     signal?.throwIfAborted();
+    checkWorkspacePath(path);
     const info = await stat(path).catch(() => null);
     if (!info?.isFile()) throw new SymbolLookupError(`The change needs a new or missing file (${path}). Apply it manually.`);
     const file = await realpath(path);
@@ -141,6 +142,7 @@ export function describePlan(plan, heading) {
 // Refuses to write if any target changed since planning.
 export async function writePlan(plan, signal) {
   for (const { file, label, before } of plan) {
+    checkWorkspacePath(file);
     if (await readFile(file, { encoding: "utf8", signal }) !== before) {
       throw new SymbolLookupError(`${label} changed after the preview. Nothing was written; retry.`);
     }
@@ -149,6 +151,7 @@ export async function writePlan(plan, signal) {
   try {
     for (const entry of plan) {
       signal?.throwIfAborted();
+      checkWorkspacePath(entry.file);
       attempted.push(entry);
       await writeFile(entry.file, entry.after, "utf8");
     }

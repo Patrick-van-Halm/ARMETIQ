@@ -54,15 +54,16 @@ function toolChanges({ name, args }: ToolActivity): FileDiff[] {
   });
 }
 
-/** Files changed by a reply's finished edit and write calls, including subagent calls. */
-export function replyChanges(
-  items: ToolActivity[],
-  root: string | undefined,
-): FileDiff[] {
+/** Recorded activity, not a snapshot of the current working tree. */
+export function replyActivity(items: ToolActivity[], root: string | undefined) {
+  const checks: ToolActivity[] = [];
+  let lastEdit = 0;
   const files = new Map<string, FileDiff>();
   const visit = (item: ToolActivity) => {
+    if (item.name === "check") checks.push(item);
     if (item.status === "Finished") {
       for (const change of toolChanges(item)) {
+        lastEdit = Math.max(lastEdit, item.endedAt ?? 0);
         const raw = change.path.replace(/\\/g, "/");
         const path = (root && toWorkspacePath(raw, root)) || raw;
         const total = files.get(path) ?? { path, added: 0, deleted: 0 };
@@ -74,5 +75,5 @@ export function replyChanges(
     for (const child of item.children ?? []) visit(child);
   };
   for (const item of items) visit(item);
-  return [...files.values()];
+  return { files: [...files.values()], checks, lastEdit };
 }

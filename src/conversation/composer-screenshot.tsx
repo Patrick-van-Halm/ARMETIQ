@@ -1,8 +1,10 @@
-import { X } from "lucide-react";
+import { ArrowLeft, ArrowRight, X } from "lucide-react";
 import { Tooltip } from "radix-ui";
 import { type ClipboardEvent, useLayoutEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { HoverCard } from "../components/ui/hover-card";
 import { InlineError } from "../components/ui/inline-error";
-import { RevealLabel } from "../components/ui/reveal-label";
 import {
   type ChatImage,
   imageSource,
@@ -53,7 +55,7 @@ function pasteError(files: File[], room: number): string | null {
   if (files.length > room)
     return `You can attach ${room} more screenshot${room === 1 ? "" : "s"}.`;
   if (files.some(({ type }) => type !== "image/png" && type !== "image/jpeg"))
-    return "Paste PNG or JPEG screenshots.";
+    return "Choose PNG or JPEG images.";
   if (files.some(({ size }) => size > maxClipboardBytes))
     return "Screenshot is too large. Copy a smaller area and try again.";
   return null;
@@ -81,7 +83,11 @@ export function useScreenshotPaste(
     );
     if (!files.length) return;
     if (!event.clipboardData.getData("text/plain")) event.preventDefault();
-    if (pending.current) return;
+    attachFiles(files);
+  }
+
+  function attachFiles(files: File[]) {
+    if (!files.length || pending.current) return;
     const problem = pasteError(files, MAX_IMAGES - count);
     if (problem) {
       setError(problem);
@@ -101,7 +107,7 @@ export function useScreenshotPaste(
       })
       .catch(() => {
         if (pending.current === request)
-          setError("Could not read the screenshot. Try copying it again.");
+          setError("Could not read the image. Try choosing it again.");
       })
       .finally(() => {
         if (pending.current !== request) return;
@@ -112,6 +118,7 @@ export function useScreenshotPaste(
 
   return {
     paste,
+    attachFiles,
     reading,
     error,
     clearError: () => setError(null),
@@ -129,7 +136,7 @@ function Thumbnail({
 }) {
   const source = imageSource(image);
   return (
-    <li className="relative">
+    <div className="relative">
       <Tooltip.Root>
         <Tooltip.Trigger asChild>
           <button
@@ -159,16 +166,21 @@ function Thumbnail({
           </Tooltip.Content>
         </Tooltip.Portal>
       </Tooltip.Root>
-      <button
-        type="button"
-        aria-label={`Remove ${label.toLowerCase()}`}
-        onClick={onRemove}
-        className="absolute group/reveal hover:z-10 focus-visible:z-10 -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-sm transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+      <HoverCard
+        content={`Remove ${label.toLowerCase()}`}
+        side="top"
+        align="end"
       >
-        <RevealLabel className="pr-7">{`Remove ${label.toLowerCase()}`}</RevealLabel>
-        <X aria-hidden="true" className="relative size-3" />
-      </button>
-    </li>
+        <button
+          type="button"
+          aria-label={`Remove ${label.toLowerCase()}`}
+          onClick={onRemove}
+          className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-sm transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+        >
+          <X aria-hidden="true" className="size-3" />
+        </button>
+      </HoverCard>
+    </div>
   );
 }
 
@@ -179,6 +191,8 @@ export function ComposerScreenshots({
   hint,
   onRemove,
   onDismissError,
+  onMove,
+  onCaption,
 }: {
   images: ChatImage[];
   reading: boolean;
@@ -186,6 +200,8 @@ export function ComposerScreenshots({
   hint: string | null;
   onRemove: (index: number) => void;
   onDismissError: () => void;
+  onMove: (index: number, direction: -1 | 1) => void;
+  onCaption: (image: ChatImage, caption: string) => void;
 }) {
   if (!images.length && !reading && !error) return null;
   return (
@@ -197,13 +213,50 @@ export function ComposerScreenshots({
             className="flex flex-wrap gap-2.5 pt-1.5 pr-1.5"
           >
             {images.map((image, index) => (
-              <Thumbnail
-                // biome-ignore lint/suspicious/noArrayIndexKey: attachments only append or remove, and images have no ID
+              <li
+                // biome-ignore lint/suspicious/noArrayIndexKey: attachment slots have no independent identity; captions are controlled by image
                 key={index}
-                image={image}
-                label={`Screenshot ${index + 1}`}
-                onRemove={() => onRemove(index)}
-              />
+                className="flex min-w-0 flex-wrap items-center gap-2"
+              >
+                <Thumbnail
+                  image={image}
+                  label={`Screenshot ${index + 1}`}
+                  onRemove={() => onRemove(index)}
+                />
+                <div className="flex min-w-0 flex-col gap-1">
+                  <Input
+                    className="w-28 text-xs"
+                    aria-label={`Caption for screenshot ${index + 1}`}
+                    placeholder="Add caption"
+                    value={image.caption ?? ""}
+                    onChange={(event) => onCaption(image, event.target.value)}
+                  />
+                  {images.length > 1 && (
+                    <div className="flex">
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        aria-label={`Move screenshot ${index + 1} earlier`}
+                        disabled={index === 0}
+                        onClick={() => onMove(index, -1)}
+                      >
+                        <ArrowLeft aria-hidden="true" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        aria-label={`Move screenshot ${index + 1} later`}
+                        disabled={index === images.length - 1}
+                        onClick={() => onMove(index, 1)}
+                      >
+                        <ArrowRight aria-hidden="true" />
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </li>
             ))}
           </ul>
         </Tooltip.Provider>

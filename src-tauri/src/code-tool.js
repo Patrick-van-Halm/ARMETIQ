@@ -17,8 +17,8 @@ function result(text, isError = false) {
   return { content: [{ type: "text", text }], details: {}, ...(isError && { isError }) };
 }
 
-export function registerCodeTool(pi, cwd, navigator, external, servers) {
-  const ansibleDefinition = Boolean(servers.ansible);
+export function registerCodeTool(pi, cwd, navigator, external, servers, setup) {
+  const ansibleDefinition = Boolean(servers.ansible || setup);
   let astGrep;
   pi.registerTool({
     name: "code",
@@ -49,6 +49,12 @@ export function registerCodeTool(pi, cwd, navigator, external, servers) {
     async execute(_id, input, signal, _update, ctx) {
       const { action, symbol, path, line, column, skip = 0, server } = input;
       try {
+        // A working TypeScript navigator must not wait on unrelated install prompts.
+        if (setup && action !== "tests" && action !== "pattern" &&
+            (action === "servers" || !navigator || (path && selectServer(cwd, path, servers, server) !== "typescript"))) {
+          await setup(ctx, signal);
+          signal?.throwIfAborted();
+        }
         if (action === "servers") return result(await describeServers(cwd, path, servers, Boolean(navigator), signal));
         if (action === "tests") return result(await affectedTests({ cwd, path, navigator, signal }));
         if (action === "pattern") {

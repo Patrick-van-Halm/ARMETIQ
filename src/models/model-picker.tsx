@@ -16,7 +16,6 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { RevealLabel } from "@/components/ui/reveal-label";
 import {
   type ModelChoice,
   modelKey,
@@ -27,6 +26,23 @@ import {
 
 // cmdk needs a non-empty value for the automatic row.
 const automaticValue = "__automatic__";
+
+function modelDetails(model: ModelChoice) {
+  const context = model.contextLimit ?? model.contextWindow;
+  const price = model.cost
+    ? `$${model.cost.input} in / $${model.cost.output} out per 1M tokens (published API rates)`
+    : null;
+  return [
+    context > 0 ? `${context.toLocaleString()} token context` : null,
+    model.supportsImages ? "Image input" : null,
+    model.efforts.some((level) => level !== "off")
+      ? "Adjustable reasoning"
+      : null,
+    price,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 const agentValue = (id: string) => `__agent__${id}`;
 
 /** A searchable model list grouped by provider, with favorites first. */
@@ -115,10 +131,13 @@ export function ModelPicker({
 
   const item = (model: ModelChoice, favorite: boolean) => {
     const key = modelKey(model);
+    const details = modelDetails(model);
     return (
       <HoverCard
         key={key}
-        content={`${nameOf(model.provider)} · ${model.name}`}
+        content={[nameOf(model.provider), model.name, details]
+          .filter(Boolean)
+          .join(" · ")}
       >
         <CommandItem
           value={key}
@@ -129,6 +148,11 @@ export function ModelPicker({
         >
           <span className="min-w-0 flex-1 truncate">
             {model.name}
+            {details && (
+              <span className="block truncate text-xs text-muted-foreground">
+                {details}
+              </span>
+            )}
             {favorite && <span className="sr-only"> (favorite)</span>}
           </span>
           {favorite && (
@@ -137,30 +161,36 @@ export function ModelPicker({
             </span>
           )}
           {/* Keyboard users toggle this with Ctrl+D on the highlighted row. */}
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-hidden="true"
-            className={cn(
-              "group/reveal pointer-events-auto relative flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md hover:z-10 hover:bg-background/60",
-              favorite
-                ? "text-warning"
-                : "text-muted-foreground opacity-0 group-data-selected/model:opacity-100 hover:text-foreground",
-            )}
-            onPointerDown={(event) => event.preventDefault()}
-            onClick={(event) => {
-              event.stopPropagation();
-              toggleFavoriteModel(key);
-            }}
+          <HoverCard
+            content={
+              <>
+                {favorite ? "Remove from favorites" : "Add to favorites"}{" "}
+                <span className="font-normal text-muted-foreground">
+                  Ctrl+D
+                </span>
+              </>
+            }
+            align="end"
           >
-            <RevealLabel className="pr-8">
-              {favorite ? "Remove from favorites" : "Add to favorites"}{" "}
-              <span className="font-normal text-muted-foreground">Ctrl+D</span>
-            </RevealLabel>
-            <Star
-              className={cn("relative size-3.5", favorite && "fill-current")}
-            />
-          </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-hidden="true"
+              className={cn(
+                " pointer-events-auto relative flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-background/60",
+                favorite
+                  ? "text-warning"
+                  : "text-muted-foreground opacity-0 group-data-selected/model:opacity-100 hover:text-foreground",
+              )}
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={(event) => {
+                event.stopPropagation();
+                toggleFavoriteModel(key);
+              }}
+            >
+              <Star className={cn("size-3.5", favorite && "fill-current")} />
+            </button>
+          </HoverCard>
         </CommandItem>
       </HoverCard>
     );

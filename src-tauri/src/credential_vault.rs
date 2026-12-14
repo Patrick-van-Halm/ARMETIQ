@@ -40,9 +40,17 @@ type VaultResult<T> = Result<T, &'static str>;
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Read { provider: String },
+    Read {
+        provider: String,
+    },
     List {},
-    Write { provider: String, credential: Value },
+    Write {
+        provider: String,
+        credential: Value,
+    },
+    Remove {
+        provider: String,
+    },
     /// The Windows Claude Code sign-in's access token, for Claude agents on WSL or SSH machines.
     ClaudeAccess {},
 }
@@ -85,6 +93,7 @@ fn handle_request(input: impl Read) -> VaultResult<Value> {
             Ok(load_record(&dir, &name)?.map_or(Value::Null, |record| record.credential))
         }
         Request::List {} => list_records(&dir),
+        Request::Remove { provider } => remove_record(&dir, &provider),
         Request::ClaudeAccess {} => claude_access(),
         Request::Write {
             provider,
@@ -297,6 +306,15 @@ fn list_records(dir: &Path) -> VaultResult<Value> {
     }
     records.sort_unstable_by(|a, b| a["providerId"].as_str().cmp(&b["providerId"].as_str()));
     Ok(Value::Array(records))
+}
+
+fn remove_record(dir: &Path, provider: &str) -> VaultResult<Value> {
+    let name = record_name(provider).ok_or("Invalid provider identifier")?;
+    match fs::remove_file(dir.join(name)) {
+        Ok(()) => Ok(Value::Null),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(_) => Err("Could not remove the managed credential"),
+    }
 }
 
 fn save_record(dir: &Path, name: &str, record: Record) -> VaultResult<()> {

@@ -23,6 +23,7 @@ pub(crate) fn write_coding_tools(scratch: &Path) -> Result<(), String> {
         .and_then(|()| {
             [
                 ("code-tool.js", include_str!("code-tool.js")),
+                ("shell-lookup.js", include_str!("shell-lookup.js")),
                 ("memory.js", include_str!("memory.js")),
                 ("memory-store.js", include_str!("memory-store.js")),
                 ("memory-recall.js", include_str!("memory-recall.js")),
@@ -137,6 +138,7 @@ pub fn build(
                     include_str!("transcript-redaction.js"),
                 ),
                 ("name-session.js", include_str!("name-session.js")),
+                ("stack-task-state.js", include_str!("stack-task-state.js")),
                 ("pi-rpc-worker.js", include_str!("pi-rpc-worker.js")),
                 ("subagent.js", include_str!("subagent.js")),
                 // Shared by subagent.js and stack-coordinator.js.
@@ -175,6 +177,16 @@ pub fn build(
             .env("ARMETIQ_SESSION_DIR", session_dir)
             .arg("-e")
             .arg(scratch.join("name-session.js"));
+        if let Some(id) = session_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| uuid::Uuid::parse_str(name).ok())
+        {
+            cmd.env("ARMETIQ_CONVERSATION_ID", id.to_string()).env(
+                "ARMETIQ_PROCESS_OWNERS_DIR",
+                app_data.join("process-owners"),
+            );
+        }
         if resume {
             cmd.arg("--continue");
         }
@@ -191,6 +203,20 @@ pub fn build(
             ])
             .env("ARMETIQ_SUBAGENT_PROFILE_REQUIRED", "1");
     }
+    if workspace_session.is_some() || one_off {
+        std::fs::write(
+            scratch.join("armetiq-tools.json"),
+            include_str!("armetiq-tools.json"),
+        )
+        .and_then(|()| {
+            std::fs::write(
+                scratch.join("armetiq-mcp.js"),
+                include_str!("armetiq-mcp.js"),
+            )
+        })
+        .map_err(|err| format!("Could not prepare ARMETIQ MCP: {err}"))?;
+        cmd.arg("-e").arg(scratch.join("armetiq-mcp.js"));
+    }
     let skill_reader = scratch.join("skill-reading.js");
     if workspace_session.is_some() {
         std::fs::write(&skill_reader, include_str!("skill-reading.js"))
@@ -199,7 +225,20 @@ pub fn build(
     if let Some(manifest) = stack_manifest {
         let (checkout, _, _, main) =
             workspace_session.ok_or("A stack requires a workspace session.")?;
+        write_coding_tools(scratch)?;
         let coordinator = scratch.join("stack-coordinator.js");
+        for (name, source) in [
+            ("stack-workspace.js", include_str!("stack-workspace.js")),
+            ("stack-routing.js", include_str!("stack-routing.js")),
+            ("stack-checkout.js", include_str!("stack-checkout.js")),
+            (
+                "stack-checkout-runtime.js",
+                include_str!("stack-checkout-runtime.js"),
+            ),
+        ] {
+            std::fs::write(scratch.join(name), source)
+                .map_err(|err| format!("Could not prepare {name}: {err}"))?;
+        }
         std::fs::write(&coordinator, include_str!("stack-coordinator.js"))
             .and_then(|()| {
                 std::fs::write(
@@ -219,21 +258,18 @@ pub fn build(
                     include_str!("stack-contracts.js"),
                 )
             })
-            .and_then(|()| {
-                std::fs::write(
-                    scratch.join("stack-task-state.js"),
-                    include_str!("stack-task-state.js"),
-                )
-            })
             .map_err(|err| format!("Could not prepare stack tools: {err}"))?;
         let pi = std::fs::canonicalize(executable)
             .map_err(|err| format!("Could not locate Pi for stack workers: {err}"))?;
         let trust = app_data.join("ssh");
         let worker_scratch = crate::stack::prepare_worker(app, scratch, checkout, main, &trust)?;
-        let mut tools = String::from("repo_work,repo_steer,code_graph,ask,pi_docs,read_session");
+        let mut tools = String::from(concat!(
+            "repo_work,repo_steer,code_graph,ask,pi_docs,read_session,codemode,",
+            "read,write,edit,grep,find,ls,bash,check,code,git,project_info,",
+            "process_status,wait_for,instructions_audit,read_skill,checkout_mcp,",
+            "memory,web_fetch,web_search,mcp__armetiq__*"
+        ));
         if cfg!(windows) {
-            write_web_tools(scratch)?;
-            cmd.arg("-e").arg(scratch.join("web-tools.js"));
             tools.push_str(",browser_use");
         }
         cmd.args([
@@ -248,7 +284,9 @@ pub fn build(
             &tools,
         ])
         .arg("-e")
-        .arg(coordinator)
+        .arg("builtin:codemode")
+        .arg("-e")
+        .arg(scratch.join("stack-workspace.js"))
         .env("ARMETIQ_STACK_MANIFEST", manifest)
         .env("ARMETIQ_STACK_TRUST_DIR", trust)
         .env("ARMETIQ_STACK_PI", pi)
@@ -319,7 +357,7 @@ pub fn build(
             .args(["--tools", "+bash,+grep,+read,+write"])
             .env("ARMETIQ_DEFERRED_TOOLS", "");
     }
-    if one_off || (workspace_session.is_some() && stack_manifest.is_none()) {
+    if one_off || workspace_session.is_some() {
         cmd.arg("-e").arg(scratch.join("web-tools.js")).env(
             "ARMETIQ_WEB_SEARCH_KEYS",
             crate::web_search_keys::env_value(),
@@ -356,15 +394,19 @@ pub fn build(
         .stdout(Stdio::piped())
         // ARMETIQ keeps a redacted tail to record why the engine stopped.
         .stderr(Stdio::piped());
-    crate::issue_tracker::cli::configure_engine(&mut cmd, &app_data);
-    // With several GitHub accounts, `gh` uses the one that fits this workspace's remotes.
-    if let Some(token) = workspace_session
-        .and_then(|(cwd, ..)| crate::issue_tracker::gh_account::workspace_token(&app_data, cwd))
-    {
-        cmd.env("GH_TOKEN", token);
-    }
     if stack_manifest.is_none() {
+        crate::issue_tracker::cli::configure_engine(&mut cmd, &app_data);
+        // With several GitHub accounts, `gh` uses the one that fits this workspace's remotes.
+        if let Some(token) = workspace_session
+            .and_then(|(cwd, ..)| crate::issue_tracker::gh_account::workspace_token(&app_data, cwd))
+        {
+            cmd.env("GH_TOKEN", token);
+        }
         crate::subagent::configure(&mut cmd, &app_data, scratch)?;
+    } else {
+        // A stack's coordinator has no repository identity. Forward only installed binaries;
+        // do not select an account or pass managed CLI credentials to stack processes.
+        crate::issue_tracker::cli::configure_engine_path(&mut cmd, &app_data);
     }
     #[cfg(windows)]
     {

@@ -1,4 +1,4 @@
-import { useMemo, useSyncExternalStore } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { useBrowserEmulationPresets } from "./browser-emulation-presets";
 import {
@@ -59,6 +59,21 @@ export function BrowserEmulationControls({
 }) {
   const { viewports, userAgents, viewport, userAgent, select } = controls;
   const disabled = Boolean(disabledReason);
+  const [comparison, setComparison] = useState<{
+    a: string;
+    b: string;
+    showing: "a" | "b";
+  }>();
+  function updateComparison(side: "a" | "b", id: string) {
+    if (!comparison) return;
+    setComparison({ ...comparison, [side]: id, showing: side });
+    select("viewportId", id);
+  }
+  const viewportOptions = viewports.map(({ id, name, width, height }) => (
+    <option key={id} value={id}>
+      {name} · {width} × {height}
+    </option>
+  ));
   return (
     <fieldset
       id="browser-device-preview"
@@ -67,42 +82,100 @@ export function BrowserEmulationControls({
     >
       <div className="grid gap-2 @md:grid-cols-2">
         <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">
-          Viewport
+          {comparison ? "Viewport A" : "Viewport"}
           <select
             className={selectStyle}
             disabled={disabled}
-            value={viewport?.id ?? native}
-            onChange={(event) => select("viewportId", event.target.value)}
+            value={comparison?.a ?? viewport?.id ?? native}
+            onChange={(event) =>
+              comparison
+                ? updateComparison("a", event.target.value)
+                : select("viewportId", event.target.value)
+            }
           >
             <option value={native}>Fit browser pane</option>
-            {viewports.map(({ id, name, width, height }) => (
-              <option key={id} value={id}>
-                {name} · {width} × {height}
-              </option>
-            ))}
+            {viewportOptions}
           </select>
         </label>
-        <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">
-          User agent
-          <select
-            className={selectStyle}
-            disabled={disabled}
-            value={userAgent?.id ?? native}
-            onChange={(event) => select("userAgentId", event.target.value)}
-          >
-            <option value={native}>Browser default</option>
-            {userAgents.map(({ id, name }) => (
-              <option key={id} value={id}>
-                {name}
-              </option>
-            ))}
-          </select>
-        </label>
+        {comparison ? (
+          <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">
+            Viewport B
+            <select
+              className={selectStyle}
+              disabled={disabled}
+              value={comparison.b}
+              onChange={(event) => updateComparison("b", event.target.value)}
+            >
+              <option value={native}>Fit browser pane</option>
+              {viewportOptions}
+            </select>
+          </label>
+        ) : (
+          <label className="grid min-w-0 gap-1 text-xs text-muted-foreground">
+            User agent
+            <select
+              className={selectStyle}
+              disabled={disabled}
+              value={userAgent?.id ?? native}
+              onChange={(event) => select("userAgentId", event.target.value)}
+            >
+              <option value={native}>Browser default</option>
+              {userAgents.map(({ id, name }) => (
+                <option key={id} value={id}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
       </div>
+      {comparison && (
+        <fieldset
+          className="mt-2 flex flex-wrap items-center gap-1"
+          aria-label="Switch live viewport"
+        >
+          <Button
+            size="sm"
+            variant={comparison.showing === "a" ? "secondary" : "ghost"}
+            aria-pressed={comparison.showing === "a"}
+            disabled={disabled}
+            onClick={() => updateComparison("a", comparison.a)}
+          >
+            View A
+          </Button>
+          <Button
+            size="sm"
+            variant={comparison.showing === "b" ? "secondary" : "ghost"}
+            aria-pressed={comparison.showing === "b"}
+            disabled={disabled}
+            onClick={() => updateComparison("b", comparison.b)}
+          >
+            View B
+          </Button>
+        </fieldset>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-x-2">
         <p className="text-xs text-muted-foreground">
-          {disabledReason ?? "Changing the user agent reloads this tab."}
+          {disabledReason ??
+            (comparison
+              ? "Switch between sizes without reloading the page."
+              : "Changing the user agent reloads this tab.")}
         </p>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={disabled}
+          onClick={() => {
+            if (comparison) setComparison(undefined);
+            else {
+              const a = viewport?.id ?? native;
+              const b = viewports.find(({ id }) => id !== a)?.id ?? native;
+              setComparison({ a, b, showing: "a" });
+            }
+          }}
+        >
+          {comparison ? "Done comparing" : "Compare sizes"}
+        </Button>
         <Button
           size="sm"
           variant="link"

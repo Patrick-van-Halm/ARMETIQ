@@ -136,6 +136,32 @@ test("a reloaded model error keeps its specific event name", async () => {
   assert.ok(stored.rows.some(({ name, status }) => name === "Model response failed" && status === "error"));
 });
 
+test("worker lifecycle survives the delegation receipt but not the engine exit", () => {
+  prompt();
+  const toolCallId = "private-rpc-id";
+  emit("tool_execution_start", { toolName: "subagent", toolCallId });
+  emit("tool_execution_end", { toolName: "subagent", toolCallId });
+  let view = { ...emptySession, session: { id: sessionId, connected: true } };
+  const queuedAt = Date.now() + 60_000; // remote host has its own wall clock
+  const event = { type: "extension_ui_request", method: "notify", message: `armetiq-subagent:${JSON.stringify({
+    id: "1", model: "fixture", transcript: [], task: "private-trace-note", callId: toolCallId,
+    attemptId: crypto.randomUUID(), queuedAt, startedAt: queuedAt + 5, updatedAt: queuedAt + 10,
+    status: "working", usage: { input: 5, output: 2, costUsd: 0.1 },
+  })}` };
+  emit(event.type, event);
+  view = applyEvent(view, event, true);
+  const exit = { type: "host_exit" };
+  trace.recordTraceViewEvent(view, applyEvent(view, exit, true), exit, undefined, Date.now());
+  const rows = trace.getTrace(sessionId);
+  const worker = rows.find(({ kind }) => kind === "worker");
+  assert.equal(worker.toolId, rows.find(({ kind }) => kind === "tool").id);
+  assert.equal(worker.status, "aborted");
+  assert.equal(worker.meta.workerQueueMs, 5);
+  assert.deepEqual(worker.usage, { input: 5, output: 2, cost: 0.1 });
+  assert.doesNotMatch(JSON.stringify(rows), /private-rpc-id|private-trace-note/);
+  assert.equal(applyEvent(view, exit, true).subagents[0].status, "Interrupted");
+});
+
 test("handled prompt telemetry follows whether the transcript reducer accepted it", () => {
   const event = { type: "response", command: "prompt", success: true, data: { disposition: "handled" } };
   for (const images of [[], [{}]]) {

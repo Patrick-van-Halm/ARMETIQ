@@ -95,6 +95,7 @@ const textMeta: Readonly<Record<string, readonly string[]>> = {
   workerStatus: [
     "queued",
     "working",
+    "waiting",
     "finished",
     "failed",
     "stopped",
@@ -172,6 +173,7 @@ const fixedNames = new Set([
   "Model response failed",
   "Tool",
   "Repository worker",
+  "Subagent",
   "Compaction",
   "Compaction failed",
   "Engine ready",

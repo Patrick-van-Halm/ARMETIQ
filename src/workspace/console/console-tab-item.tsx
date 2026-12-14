@@ -3,7 +3,23 @@ import { Tabs } from "radix-ui";
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { HoverCard } from "@/components/ui/hover-card";
-import { RevealLabel } from "@/components/ui/reveal-label";
+import type { TerminalStatus } from "./console-layout";
+
+const statusLabels: Record<TerminalStatus, string> = {
+  idle: "Not started",
+  starting: "Starting",
+  running: "Running",
+  finished: "Finished",
+  failed: "Failed",
+};
+
+const statusColors: Record<TerminalStatus, string> = {
+  idle: "bg-muted-foreground/50",
+  starting: "bg-warning",
+  running: "bg-primary",
+  finished: "bg-success",
+  failed: "bg-destructive",
+};
 
 function focusName(input: HTMLInputElement | null) {
   input?.focus();
@@ -15,6 +31,8 @@ export function ConsoleTabItem({
   directory,
   label,
   active,
+  status,
+  unread,
   onRename,
   onClose,
 }: {
@@ -22,11 +40,14 @@ export function ConsoleTabItem({
   directory: string;
   label: string;
   active: boolean;
+  status: TerminalStatus;
+  unread: boolean;
   onRename: (name: string) => void;
   onClose: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
+  const stateLabel = `${statusLabels[status]}${unread ? " while you were away" : ""}`;
 
   function finish(name: string | undefined, restoreFocus = false) {
     const trimmed = name?.trim();
@@ -40,7 +61,7 @@ export function ConsoleTabItem({
       className={`flex shrink-0 items-center border-b-2 pr-1 text-xs focus-within:bg-muted hover:bg-muted ${active ? "border-primary text-foreground" : "border-transparent text-muted-foreground"}`}
     >
       <HoverCard
-        content={`${label} · ${directory}\nDouble-click or press F2 to rename; Delete to close.`}
+        content={`${label} · ${stateLabel}\n${directory}\nDouble-click or press F2 to rename; Delete to close.`}
         side="top"
       >
         <Tabs.Trigger
@@ -48,6 +69,7 @@ export function ConsoleTabItem({
           value={id}
           data-console-tab={id}
           hidden={editing}
+          aria-label={`${label} · ${stateLabel}`}
           aria-keyshortcuts="F2 Delete"
           className="h-full max-w-48 truncate px-3 text-left outline-none hover:text-foreground focus-visible:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           onDoubleClick={() => setEditing(true)}
@@ -61,6 +83,10 @@ export function ConsoleTabItem({
             }
           }}
         >
+          <span
+            aria-hidden="true"
+            className={`mr-1.5 inline-block size-1.5 rounded-full align-middle ${statusColors[status]} ${unread ? "ring-2 ring-current ring-offset-1 ring-offset-card" : ""}`}
+          />
           {label}
         </Tabs.Trigger>
       </HoverCard>
@@ -86,17 +112,18 @@ export function ConsoleTabItem({
           />
         </HoverCard>
       )}
-      <Button
-        size="icon-xs"
-        variant="ghost"
-        tabIndex={-1}
-        aria-label={`Close ${label}`}
-        onClick={onClose}
-        className="group/reveal relative hover:z-10 focus-visible:z-10"
-      >
-        <RevealLabel className="pr-9">Close tab</RevealLabel>
-        <X aria-hidden="true" className="relative" />
-      </Button>
+      <HoverCard content={"Close tab"} align="end">
+        <Button
+          size="icon-xs"
+          variant="ghost"
+          tabIndex={-1}
+          aria-label={`Close ${label}`}
+          onClick={onClose}
+          className="relative"
+        >
+          <X aria-hidden="true" />
+        </Button>
+      </HoverCard>
     </div>
   );
 }

@@ -18,6 +18,7 @@ const parseJsonc = (text) => JSON.parse(text
 function firstSource(root) {
   for (const folders = [root]; folders.length;) {
     const folder = folders.shift();
+    if (workspacePathProblem(folder)) continue;
     let entries;
     try {
       entries = readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
@@ -144,6 +145,24 @@ function flatten(items, depth = 0, parent = null) {
 
 export class SymbolLookupError extends Error {}
 
+let workspacePathGuard;
+let workspaceSearchGlobs;
+
+// Policy is installed in each stack checkout process before its first tool call.
+export function setWorkspacePathGuard(guard, searchGlobs) {
+  workspacePathGuard = guard;
+  workspaceSearchGlobs = searchGlobs;
+}
+
+export const excludedWorkspaceGlobs = (path) => workspaceSearchGlobs?.(path) ?? [];
+
+export const workspacePathProblem = (path) => workspacePathGuard?.(path);
+
+export function checkWorkspacePath(path) {
+  const problem = workspacePathProblem(path);
+  if (problem) throw new SymbolLookupError(problem);
+}
+
 export class CodeNavigator {
   constructor(script, cwd) {
     this.script = script;
@@ -160,14 +179,18 @@ export class CodeNavigator {
   }
 
   file(path) {
-    return resolve(this.cwd, path.replace(/^@/, "")).replaceAll("\\", "/");
+    const file = resolve(this.cwd, path.replace(/^@/, ""));
+    checkWorkspacePath(file);
+    return file.replaceAll("\\", "/");
   }
 
   label(file) {
+    checkWorkspacePath(file);
     return relative(this.cwd, file).replaceAll("\\", "/");
   }
 
   async tree(file, signal) {
+    checkWorkspacePath(file);
     this.server.open(file);
     const root = await this.server.request("navtree", { file }, signal);
     return root?.childItems ?? [];
@@ -231,19 +254,22 @@ export class CodeNavigator {
   // navto needs one open file so TypeScript can choose the project.
   async anchor(path) {
     if (path) return this.file(path);
-    const config = parseJsonc(readFileSync(join(this.cwd, "tsconfig.json"), "utf8"));
+    const config = parseJsonc(readFileSync(this.file("tsconfig.json"), "utf8"));
     for (const path of Array.isArray(config.files) ? config.files : []) {
-      if (typeof path === "string" && existsSync(this.file(path))) return this.file(path);
+      if (typeof path !== "string") continue;
+      const file = resolve(this.cwd, path);
+      if (!workspacePathProblem(file) && existsSync(file)) return this.file(file);
     }
     // Without include, TypeScript takes every source file under the project root.
     const include = Array.isArray(config.include) && config.include.length ? config.include : ["src", "."];
     for (const entry of include.filter((value) => typeof value === "string")) {
       const root = join(this.cwd, entry.replace(/\/?\*.*$/, ""));
+      if (workspacePathProblem(root)) continue;
       // An include entry may name a source file directly, such as vite.config.ts.
       if (/\.[cm]?tsx?$/.test(root) && !/\.d\.[cm]?ts$/.test(root) && existsSync(root) && statSync(root).isFile()) return this.file(root);
       for (const name of ["main.tsx", "main.ts", "index.tsx", "index.ts", "app.tsx", "app.ts"]) {
         const candidate = join(root, name);
-        if (existsSync(candidate)) return this.file(candidate);
+        if (!workspacePathProblem(candidate) && existsSync(candidate)) return this.file(candidate);
       }
       // Any included source file lets TypeScript choose the project.
       const source = firstSource(root);
@@ -257,7 +283,7 @@ export class CodeNavigator {
     this.server.open(file);
     const name = symbol.split(".").at(-1);
     const rows = await this.server.request("navto", { searchValue: name, file, maxResultCount: 200 }, signal);
-    return (rows ?? []).filter((row) => !/\/node_modules\/|\.d\.[cm]?ts$/.test(row.file));
+    return (rows ?? []).filter((row) => !/\/node_modules\/|\.d\.[cm]?ts$/.test(row.file) && !workspacePathProblem(row.file));
   }
 
   async find(symbol, path, signal) {
@@ -310,7 +336,7 @@ export class CodeNavigator {
   async refsAt(row, signal) {
     this.server.open(row.file);
     const body = await this.server.request("references", { file: row.file, line: row.start.line, offset: row.start.offset }, signal);
-    return (body?.refs ?? []).filter((ref) => !/\/node_modules\//.test(ref.file));
+    return (body?.refs ?? []).filter((ref) => !/\/node_modules\//.test(ref.file) && !workspacePathProblem(ref.file));
   }
 
   async declaration(symbol, path, signal) {

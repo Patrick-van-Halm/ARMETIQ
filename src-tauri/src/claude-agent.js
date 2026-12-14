@@ -210,6 +210,36 @@ export default async function (pi) {
     efforts: { minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh" },
     // Claude prefixes direct MCP calls; Pi and codemode keep the original names.
     toolCallName,
+    systemPrompt({ model, system, tools }) {
+      if (model !== "claude-haiku-5-5" || !tools.length) return;
+      const has = (name) => tools.some((tool) => tool.name === name) || system.includes(`- ${name}({`);
+      const direct = "Direct: mcp__pi__<name>. Deferred: await tools.<name>(args) in codemode.";
+      if (/(?:Root AGENTS\.md|Repository instructions) for this checkout only:/i.test(system)) {
+        return [system, direct,
+          "Checkout instructions above are already loaded. Use bash to run the authorized programs they name; do not search for them or reread instructions. Stop on failed prerequisites. Include requested file values, not paths, even when a check is denied.",
+        ].join("\n");
+      }
+      const delegation = "Use exact numbered addresses. Start independent tasks immediately, then end your turn to receive reports. Steer pending tasks by id as soon as a dependency reports. Recovery requires the original assignment verbatim; changing it starts NEW work.";
+      if (has("checkout_mcp")) {
+        return [system, direct,
+          "Work directly with numbered repo addresses. Use checkout_mcp for approved integrations. For symbol uses, code(action=references, symbol, path, repo) is authoritative; answer from it immediately. Read given file paths directly. Run named verification scripts with check from the checkout root; locate only if missing.",
+          `When delegating: ${delegation}`,
+          "For JSON output send a single bare object with exactly the requested fields. A request to report a value as a field means that field alone. Omit citations, metadata, Markdown and commentary.",
+        ].join("\n");
+      }
+      return [
+        system,
+        direct,
+        has("repo_work") && delegation,
+        has("subagent") && "For unrelated investigations, first delegate one to mcp__pi__subagent, even when both use the same tool. Investigate only your part. New task: omit id. Send a requested busy follow-up immediately with the returned id, then unblock the worker before waiting.",
+        has("grep") && "Use grep before reading logs. Exact text, including domains: {pattern:'a.b[1]',literal:true}. Copy verbatim; never escape a literal.",
+        has("check") && "For validation or exit status use mcp__pi__check with program and args. Run given scripts directly. Recover clipped output from the log. Copy complete command JSON when requested.",
+        has("git") && "For uncommitted changes get git diff as well as status. Inspect the patch now; do not offer to do it later.",
+        has("process_status") && "PID or port: use process_status, not shell.",
+        has("read_session") && "For tool histories call read_session once with {session:[id1,id2],view:'route',limit:0}. Recent failures already contain the exact diagnostics after the bracketed IDs. Do not fetch message details unless evidence is missing. For authorized day totals use session:'#yesterday' instead.",
+        "Be brief. Follow output templates exactly: replace placeholders with values, preserving separators. Comma-separated means values only, no labels. For JSON output start with { or [ and end with } or ]. Preserve keys and types. Never add Markdown fences.",
+      ].filter(Boolean).join("\n");
+    },
     // Pi's grammar-capable providers can send raw source; MCP uses Pi's JSON schema.
     describeTool: ({ name, description, parameters }) => ({
       name,

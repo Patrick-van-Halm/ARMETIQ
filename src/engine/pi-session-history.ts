@@ -1,4 +1,5 @@
 import {
+  checkOutcome,
   compactionMarker,
   errorText,
   readAskAnswers,
@@ -56,6 +57,7 @@ function readNestedCalls(message: Record<string, unknown>, rootId: string) {
 
 export function readHistory(messages: unknown[]): TimelineItem[] {
   const inputs = new Map<string, Record<string, unknown>>();
+  const workerReports = new Set<string>();
   return messages.flatMap((value): TimelineItem[] => {
     const message = record(value);
     if (message?.role === "compactionSummary")
@@ -84,13 +86,18 @@ export function readHistory(messages: unknown[]): TimelineItem[] {
           durationMs: readDuration(message.durationMs),
           endedAt: readTimestamp(message.timestamp),
           children: readNestedCalls(message, message.toolCallId),
+          ...checkOutcome(message),
           ...readAskAnswers(message),
           ...readSubagent(message),
         },
       ];
     }
     const report = readSubagentReport(value);
-    if (report) return [report];
+    if (report) {
+      if (workerReports.has(report.id)) return [];
+      workerReports.add(report.id);
+      return [report];
+    }
     const entry = readMessage(value);
     return entry ? [entry] : [];
   });

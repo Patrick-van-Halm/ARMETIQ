@@ -1,9 +1,12 @@
+#![recursion_limit = "512"]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
 mod agent_runtime;
 mod api_map;
 mod api_map_watch;
+mod armetiq_sessions;
+mod armetiq_settings;
 mod branch_watch;
 mod browser;
 mod builtin_skills;
@@ -11,6 +14,7 @@ mod builtin_skills;
 mod claude_login;
 mod code_graph;
 mod context_limits;
+mod conversation_history;
 mod credential_vault;
 mod desktop_preferences;
 mod engine_restart;
@@ -34,10 +38,12 @@ mod run_notifications;
 mod runtime;
 mod session_history;
 mod session_pool;
+mod session_recovery;
 mod session_start;
 mod session_store;
 mod session_telemetry;
 mod stack;
+mod stack_catalog;
 mod stack_git;
 mod stack_search;
 mod stack_target;
@@ -46,12 +52,13 @@ mod terminal;
 mod tool_settings;
 mod updates;
 mod web_search_keys;
+mod window_lifecycle;
 mod workspace;
+mod worktree_preview;
 
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -273,13 +280,26 @@ async fn create_worktree(
     name: String,
     branch: String,
     prefix: String,
+    stack_selection: Option<stack::WorktreeSelection>,
 ) -> Result<PathBuf, String> {
     let host = host.inner().clone();
     let data = app_data(&app)?;
     run_blocking(move || {
-        let workspace = host.lock()?.workspace()?.clone();
+        let state = host.lock()?;
+        let workspace = state.workspace()?.clone();
         if workspace.stack_name.is_some() {
-            return stack::create_worktrees(&data, &workspace, &name, &branch, &prefix);
+            return stack::create_worktrees(
+                &data,
+                &workspace,
+                &name,
+                &branch,
+                &prefix,
+                stack_selection,
+            );
+        }
+        drop(state);
+        if stack_selection.is_some() {
+            return Err("The stack checkout has changed. Open New worktree again.".into());
         }
         let directory = worktrees_directory(&data, &workspace)?;
         workspace::create_worktree(&workspace, &directory, &name, &branch, &prefix)
@@ -289,6 +309,7 @@ async fn create_worktree(
 
 #[tauri::command]
 async fn rename_worktree(
+    app: AppHandle,
     host: State<'_, Host>,
     root: PathBuf,
     branch: String,
@@ -299,7 +320,12 @@ async fn rename_worktree(
         let mut state = host.lock()?;
         let workspace = state.workspace()?;
         if workspace.stack_name.is_some() {
-            return Err("Stack worktree groups cannot be renamed here.".into());
+            let data = app_data(&app)?;
+            let group = stack::GroupManagement::load(workspace, &root)?;
+            if group.branch() != name.trim() {
+                group.require_idle(&data, &state)?;
+            }
+            return group.rename(&data, &branch, &name);
         }
         let name = workspace::rename_worktree(workspace, &root, &branch, &name)?;
         if let Some(workspace) = state
@@ -327,6 +353,7 @@ async fn remove_worktree(
     host: State<'_, Host>,
     root: PathBuf,
     cleanup: bool,
+    expected_branch: Option<String>,
     clear_conversations: bool,
     force: bool,
 ) -> Result<WorktreeRemovalOutcome, String> {
@@ -334,26 +361,39 @@ async fn remove_worktree(
     let data = app_data(&app)?;
     run_blocking(move || {
         let mut state = host.lock()?;
+        let stack = state.workspace()?.stack_name.is_some();
         // The pre-started engine runs inside the checkout and would block its removal.
-        if state.spare.as_ref().is_some_and(|spare| spare.root() == root) {
+        if !stack && state.spare.as_ref().is_some_and(|spare| spare.root() == root) {
             session_pool::discard(state.spare.take());
         }
         let workspace = state.workspace()?;
-        if workspace.stack_name.is_some() {
-            return Err("Stack worktree groups cannot be deleted here.".into());
-        }
-        for session in state.sessions.values().filter(|session| session.root == root) {
-            if session.process.is_open()? {
-                return Err("This worktree still has an open Pi session. Restart ARMETIQ without reopening that session, then try again.".into());
-            }
-        }
-        let directory = worktrees_directory(&data, workspace)?;
-        let action = if cleanup { workspace::WorktreeAction::Cleanup } else { workspace::WorktreeAction::Delete };
         let conversations = workspace_sessions(&data, &root)?;
-        if let workspace::WorktreeRemoval::NeedsForce(message) =
-            workspace::remove_worktree(workspace, &directory, &root, action, force)?
-        {
-            return Ok(WorktreeRemovalOutcome::NeedsForce { message });
+        if !clear_conversations {
+            conversation_history::remember_checkout(&data, &root, &workspace.main_root, workspace.stack_name.as_deref())?;
+        }
+        if stack {
+            if cleanup || force {
+                return Err("Stack worktree groups can only be deleted without force.".into());
+            }
+            let group = stack::GroupManagement::load(workspace, &root)?;
+            if expected_branch.as_deref() != Some(group.branch()) {
+                return Err("The saved group branch has changed. Open Delete worktree again.".into());
+            }
+            group.require_idle(&data, &state)?;
+            group.remove(&data)?;
+        } else {
+            for session in state.sessions.values().filter(|session| session.root == root) {
+                if session.process.is_open()? {
+                    return Err("This worktree still has an open Pi session. Close the blocking session and try again.".into());
+                }
+            }
+            let directory = worktrees_directory(&data, workspace)?;
+            let action = if cleanup { workspace::WorktreeAction::Cleanup } else { workspace::WorktreeAction::Delete };
+            if let workspace::WorktreeRemoval::NeedsForce(message) =
+                workspace::remove_worktree(workspace, &directory, &root, action, force)?
+            {
+                return Ok(WorktreeRemovalOutcome::NeedsForce { message });
+            }
         }
         state.sessions.retain(|_, session| session.root != root);
         let (result, action) = if clear_conversations {
@@ -392,8 +432,8 @@ async fn list_sessions(
                 .into_iter()
                 .map(|(root, branch)| workspace::Checkout {
                     root,
+                    worktree_action: branch.as_ref().map(|_| workspace::WorktreeAction::Delete),
                     branch,
-                    worktree_action: None,
                     locked: false,
                 })
                 .collect()
@@ -548,58 +588,6 @@ async fn start_provider_setup(app: AppHandle, host: State<'_, Host>) -> Result<S
         Ok(id)
     })
     .await
-}
-
-#[tauri::command(async)]
-fn send_prompt(
-    host: State<'_, Host>,
-    session_id: String,
-    process_id: String,
-    message: String,
-    steer_id: Option<String>,
-    images: Option<Vec<prompt_image::PromptImage>>,
-    validation: Option<iterative_prompt::Attempt>,
-) -> Result<(), String> {
-    if message.trim().is_empty() || message.len() > runtime::MAX_PROMPT_BYTES {
-        return Err("Enter a nonempty prompt no larger than 256 KiB.".into());
-    }
-    let images = images.unwrap_or_default();
-    prompt_image::validate_all(&images)?;
-    if validation.is_some() && (steer_id.is_some() || !images.is_empty()) {
-        return Err("Loop validation requires a standalone text prompt.".into());
-    }
-    let mut state = host.lock()?;
-    let session = state.session(&session_id, &process_id)?;
-    let expanded = if session.one_off {
-        None
-    } else {
-        prompt_targets::expand_session_mentions(&message, &session.dir)?
-    };
-    session.process.prompt(
-        expanded.as_deref().unwrap_or(&message),
-        steer_id.as_deref(),
-        &images,
-        validation,
-    )?;
-    if steer_id.is_some() || session.one_off {
-        return Ok(());
-    }
-    if let Ok(mut title) = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(session.dir.join("title.txt"))
-    {
-        let title_text: String = message
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(72)
-            .collect();
-        let _ = title.write_all(title_text.as_bytes());
-    }
-    Ok(())
 }
 
 #[tauri::command(async)]
@@ -777,75 +765,7 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|err| format!("Desktop operation failed: {err}"))?
 }
 
-fn setup_desktop(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let handle = app.handle().clone();
-    let data = app_data(&handle)?;
-    remote_server::init(data.clone());
-    remote_server::connecting::watch(&handle);
-    let webview_data = data.join("webview").join("main");
-    std::thread::spawn(move || installer::remove_old_engines(&data));
-    app.manage(api_map_watch::ApiMapWatch::default());
-    app.manage(branch_watch::BranchWatch::default());
-    app.manage(updates::Updates::new(
-        handle.package_info().version.to_string(),
-    ));
-    session_pool::warm_restore(&handle);
-    let window = app
-        .config()
-        .app
-        .windows
-        .iter()
-        .find(|window| window.label == "main")
-        .ok_or("Missing main window configuration")?;
-    // Native UI checks run the window off-screen and unfocused so they don't interrupt the user.
-    // Minimizing would hide the WebView and stop rendering.
-    let background =
-        cfg!(debug_assertions) && std::env::var_os("ARMETIQ_BACKGROUND_WINDOW").is_some();
-    let mut builder = tauri::WebviewWindowBuilder::from_config(app, window)?
-        .data_directory(webview_data)
-        .incognito(true);
-    if background {
-        builder = builder.visible(false).focused(false).skip_taskbar(true);
-    }
-    let main = builder.build()?;
-    if background {
-        show_off_screen(&main)?;
-    }
-    updates::start(handle);
-    Ok(())
-}
-
-/// Shows the hidden window off-screen without taking focus. The builder ignores an
-/// off-screen position, and `show()` would activate the window.
-#[cfg(windows)]
-fn show_off_screen(window: &tauri::WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
-    };
-    let hwnd = window.hwnd()?.0;
-    // SAFETY: `hwnd` is the live window Tauri just created on this thread.
-    let moved = unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND_BOTTOM,
-            -20_000,
-            -20_000,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
-    };
-    if moved == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn show_off_screen(window: &tauri::WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {
-    window.set_position(tauri::PhysicalPosition::new(-20_000, -20_000))?;
-    Ok(window.show()?)
-}
+mod desktop_startup;
 
 fn main() {
     if let Some(code) = remote_folders::answer_askpass() {
@@ -875,9 +795,39 @@ fn main() {
                 webview.state::<terminal::Terminals>().reset();
             }
         })
-        .setup(setup_desktop)
+        .setup(desktop_startup::setup_desktop)
         .invoke_handler(tauri::generate_handler![
             run_notifications::notify_run,
+            model_settings::provider_settings_action,
+            remote_folders::host_key::inspect_ssh_host,
+            remote_folders::host_key::trust_ssh_host,
+            remote_folders::host_key::forget_ssh_password,
+            window_lifecycle::window_lifecycle_ready,
+            window_lifecycle::resolve_window_close,
+            session_recovery::close_saved_session,
+            session_recovery::save_composer,
+            session_recovery::read_composer,
+            worktree_preview::worktree_destination,
+            worktree_preview::inspect_worktree,
+            worktree_preview::reveal_worktree,
+            conversation_history::search_conversations,
+            conversation_history::read_conversation_markdown,
+            conversation_history::rename_conversation,
+            conversation_history::export_conversations,
+            desktop_preferences::recover_desktop_preferences,
+            desktop_preferences::replace_desktop_preferences,
+            desktop_preferences::open_desktop_folder,
+            desktop_preferences::desktop_settings_storage,
+            browser::browser_restore,
+            browser::browser_reopen,
+            browser::browser_find,
+            browser::browser_open_external,
+            file_explorer::search_workspace_files,
+            file_explorer::workspace_file_location,
+            file_explorer::workspace_reference_stamps,
+            file_explorer::read_workspace_file_base,
+            file_explorer::load_workspace_file_state,
+            file_explorer::write_workspace_file_state,
             desktop_preferences::load_desktop_preferences,
             desktop_preferences::write_desktop_preference,
             resource_discovery::discover_resources,
@@ -916,16 +866,21 @@ fn main() {
             updates::check_for_updates,
             remote_folders::wsl_distributions,
             remote_folders::browse_remote_folders,
+            remote_folders::requests::cancel_remote_browse,
             remote_folders::create_remote_folder,
             remote_server::prepare_remote_server,
             remote_server::dropped_mentions::prepare_dropped_mentions,
             remote_server::connecting::remote_connecting,
+            remote_server::connecting::cancel_remote_connecting,
             remote_server::ssh_workspace::open_ssh_folder,
             folder_picker::browse_ssh_key,
             folder_picker::browse_workspace_folder,
             folder_picker::browse_workspace_folders,
             list_stacks,
+            stack_catalog::list_archived_stacks,
+            stack_catalog::set_stack_archived,
             save_stack,
+            stack_catalog::rename_stack,
             api_map::scan_api_map,
             issue_tracker::detect_issue_sources,
             issue_tracker::sync_issues,
@@ -956,7 +911,7 @@ fn main() {
             session_start::start_session,
             session_start::start_one_off_session,
             session_start::close_one_off_session,
-            send_prompt,
+            prompt_targets::send_prompt,
             prompt_image::read_chat_image,
             compact_session,
             prompt_targets::find_workspace_paths,
@@ -966,6 +921,7 @@ fn main() {
             file_explorer::mutate_workspace_entry,
             file_explorer::write_workspace_file,
             file_explorer::workspace_git_changes,
+            file_explorer::workspace_stack_status,
             model_settings,
             subagent::subagent_settings,
             subagent::set_subagent_settings,
@@ -985,7 +941,7 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Could not initialize ARMETIQ");
     app.run(|app, event| {
-        if let tauri::RunEvent::Exit = event {
+        if let tauri::RunEvent::Exit = &event {
             app.state::<terminal::Terminals>().shutdown();
             if let Ok(mut state) = app.state::<Host>().lock() {
                 state.sessions.clear();
@@ -993,5 +949,6 @@ fn main() {
                 session_pool::discard(state.spare.take());
             }
         }
+        window_lifecycle::on_event(app, &event);
     });
 }

@@ -22,7 +22,7 @@ const icons: Partial<Record<CodeNode["kind"], typeof Folder>> = {
 /** A link leaving the current project. Hover or click lists what it reaches. */
 export function BoundaryChip({
   label,
-  boundary: { direction, peers },
+  boundary: { direction, width, peers },
   onFocusItem,
 }: {
   label: string;
@@ -52,8 +52,10 @@ export function BoundaryChip({
         <button
           type="button"
           aria-haspopup="dialog"
+          aria-label={label}
           aria-expanded={open}
-          className={`nodrag nopan flex h-7 w-40 items-center gap-1.5 rounded-md border bg-card px-2 text-xs transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${open ? "border-primary text-foreground" : "border-border text-muted-foreground"}`}
+          style={{ width }}
+          className={`nodrag nopan flex h-7 items-center gap-1.5 rounded-md border bg-card px-2 text-xs transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${open ? "border-primary text-foreground" : "border-border text-muted-foreground"}`}
           onPointerEnter={show}
           onPointerLeave={hide}
           onClick={() => {
@@ -62,7 +64,9 @@ export function BoundaryChip({
             setOpen(true);
           }}
         >
-          <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+          <span className="min-w-0 flex-1 truncate text-left">
+            {width < 144 ? label.slice(0, -direction.length - 1) : label}
+          </span>
           <ChevronRight
             aria-hidden="true"
             className={`size-3 shrink-0 ${direction === "incoming" ? "rotate-180" : ""}`}

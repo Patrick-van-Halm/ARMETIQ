@@ -1,41 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
-import {
-  ClipboardPaste,
-  Copy,
-  FilePlus,
-  FolderPlus,
-  Link2,
-  Pencil,
-  Scissors,
-  Trash2,
-} from "lucide-react";
-import { type KeyboardEvent, type ReactElement, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuSeparator,
-  ContextMenuShortcut,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { HoverCard } from "@/components/ui/hover-card";
-import { InlineError } from "@/components/ui/inline-error";
-import { EntryNameDialog, type Naming } from "./entry-name-dialog";
-import { moveFileDrafts } from "./file-draft";
+import { type KeyboardEvent, useRef, useState } from "react";
+import type { Naming } from "./entry-name-dialog";
+import { dirtyFilePaths, moveFileDrafts, pendingFilePaths } from "./file-draft";
 
 /** `project` marks a stack repository, which can't be moved, renamed or deleted here. */
-type Item = { path: string; name: string; dir: boolean; project?: boolean };
-const movable = (item: Item) => Boolean(item.path && !item.project);
+export type Item = {
+  path: string;
+  name: string;
+  dir: boolean;
+  project?: boolean;
+  readOnly?: boolean;
+};
+export const movable = (item: Item) => Boolean(item.path && !item.project);
 type Transfer = { action: "copy" | "move"; item: Item };
 export type FileChange = { path: string; target: string | null };
 
@@ -60,11 +36,13 @@ const parentOf = (path: string) =>
 
 export function useFileActions({
   workspaceRoot,
+  stack,
   readOnly,
   onChange,
   onOpenFile,
 }: {
   workspaceRoot: string;
+  stack: boolean;
   readOnly: boolean;
   onChange: (change?: FileChange, destination?: string) => void;
   onOpenFile: (path: string) => void;
@@ -83,14 +61,27 @@ export function useFileActions({
 
   /** Runs a backend file action; `destination` is a folder, or a name for rename and new entries. */
   const mutate = async (action: Action, item: Item, destination?: string) => {
-    if (pending || readOnly) return;
+    if (pending || readOnly || item.readOnly) return;
+    if (["delete", "rename", "move"].includes(action)) {
+      const match = (path: string) => inPath(path, item.path);
+      if (
+        pendingFilePaths(workspaceRoot).some(match) ||
+        (action === "delete" && dirtyFilePaths(workspaceRoot).some(match))
+      ) {
+        setError({
+          message: "Save or revert changes in this file or folder first.",
+          detail: item.path,
+        });
+        return;
+      }
+    }
     setError(undefined);
     setPending(ACTIONS[action][0]);
     try {
       await invoke("mutate_workspace_entry", {
         workspaceRoot,
         path: item.path,
-        action,
+        action: action === "delete" ? "trash" : action,
         destination,
       });
       if (action === "new-file" || action === "new-folder") {
@@ -134,7 +125,17 @@ export function useFileActions({
   };
 
   const canPaste = (item: Item) =>
-    Boolean(!readOnly && !pending && clipboard && item.dir);
+    Boolean(
+      !readOnly &&
+        !item.readOnly &&
+        !pending &&
+        clipboard &&
+        item.dir &&
+        (!stack ||
+          (item.path &&
+            item.path.split("/", 1)[0] ===
+              clipboard.item.path.split("/", 1)[0])),
+    );
   const paste = (item: Item) => {
     if (clipboard && canPaste(item)) {
       void mutate(clipboard.action, clipboard.item, item.path);
@@ -164,14 +165,38 @@ export function useFileActions({
       });
     }
   };
+  const locatePath = async (item: Item, reveal: boolean) => {
+    try {
+      const absolute = await invoke<string>("workspace_file_location", {
+        workspaceRoot,
+        path: item.path,
+        reveal,
+      });
+      if (!reveal) await navigator.clipboard.writeText(absolute);
+      setError(undefined);
+    } catch (detail) {
+      setError({
+        message: reveal
+          ? "Could not reveal this path."
+          : "Could not copy the absolute path.",
+        detail: String(detail),
+      });
+    }
+  };
   const onShortcut = (event: KeyboardEvent<HTMLElement>, item: Item) => {
-    if (event.defaultPrevented || readOnly || event.altKey || event.shiftKey)
+    if (
+      event.defaultPrevented ||
+      readOnly ||
+      item.readOnly ||
+      event.altKey ||
+      event.shiftKey
+    )
       return false;
     const key = event.key.toLowerCase();
     if (event.ctrlKey || event.metaKey) {
       if (
         !(movable(item) && (key === "c" || key === "x")) &&
-        !(item.dir && key === "v")
+        !(key === "v" && canPaste(item))
       )
         return false;
       if (!pending) {
@@ -206,224 +231,9 @@ export function useFileActions({
     paste,
     askDelete,
     copyPath,
+    locatePath,
     onShortcut,
   };
 }
 
-type Actions = ReturnType<typeof useFileActions>;
-
-/** Anchor a menu opened from the keyboard or the root button to its trigger. */
-export function openFileMenu(trigger: HTMLElement) {
-  const { left, bottom } = trigger.getBoundingClientRect();
-  trigger.dispatchEvent(
-    new MouseEvent("contextmenu", {
-      bubbles: true,
-      cancelable: true,
-      clientX: left,
-      clientY: bottom,
-    }),
-  );
-}
-
-export function FileActionMenu({
-  item,
-  actions,
-  children,
-  hoverContent,
-}: {
-  item: Item;
-  actions: Actions;
-  children: ReactElement;
-  hoverContent?: string;
-}) {
-  const trigger = useRef<HTMLButtonElement>(null);
-  const osModifier = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl+";
-  return (
-    <ContextMenu>
-      <HoverCard content={hoverContent} side="right">
-        <ContextMenuTrigger asChild ref={trigger} aria-haspopup="menu">
-          {children}
-        </ContextMenuTrigger>
-      </HoverCard>
-      <ContextMenuContent
-        className="w-48"
-        onCloseAutoFocus={(event) => {
-          event.preventDefault();
-          if (!actions.deleting && !actions.naming) trigger.current?.focus();
-        }}
-      >
-        {!actions.readOnly && (
-          <>
-            {movable(item) && (
-              <>
-                <ContextMenuItem
-                  disabled={Boolean(actions.pending)}
-                  onSelect={() => actions.transfer("copy", item)}
-                >
-                  <Copy /> Copy
-                  <ContextMenuShortcut>{osModifier}C</ContextMenuShortcut>
-                </ContextMenuItem>
-                <ContextMenuItem
-                  disabled={Boolean(actions.pending)}
-                  onSelect={() => actions.transfer("move", item)}
-                >
-                  <Scissors /> Cut
-                  <ContextMenuShortcut>{osModifier}X</ContextMenuShortcut>
-                </ContextMenuItem>
-              </>
-            )}
-            {item.dir && (
-              <ContextMenuItem
-                disabled={!actions.canPaste(item)}
-                onSelect={() => actions.paste(item)}
-              >
-                <ClipboardPaste /> Paste
-                <ContextMenuShortcut>{osModifier}V</ContextMenuShortcut>
-              </ContextMenuItem>
-            )}
-            <ContextMenuSeparator />
-            {/* The root row already has New file and New folder buttons. */}
-            {item.dir && item.path && (
-              <>
-                <ContextMenuItem
-                  disabled={Boolean(actions.pending)}
-                  onSelect={() =>
-                    actions.askName("new-file", item, trigger.current)
-                  }
-                >
-                  <FilePlus /> New file…
-                </ContextMenuItem>
-                <ContextMenuItem
-                  disabled={Boolean(actions.pending)}
-                  onSelect={() =>
-                    actions.askName("new-folder", item, trigger.current)
-                  }
-                >
-                  <FolderPlus /> New folder…
-                </ContextMenuItem>
-              </>
-            )}
-            {movable(item) && (
-              <ContextMenuItem
-                disabled={Boolean(actions.pending)}
-                onSelect={() =>
-                  actions.askName("rename", item, trigger.current)
-                }
-              >
-                <Pencil /> Rename…
-                <ContextMenuShortcut>F2</ContextMenuShortcut>
-              </ContextMenuItem>
-            )}
-            {movable(item) && <ContextMenuSeparator />}
-          </>
-        )}
-        <ContextMenuItem
-          disabled={Boolean(actions.pending)}
-          onSelect={() => void actions.copyPath(item)}
-        >
-          <Link2 /> Copy relative path
-        </ContextMenuItem>
-        {!actions.readOnly && movable(item) && (
-          <>
-            <ContextMenuSeparator />
-            <ContextMenuItem
-              disabled={Boolean(actions.pending)}
-              variant="destructive"
-              onSelect={() => actions.askDelete(item, trigger.current)}
-            >
-              <Trash2 /> Delete…
-              <ContextMenuShortcut>Delete</ContextMenuShortcut>
-            </ContextMenuItem>
-          </>
-        )}
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-export function FileActionFeedback({
-  actions,
-  focusRoot,
-}: {
-  actions: Actions;
-  focusRoot: () => void;
-}) {
-  const { clipboard, deleting, error, pending } = actions;
-  const restoreFocus = (event: Event) => {
-    event.preventDefault();
-    const previous = actions.returnFocus.current;
-    if (previous?.isConnected && !pending) previous.focus();
-    else focusRoot();
-  };
-  return (
-    <>
-      <div
-        role="status"
-        className="px-2 text-xs break-all text-muted-foreground not-empty:py-1"
-      >
-        {pending ??
-          (clipboard && `Ready to ${clipboard.action}: ${clipboard.item.path}`)}
-      </div>
-      {error && (
-        <div className="px-1 py-1.5">
-          <InlineError
-            compact
-            {...error}
-            action={{ label: "Dismiss", onClick: actions.dismissError }}
-          />
-        </div>
-      )}
-      <Dialog
-        open={Boolean(deleting)}
-        onOpenChange={(open) => {
-          if (!open) actions.setDeleting(undefined);
-        }}
-      >
-        <DialogContent
-          showCloseButton={false}
-          role="alertdialog"
-          onCloseAutoFocus={restoreFocus}
-        >
-          <DialogHeader>
-            <DialogTitle>
-              Delete {deleting?.dir ? "folder" : "file"} permanently?
-            </DialogTitle>
-            <DialogDescription className="break-all">
-              <span className="font-medium text-foreground">
-                {deleting?.path}
-              </span>
-              {deleting?.dir
-                ? " and all its contents will be permanently deleted."
-                : " will be permanently deleted."}{" "}
-              This cannot be undone.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <DialogClose asChild>
-              <Button variant="outline">Cancel</Button>
-            </DialogClose>
-            <Button
-              variant="destructive"
-              onClick={() => {
-                if (!deleting) return;
-                actions.setDeleting(undefined);
-                void actions.mutate("delete", deleting);
-              }}
-            >
-              Delete permanently
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-      <EntryNameDialog
-        naming={actions.naming}
-        onCancel={() => actions.setNaming(undefined)}
-        onSubmit={({ kind, item }, name) => {
-          actions.setNaming(undefined);
-          void actions.mutate(kind, item, name);
-        }}
-        onCloseAutoFocus={restoreFocus}
-      />
-    </>
-  );
-}
+export type Actions = ReturnType<typeof useFileActions>;

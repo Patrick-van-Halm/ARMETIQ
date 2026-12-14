@@ -130,6 +130,8 @@ fn prepare(app_data: &Path, target: &Target) -> Result<Prepared, String> {
     let output = run("", "", "")?;
     let output = if output.status.code() == Some(30) {
         let machine = String::from_utf8_lossy(&output.stdout);
+        connecting::check_cancelled()?;
+        connecting::step("Installing the Pi engine on the remote machine…");
         let archive = installer::linux_archive(app_data, &installed_version, machine.trim())?;
         run(&archive.url, &archive.sha256, &archive.size.to_string())?
     } else {

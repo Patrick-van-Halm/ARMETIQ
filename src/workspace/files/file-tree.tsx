@@ -1,43 +1,33 @@
 import { invoke } from "@tauri-apps/api/core";
-import { cn } from "cn";
-import {
-  ChevronRight,
-  Ellipsis,
-  File,
-  FilePlus,
-  Folder,
-  FolderOpen,
-  FolderPlus,
-  Layers,
-} from "lucide-react";
+import { Ellipsis, FilePlus, FolderPlus } from "lucide-react";
 import {
   type KeyboardEvent,
-  type PointerEvent,
   useCallback,
   useEffect,
   useEffectEvent,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { Button } from "@/components/ui/button";
 import { HoverCard } from "@/components/ui/hover-card";
 import { InlineError } from "@/components/ui/inline-error";
+import { FileActionFeedback } from "./file-action-feedback";
+import { FileActionMenu, openFileMenu } from "./file-action-menu";
+import { type FileChange, inPath, useFileActions } from "./file-actions";
+import { useDirtyFilePaths } from "./file-draft";
 import {
-  FileActionFeedback,
-  FileActionMenu,
-  type FileChange,
-  inPath,
-  openFileMenu,
-  useFileActions,
-} from "./file-actions";
-import { DiffStat, diffTotals, type FileDiff } from "./git-changes";
-import { dragMention, dropMention, mentionToken } from "./mention-drag";
+  fileStateReady,
+  readFileStorage,
+  subscribeFileState,
+  writeFileStorage,
+} from "./file-storage";
+import { useRowDrag } from "./file-tree-drag";
+import { type Entry, FileTreeRow, type Row } from "./file-tree-row";
+import { diffTotals, type FileDiff } from "./git-changes";
+import { dropMention, mentionToken } from "./mention-drag";
 
-/** `project` marks a stack repository listed at the top level. */
-type Entry = { name: string; dir: boolean; project?: boolean };
 type Listing = { entries?: Entry[]; error?: string };
-type Row = Entry & { path: string; depth: number };
-type Ghost = { label: string; x: number; y: number };
 const rootRow = { path: "", name: "Workspace root", dir: true, depth: 0 };
 // Nothing can be created or pasted beside a stack's projects.
 const stackRootRow = { ...rootRow, name: "Stack projects", dir: false };
@@ -50,62 +40,6 @@ const ancestors = (file: string | null) => {
   return parts.map((_, index) => parts.slice(0, index + 1).join("/"));
 };
 
-/** Pointer drag from a row to the composer; returns the ghost to draw. */
-function useRowDrag() {
-  const [ghost, setGhost] = useState<Ghost | null>(null);
-  const start = useRef<{ x: number; y: number; row: Row } | null>(null);
-  const dragged = useRef(false);
-
-  const onPointerDown = (row: Row) => (event: PointerEvent<HTMLElement>) => {
-    if (event.button !== 0) return;
-    start.current = { x: event.clientX, y: event.clientY, row };
-    dragged.current = false;
-    event.currentTarget.setPointerCapture(event.pointerId);
-  };
-  const onPointerMove = (event: PointerEvent<HTMLElement>) => {
-    const from = start.current;
-    if (!from) return;
-    const at = { x: event.clientX, y: event.clientY };
-    if (!dragged.current && Math.hypot(at.x - from.x, at.y - from.y) < 5)
-      return;
-    dragged.current = true;
-    setGhost({ label: from.row.name, ...at });
-    dragMention(at);
-  };
-  const onPointerUp = (event: PointerEvent<HTMLElement>) => {
-    const from = start.current;
-    start.current = null;
-    if (!from || !dragged.current) return;
-    setGhost(null);
-    dragMention(null);
-    dropMention([mentionToken(from.row.path, from.row.dir)], {
-      x: event.clientX,
-      y: event.clientY,
-    });
-  };
-  const onPointerCancel = () => {
-    start.current = null;
-    setGhost(null);
-    dragMention(null);
-  };
-  /** True once for the click that ends a drag, so it does not open the row. */
-  const consumeDrag = () => {
-    const was = dragged.current;
-    dragged.current = false;
-    return was;
-  };
-  return {
-    ghost,
-    consumeDrag,
-    handlers: (row: Row) => ({
-      onPointerDown: onPointerDown(row),
-      onPointerMove,
-      onPointerUp,
-      onPointerCancel,
-    }),
-  };
-}
-
 export function FileTree({
   workspaceRoot,
   refresh,
@@ -115,10 +49,12 @@ export function FileTree({
   onChange,
   changes,
   stack,
+  stackMember,
 }: {
   workspaceRoot: string;
   /** List each stack repository as a top-level project folder. */
   stack: boolean;
+  stackMember: string | null;
   /** Uncommitted Git changes, shown as line counts beside rows. */
   changes: FileDiff[];
   /** Changes to reload every expanded folder. */
@@ -129,13 +65,49 @@ export function FileTree({
   onChange: (change?: FileChange) => void;
 }) {
   const [listings, setListings] = useState<Record<string, Listing>>({});
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const expansionKey = `armetiq:file-folders:${workspaceRoot}`;
+  const [expanded, setExpanded] = useState(
+    () => new Set(readFileStorage<string[]>(expansionKey, [])),
+  );
+  const ready = useSyncExternalStore(
+    subscribeFileState,
+    fileStateReady,
+    fileStateReady,
+  );
+  const [hydrated, setHydrated] = useState(ready);
+  if (ready && !hydrated) {
+    setHydrated(true);
+    setExpanded(
+      (current) =>
+        new Set([...readFileStorage<string[]>(expansionKey, []), ...current]),
+    );
+  }
+  useEffect(() => {
+    if (ready) void writeFileStorage(expansionKey, [...expanded]);
+  }, [expansionKey, expanded, ready]);
+  const dirty = useDirtyFilePaths(workspaceRoot);
   const drag = useRowDrag();
-  const top = stack ? stackRootRow : rootRow;
+  const base = stackMember ?? "";
+  const memberEntry = stackMember
+    ? listings[""]?.entries?.find((entry) => entry.name === stackMember)
+    : undefined;
+  const top: Row = stackMember
+    ? {
+        ...rootRow,
+        path: stackMember,
+        name: stackMember,
+        project: true,
+        readOnly: !memberEntry || Boolean(memberEntry.readOnly),
+      }
+    : stack
+      ? stackRootRow
+      : rootRow;
+  const rootReadOnly = readOnly || Boolean(top.readOnly);
   const rootButton = useRef<HTMLButtonElement>(null);
   const requests = useRef(new Map<string, symbol>());
   const actions = useFileActions({
     workspaceRoot,
+    stack,
     readOnly,
     onOpenFile: (path) => {
       if (rootButton.current) onOpenFile(path);
@@ -159,7 +131,11 @@ export function FileTree({
       }
       setExpanded((current) => {
         const next = new Set(
-          [...current].filter((path) => !change || !inPath(path, change.path)),
+          [...current].flatMap((path) => {
+            if (!change || !inPath(path, change.path)) return [path];
+            if (change.target === null) return [];
+            return [`${change.target}${path.slice(change.path.length)}`];
+          }),
         );
         if (destination) next.add(destination);
         return next;
@@ -189,20 +165,22 @@ export function FileTree({
   );
 
   const reload = useEffectEvent(() => {
-    for (const path of ["", ...expanded]) load(path);
+    for (const path of new Set(["", base, ...expanded])) load(path);
   });
   // biome-ignore lint/correctness/useExhaustiveDependencies: refresh is the trigger; expanding loads its own folder.
-  useEffect(() => reload(), [load, refresh]);
+  useEffect(() => reload(), [load, refresh, ready]);
 
   // Expand the folders above a file opened from outside the tree, such as an agent link.
   const [revealed, setRevealed] = useState<string | null>(null);
   if (openFile !== revealed) {
     setRevealed(openFile);
-    const dirs = ancestors(openFile);
+    const dirs = ancestors(openFile).filter((dir) => dir !== base);
     setExpanded((current) => new Set([...current, ...dirs]));
   }
   const loadAncestors = useEffectEvent((file: string | null) => {
-    for (const dir of ancestors(file)) if (!listings[dir]?.entries) load(dir);
+    for (const dir of ancestors(file)) {
+      if (dir !== base && !listings[dir]?.entries) load(dir);
+    }
   });
   useEffect(() => loadAncestors(openFile), [openFile]);
 
@@ -217,14 +195,20 @@ export function FileTree({
   };
 
   const rows: Row[] = [];
-  const collect = (parent: string, depth: number) => {
+  const collect = (
+    parent: string,
+    depth: number,
+    inheritedReadOnly: boolean,
+  ) => {
     for (const entry of listings[parent]?.entries ?? []) {
       const path = join(parent, entry.name);
-      rows.push({ ...entry, path, depth });
-      if (entry.dir && expanded.has(path)) collect(path, depth + 1);
+      const rowReadOnly = inheritedReadOnly || Boolean(entry.readOnly);
+      rows.push({ ...entry, path, depth, readOnly: rowReadOnly });
+      if (entry.dir && expanded.has(path))
+        collect(path, depth + 1, rowReadOnly);
     }
   };
-  collect("", 0);
+  collect(base, 0, rootReadOnly);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>, row: Row) => {
     if (actions.onShortcut(event, row)) return;
@@ -260,15 +244,17 @@ export function FileTree({
     event.preventDefault();
   };
 
-  const root = listings[""];
-  if (root?.error)
+  const failedPath = listings[""]?.error ? "" : base;
+  const root = listings[base];
+  const listError = listings[failedPath]?.error;
+  if (listError)
     return (
       <div className="p-3">
         <InlineError
           compact
           message="Could not list files in this folder."
-          detail={root.error}
-          action={{ label: "Try again", onClick: () => load("") }}
+          detail={listError}
+          action={{ label: "Try again", onClick: () => load(failedPath) }}
         />
       </div>
     );
@@ -285,7 +271,7 @@ export function FileTree({
           item={top}
           actions={actions}
           hoverContent={
-            readOnly ? "SSH workspace (read-only)" : `${top.name} actions`
+            rootReadOnly ? `${top.name} (read-only)` : `${top.name} actions`
           }
         >
           <button
@@ -294,28 +280,30 @@ export function FileTree({
             data-tree-row=""
             aria-label={`${top.name} actions`}
             aria-keyshortcuts={
-              readOnly ? "Shift+F10" : "Shift+F10 Control+V Meta+V"
+              rootReadOnly || !top.dir
+                ? "Shift+F10"
+                : "Shift+F10 Control+V Meta+V"
             }
             className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 text-left text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
             onClick={(event) => openFileMenu(event.currentTarget)}
             onKeyDown={(event) => onKeyDown(event, top)}
           >
             <span className="min-w-0 flex-1 truncate">{top.name}</span>
-            {readOnly && (
+            {rootReadOnly && (
               <span className="shrink-0 font-normal">Read-only</span>
             )}
             <Ellipsis aria-hidden="true" className="size-4 shrink-0" />
           </button>
         </FileActionMenu>
-        {!readOnly &&
-          !stack &&
+        {!rootReadOnly &&
+          top.dir &&
           (["new-file", "new-folder"] as const).map((kind) => {
             const Icon = kind === "new-file" ? FilePlus : FolderPlus;
             const label = kind === "new-file" ? "New file" : "New folder";
             return (
               <HoverCard
                 key={kind}
-                content={`${label} in the workspace root\nRight-click a folder to add inside it.`}
+                content={`${label} in ${stackMember ?? "the workspace root"}\nRight-click a folder to add inside it.`}
                 align="end"
               >
                 <Button
@@ -324,7 +312,7 @@ export function FileTree({
                   aria-label={label}
                   disabled={Boolean(actions.pending)}
                   onClick={(event) =>
-                    actions.askName(kind, rootRow, event.currentTarget)
+                    actions.askName(kind, top, event.currentTarget)
                   }
                 >
                   <Icon aria-hidden="true" />
@@ -345,13 +333,6 @@ export function FileTree({
       {rows.map((row) => {
         const open = expanded.has(row.path);
         const failed = row.dir && open && listings[row.path]?.error;
-        const Icon = row.project
-          ? Layers
-          : row.dir
-            ? open
-              ? FolderOpen
-              : Folder
-            : File;
         const current = row.path === openFile;
         // A folder shows the total of the changed files inside it.
         const changed = changes.filter((file) =>
@@ -361,92 +342,21 @@ export function FileTree({
         );
         const diff = changed.length > 0 && diffTotals(changed);
         return (
-          <div key={row.path}>
-            <FileActionMenu
-              item={row}
-              actions={actions}
-              hoverContent={`${row.path}\nActions: right-click or Shift+F10\nDrag into the prompt or press M to mention`}
-            >
-              <button
-                type="button"
-                data-tree-row=""
-                aria-keyshortcuts={
-                  readOnly
-                    ? "Shift+F10 M"
-                    : `Shift+F10 M F2 Control+C Meta+C Control+X Meta+X Delete${row.dir ? " Control+V Meta+V" : ""}`
-                }
-                aria-expanded={row.dir ? open : undefined}
-                aria-current={current ? "page" : undefined}
-                style={{ paddingLeft: `${0.375 + row.depth * 0.75}rem` }}
-                className={cn(
-                  "relative flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-left text-sm text-muted-foreground select-none hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
-                  current &&
-                    "bg-accent font-medium text-foreground hover:bg-accent",
-                )}
-                {...drag.handlers(row)}
-                onClick={() => {
-                  if (drag.consumeDrag()) return;
-                  if (row.dir) toggle(row.path);
-                  else onOpenFile(row.path);
-                }}
-                onKeyDown={(event) => onKeyDown(event, row)}
-              >
-                {Array.from({ length: row.depth }, (_, level) => (
-                  <span
-                    // biome-ignore lint/suspicious/noArrayIndexKey: guides are positional.
-                    key={level}
-                    aria-hidden="true"
-                    className="absolute inset-y-0 w-px bg-muted-foreground/25"
-                    style={{ left: `calc(${0.375 + level * 0.75}rem + 7px)` }}
-                  />
-                ))}
-                <ChevronRight
-                  aria-hidden="true"
-                  className={cn(
-                    "size-3.5 shrink-0 text-muted-foreground transition-transform",
-                    !row.dir && "invisible",
-                    open && "rotate-90",
-                  )}
-                />
-                <Icon
-                  aria-hidden="true"
-                  className={cn(
-                    "size-4 shrink-0",
-                    row.project
-                      ? "text-primary"
-                      : row.dir
-                        ? "text-sky-400/80"
-                        : "text-muted-foreground",
-                    current && !row.dir && "text-foreground",
-                  )}
-                />
-                <span
-                  className={cn(
-                    "truncate",
-                    row.dir && "text-foreground",
-                    row.project && "font-medium",
-                  )}
-                >
-                  {row.name}
-                </span>
-                {diff && (
-                  <DiffStat
-                    added={diff.added}
-                    deleted={diff.deleted}
-                    className="ml-auto pl-1"
-                  />
-                )}
-              </button>
-            </FileActionMenu>
-            {failed && (
-              <p
-                className="py-1 pr-2 text-xs text-destructive"
-                style={{ paddingLeft: `${2.375 + row.depth * 0.75}rem` }}
-              >
-                Could not open this {row.project ? "project" : "folder"}.
-              </p>
-            )}
-          </div>
+          <FileTreeRow
+            key={row.path}
+            row={row}
+            open={open}
+            current={current}
+            unsaved={dirty.includes(row.path)}
+            failed={Boolean(failed)}
+            diff={diff}
+            actions={actions}
+            drag={drag}
+            onActivate={() =>
+              row.dir ? toggle(row.path) : onOpenFile(row.path)
+            }
+            onKeyDown={onKeyDown}
+          />
         );
       })}
       {drag.ghost && (

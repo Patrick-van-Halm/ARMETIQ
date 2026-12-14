@@ -19,6 +19,8 @@ struct Preferences {
     added: BTreeSet<PathBuf>,
     global: BTreeMap<PathBuf, bool>,
     overrides: BTreeMap<String, BTreeMap<PathBuf, bool>>,
+    #[serde(default)]
+    project_skills: BTreeSet<String>,
 }
 
 #[derive(Serialize)]
@@ -27,6 +29,7 @@ pub struct Scope {
     pub label: String,
     /// True when the scope belongs to the open workspace.
     pub current: bool,
+    pub inherits: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -43,6 +46,7 @@ pub struct Skills {
     skills: Vec<Skill>,
     scopes: Vec<Scope>,
     overrides: BTreeMap<String, BTreeMap<PathBuf, bool>>,
+    project_skills: BTreeSet<String>,
 }
 
 fn read(path: &Path) -> Result<Option<String>, String> {
@@ -168,11 +172,12 @@ pub fn stack_scope(id: &str, index: usize) -> String {
     format!("stack:{id}:{index}")
 }
 
-fn enabled(prefs: &Preferences, scope: &str, path: &Path) -> bool {
+fn enabled(prefs: &Preferences, scope: &str, inherits: Option<&str>, path: &Path) -> bool {
     prefs
         .overrides
         .get(scope)
         .and_then(|entries| entries.get(path))
+        .or_else(|| inherits.and_then(|scope| prefs.overrides.get(scope)?.get(path)))
         .or_else(|| prefs.global.get(path))
         .copied()
         .unwrap_or(true)
@@ -193,24 +198,34 @@ pub fn apply_skills(
     let builtin = crate::builtin_skills::dir(&data);
     let explicit_path = |path: &Path| prefs.added.contains(path) || path.starts_with(&builtin);
     if let Some(manifest) = stack_manifest {
-        let scopes = crate::stack::worker_skill_scopes(main, manifest)?;
+        let repos = crate::stack::worker_skill_repos(main, manifest)?;
         let files = inventory(&home, &data, &prefs);
-        let per_member: Vec<Vec<_>> = scopes
+        let trust = data.join("ssh");
+        let per_member: Vec<Vec<_>> = repos
             .iter()
-            .map(|scope| {
-                files
-                    .iter()
-                    .filter(|path| enabled(&prefs, scope, path) && path.is_file())
+            .map(|(scope, member)| {
+                let mut selected = BTreeSet::new();
+                if prefs.project_skills.contains(&scope.id) {
+                    selected.extend(
+                        crate::stack::project_skill_paths(member, &trust)?
+                            .into_iter()
+                            .map(|(path, _)| path),
+                    );
+                }
+                selected.extend(files.iter().filter(|path| path.is_file()).cloned());
+                Ok(selected
+                    .into_iter()
+                    .filter(|path| enabled(&prefs, &scope.id, scope.inherits.as_deref(), path))
                     .map(|path| Skill {
-                        path: path.clone(),
-                        name: name(path),
+                        name: name(&path),
+                        path,
                         added: false,
                         builtin: false,
                         enabled: true,
                     })
-                    .collect()
+                    .collect())
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         let file = scratch.join("stack-skills.json");
         let bytes =
             serde_json::to_vec(&per_member).map_err(|_| "Could not encode stack skills.")?;
@@ -223,14 +238,14 @@ pub fn apply_skills(
         // Pi's CLI can opt out of discovery, but cannot exclude individual discovered paths.
         let filtered = files
             .iter()
-            .any(|path| !explicit_path(path) && !enabled(&prefs, &scope, path));
+            .any(|path| !explicit_path(path) && !enabled(&prefs, &scope, None, path));
         if filtered {
             command.arg("--no-skills");
         }
         for path in files {
             let explicit = overrides.and_then(|entries| entries.get(&path)) == Some(&true);
             if (filtered || explicit || explicit_path(&path))
-                && enabled(&prefs, &scope, &path)
+                && enabled(&prefs, &scope, None, &path)
                 && path.is_file()
             {
                 command.arg("--skill").arg(path);
@@ -243,27 +258,27 @@ pub fn apply_skills(
 fn scopes(data: &Path, host: &crate::Host) -> Result<Vec<Scope>, String> {
     let mut scopes = Vec::new();
     let workspace = host.lock()?.workspace.clone();
-    let mut stack_prefix = None;
+    let mut current = BTreeSet::new();
     if let Some(workspace) = &workspace {
         if workspace.stack_name.is_none() {
             scopes.push(Scope {
                 id: local_scope(&workspace.main_root),
                 label: workspace.main_root.display().to_string(),
                 current: true,
+                inherits: None,
             });
-        } else if let Some(id) = workspace.main_root.file_name().and_then(|s| s.to_str()) {
-            // A stack's main folder is named after its id.
-            stack_prefix = Some(stack_scope(id, 0).trim_end_matches('0').to_string());
+        } else {
+            current.extend(crate::stack::current_skill_scopes(workspace)?);
         }
     }
-    scopes.extend(crate::stack::skill_scopes(data)?.into_iter().map(|scope| {
-        Scope {
-            current: stack_prefix
-                .as_deref()
-                .is_some_and(|prefix| scope.id.starts_with(prefix)),
-            ..scope
-        }
-    }));
+    scopes.extend(
+        crate::stack::skill_scopes(data)?
+            .into_iter()
+            .map(|scope| Scope {
+                current: current.contains(&scope.id),
+                ..scope
+            }),
+    );
     Ok(scopes)
 }
 
@@ -288,6 +303,7 @@ pub fn skill_settings(app: AppHandle, host: State<'_, crate::Host>) -> Result<Sk
         skills,
         scopes: scopes(&data, &host)?,
         overrides: prefs.overrides,
+        project_skills: prefs.project_skills,
     })
 }
 
@@ -305,6 +321,10 @@ pub enum SkillEdit {
         scope: Option<String>,
         enabled: Option<bool>,
     },
+    ProjectSkills {
+        scope: String,
+        allowed: bool,
+    },
 }
 
 #[tauri::command]
@@ -317,6 +337,20 @@ pub fn edit_skill_settings(
     let data = crate::app_data(&app)?;
     let mut prefs = preferences(&data)?;
     match edit {
+        SkillEdit::ProjectSkills { scope, allowed } => {
+            if !scope.starts_with("stack:")
+                || !scopes(&data, &host)?
+                    .iter()
+                    .any(|entry| entry.current && entry.id == scope)
+            {
+                return Err("The stack repository is no longer available.".into());
+            }
+            if allowed {
+                prefs.project_skills.insert(scope);
+            } else {
+                prefs.project_skills.remove(&scope);
+            }
+        }
         SkillEdit::Add { path } => {
             let path = path.join("SKILL.md");
             if !path.is_absolute() || !path.is_file() {
@@ -377,7 +411,7 @@ pub fn edit_skill_settings(
     skill_settings(app, host)
 }
 
-/// The enabled servers in ARMETIQ's `mcp.json`, by name.
+/// Servers in ARMETIQ's `mcp.json`, including disabled entries that shadow imports.
 pub(crate) fn user_mcp_servers(app: &AppHandle) -> Result<Vec<(String, Value)>, String> {
     let Some(text) = read(&agent_dir(&home(app)?).join("mcp.json"))? else {
         return Ok(Vec::new());
@@ -388,7 +422,6 @@ pub(crate) fn user_mcp_servers(app: &AppHandle) -> Result<Vec<(String, Value)>, 
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(_, server)| server.get("enabled").and_then(Value::as_bool) != Some(false))
         .map(|(name, server)| (name.clone(), server.clone()))
         .collect())
 }
@@ -423,6 +456,9 @@ pub fn save_mcp_settings(
             .ok_or("mcpServers must be a JSON object.")?;
         let mut names = BTreeSet::new();
         for (name, server) in servers {
+            if name.eq_ignore_ascii_case("armetiq") {
+                return Err("The name armetiq is reserved for the built-in MCP server.".into());
+            }
             if name.is_empty()
                 || !name
                     .bytes()

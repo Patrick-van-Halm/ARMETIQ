@@ -2,9 +2,10 @@ import { Check, Copy } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { HoverCard } from "@/components/ui/hover-card";
-import { RevealLabel } from "@/components/ui/reveal-label";
 import { displayPath } from "../../display-path";
+import type { StackFileMember } from "../files/file-links";
 import type { Contract, ContractStatus, Site } from "./api-map-model";
+import { graphSourceLink, useOpenGraphSource } from "./graph-source-links";
 
 const statusTone: Record<ContractStatus, string> = {
   linked: "bg-success",
@@ -13,7 +14,7 @@ const statusTone: Record<ContractStatus, string> = {
   "no-consumer": "bg-muted-foreground",
 };
 
-const statusLabel: Record<ContractStatus, string> = {
+const contractStatusLabel: Record<ContractStatus, string> = {
   linked: "Linked",
   ambiguous: "Multiple providers",
   "no-provider": "No provider found",
@@ -28,11 +29,8 @@ function ContractBadge({ contract }: { contract: Contract }) {
   );
 }
 
-function statusDetail(contract: Contract, scope: string, incomplete: boolean) {
+function statusDetail(contract: Contract) {
   const what = contract.kind === "tauri" ? "command" : "route";
-  const caveat = incomplete
-    ? " Some repositories could not be scanned, so it may be there."
-    : "";
   switch (contract.status) {
     case "linked":
       return contract.crossRepo
@@ -41,9 +39,9 @@ function statusDetail(contract: Contract, scope: string, incomplete: boolean) {
     case "ambiguous":
       return `More than one ${what} matches. Check which one callers reach.`;
     case "no-provider":
-      return `Nothing in ${scope} provides this ${what}. It may be an external service.${caveat}`;
+      return `No provider was found for this ${what} in this workspace. It may be an external service.`;
     case "no-consumer":
-      return `Nothing in ${scope} calls this ${what}.${caveat}`;
+      return `No consumer was found for this ${what} in this workspace.`;
   }
 }
 
@@ -52,9 +50,17 @@ function location(site: Site) {
   return `${root}/${site.file}:${site.line}`;
 }
 
-function SiteRow({ site }: { site: Site }) {
+function SiteRow({
+  site,
+  members,
+}: {
+  site: Site;
+  members: readonly StackFileMember[] | undefined;
+}) {
   const [copied, setCopied] = useState(false);
   const { repo } = site;
+  const href = graphSourceLink(repo, site.file, site.line, members);
+  const openSource = useOpenGraphSource();
   return (
     <li className="flex items-start gap-2 py-2">
       <div className="min-w-0 flex-1 space-y-0.5">
@@ -65,39 +71,54 @@ function SiteRow({ site }: { site: Site }) {
           {site.origin && ` · calls ${site.origin}`}
         </p>
         <HoverCard content={location(site)}>
-          <p className="truncate font-mono text-xs">
-            {site.file}:{site.line}
-          </p>
+          {href ? (
+            <button
+              type="button"
+              className="block max-w-full truncate rounded-sm font-mono text-xs text-primary underline-offset-2 hover:underline focus-visible:outline-ring"
+              onClick={() => openSource(href)}
+            >
+              {site.file}:{site.line}
+            </button>
+          ) : (
+            <p className="truncate font-mono text-xs">
+              {site.file}:{site.line}
+            </p>
+          )}
         </HoverCard>
         <code className="block truncate font-mono text-[0.7rem] text-muted-foreground">
           {site.text.trim()}
         </code>
       </div>
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        aria-label={`Copy location ${site.file}:${site.line}`}
-        onClick={() => {
-          navigator.clipboard.writeText(location(site)).then(
-            () => setCopied(true),
-            () => setCopied(false),
-          );
-        }}
-        onBlur={() => setCopied(false)}
-        className="group/reveal relative hover:z-10 focus-visible:z-10"
-      >
-        <RevealLabel className="pr-9">Copy location</RevealLabel>
-        {copied ? (
-          <Check aria-hidden="true" className="relative" />
-        ) : (
-          <Copy aria-hidden="true" className="relative" />
-        )}
-      </Button>
+      <HoverCard content={"Copy location"} align="end">
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={`Copy location ${site.file}:${site.line}`}
+          onClick={() => {
+            navigator.clipboard.writeText(location(site)).then(
+              () => setCopied(true),
+              () => setCopied(false),
+            );
+          }}
+          onBlur={() => setCopied(false)}
+          className="relative"
+        >
+          {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+        </Button>
+      </HoverCard>
     </li>
   );
 }
 
-function Sites({ title, sites }: { title: string; sites: Site[] }) {
+function Sites({
+  title,
+  sites,
+  members,
+}: {
+  title: string;
+  sites: Site[];
+  members: readonly StackFileMember[] | undefined;
+}) {
   return (
     <section className="space-y-1">
       <h4 className="text-xs font-semibold text-muted-foreground">
@@ -109,6 +130,7 @@ function Sites({ title, sites }: { title: string; sites: Site[] }) {
             <SiteRow
               key={`${site.repo.id}:${site.file}:${site.line}`}
               site={site}
+              members={members}
             />
           ))}
         </ul>
@@ -119,14 +141,39 @@ function Sites({ title, sites }: { title: string; sites: Site[] }) {
   );
 }
 
-export function ContractDetail({
+export function SelectedApiDetails({
   contract,
-  scope,
   incomplete,
+  members,
 }: {
   contract: Contract;
-  scope: string;
   incomplete: boolean;
+  members: readonly StackFileMember[] | undefined;
+}) {
+  return (
+    <details open className="shrink-0 border-border border-t text-sm">
+      <summary className="cursor-pointer px-3 py-2 focus-visible:outline-ring">
+        API details
+      </summary>
+      <div className="max-h-44 overflow-auto">
+        <ContractDetail
+          contract={contract}
+          incomplete={incomplete}
+          members={members}
+        />
+      </div>
+    </details>
+  );
+}
+
+function ContractDetail({
+  contract,
+  incomplete,
+  members,
+}: {
+  contract: Contract;
+  incomplete: boolean;
+  members: readonly StackFileMember[] | undefined;
 }) {
   return (
     <div className="space-y-4 p-4">
@@ -140,19 +187,24 @@ export function ContractDetail({
             aria-hidden="true"
             className={`size-1.5 shrink-0 rounded-full ${statusTone[contract.status]}`}
           />
-          {statusLabel[contract.status]}
+          {contractStatusLabel[contract.status]}
+          {incomplete ? " · Partial results" : ""}
         </p>
         <p className="text-sm text-muted-foreground">
-          {statusDetail(contract, scope, incomplete)}
+          {statusDetail(contract)}
+          {incomplete &&
+            " Some sources were not scanned; additional matches may exist."}
         </p>
       </div>
       <Sites
         title={contract.kind === "tauri" ? "Rust command" : "Providers"}
         sites={contract.providers}
+        members={members}
       />
       <Sites
         title={contract.kind === "tauri" ? "Callers" : "Consumers"}
         sites={contract.consumers}
+        members={members}
       />
     </div>
   );

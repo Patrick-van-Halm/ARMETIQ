@@ -10,12 +10,19 @@ export type Skills = {
     builtin: boolean;
     enabled: boolean;
   }[];
-  scopes: { id: string; label: string; current: boolean }[];
+  scopes: {
+    id: string;
+    label: string;
+    current: boolean;
+    inherits: string | null;
+  }[];
   overrides: Record<string, Record<string, boolean>>;
+  project_skills: string[];
 };
 
 type Edit =
   | { action: "add" | "remove"; path: string }
+  | { action: "projectSkills"; scope: string; allowed: boolean }
   | {
       action: "toggle";
       path: string;

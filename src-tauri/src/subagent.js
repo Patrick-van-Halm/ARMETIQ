@@ -1,15 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Type } from "typebox";
 import { reportDelivery } from "./background-reports.js";
 import { PiWorker } from "./pi-rpc-worker.js";
 import {
-  nameSubagent, onWorkerRecord, problem, readJson, record, registerWorkerTools, result, runTurn, settleName,
+  durableWorker, finishWorkerUsage, nameSubagent, onWorkerRecord, problem, publishWorker,
+  readJson, record, registerWorkerTools, result, runTurn, settleName, workerUpdates,
 } from "./subagent-runtime.js";
-
-// The UI reads live worker snapshots from this notice.
-const notifyPrefix = "armetiq-subagent:";
-const updateGap = 250;
 
 async function routing() {
   const speedFile = process.env.ARMETIQ_SPEED_FILE;
@@ -47,25 +45,18 @@ function rosterWriter(subagents) {
 
 const snapshot = (sub) => ({
   id: sub.id, name: sub.name, model: sub.model.name, effort: sub.effort, speed: sub.speed, tokens: sub.tokens,
-  status: sub.status, task: sub.task, startedAt: sub.startedAt, transcript: [...sub.transcript], caseName: sub.caseName,
+  status: sub.status, task: sub.task, startedAt: sub.startedAt, lastProgressAt: sub.lastProgressAt, finishedAt: sub.finishedAt,
+  transcript: sub.transcript, caseName: sub.caseName, ...sub.assignment, usage: sub.usage,
 });
 
 const workerLabel = (sub) => `Subagent ${sub.id} (${sub.model.name}${sub.caseName ? `; case ${JSON.stringify(sub.caseName)}` : ""})`;
-
-// Sends the worker's state to the UI, at most every `updateGap` unless the status changed.
-function publish(sub, now = false) {
-  clearTimeout(sub.timer);
-  sub.timer = undefined;
-  if (now) sub.ui?.notify(`${notifyPrefix}${JSON.stringify(snapshot(sub))}`);
-  else sub.timer = setTimeout(() => publish(sub, true), updateGap);
-}
 
 function relayAdvice(sub, to, subagents) {
   const peer = to ? subagents.get(to) : undefined;
   if (!to) return `Answer it by calling subagent with id "${sub.id}" and your answer as task.`;
   if (!peer || peer.worker.error) return `It asks subagent ${to}, which has stopped. Answer it yourself by calling subagent with id "${sub.id}", or say the peer is unavailable.`;
   if (peer.question) return `It asks subagent ${to}, which is itself waiting for an answer. Answer subagent ${to} first, because your next message to it answers its question.`;
-  return `It asks subagent ${to}. Call subagent with id "${to}" and a task that starts with "Question from subagent ${sub.id}:" followed by the question, then pass the reply to subagent ${sub.id} with id "${sub.id}".`;
+  return `It asks subagent ${to}. Call subagent with id "${to}" and a task that starts with "Question from subagent ${sub.id}:" followed by the question. When the peer's reply arrives in a report, pass it to subagent ${sub.id} with id "${sub.id}".`;
 }
 
 export default async function (pi) {
@@ -99,44 +90,103 @@ export default async function (pi) {
   const subagents = new Map();
   const roster = rosterWriter(subagents);
   let nextId = 1;
+  let closed = false;
   const deliver = reportDelivery(pi, {
     working: () => [...subagents.values()].some((sub) => sub.status === "working"),
     stopAll: () => {
-      for (const sub of subagents.values()) if (sub.status === "working") sub.controller.abort();
+      for (const sub of subagents.values()) {
+        if (sub.status === "working" || sub.status === "waiting") sub.controller.abort();
+      }
     },
   });
 
   const setStatus = (sub, status) => {
     sub.status = status;
     roster.write();
-    publish(sub, true);
+    sub.updates.flush();
   };
   const report = (sub, status, content, text) => {
+    if (status !== "waiting") finishWorkerUsage(sub);
+    sub.finishedAt = Date.now();
     setStatus(sub, status);
-    deliver({ status, content, details: { subagent: snapshot(sub), report: { status, text, durationMs: Date.now() - sub.startedAt } } });
+    const { callId, attemptId } = sub.assignment;
+    const { usage: _usage, ...run } = snapshot(sub);
+    deliver({ status, content, details: { callId, attemptId, subagent: durableWorker(run), report: { status, text, durationMs: Date.now() - sub.startedAt } } });
   };
 
-  // Runs one worker turn in the background and reports how it ended.
-  const launch = (sub, begin) => {
+  const markWorking = (sub, assignment) => {
+    sub.assignment = { callId: assignment.callId, attemptId: assignment.attemptId, queuedAt: assignment.queuedAt };
     sub.userAnswers = [];
     sub.startedAt = Date.now();
-    sub.controller = new AbortController();
+    sub.lastProgressAt = undefined;
+    sub.finishedAt = undefined;
+    sub.usage = undefined;
     setStatus(sub, "working");
+  };
+  const queued = (sub, next) => sub.followUps.length ? `\n\nQueued follow-ups: ${sub.followUps.length}. ${next}` : "";
+  const runNext = (sub) => {
+    const next = sub.followUps.shift();
+    if (next) launch(sub, next);
+  };
+
+  // A question pauses this turn; only after it ends can a queued task start a new one.
+  const launch = (sub, assignment) => {
+    const { task, ctx, initial } = assignment;
+    sub.ui = ctx.ui;
+    record(sub, "orchestrator", task);
+    if (!task.startsWith("Question from subagent ")) {
+      sub.task = task;
+      nameSubagent(sub, task, ctx);
+    }
+    sub.controller = new AbortController();
+    const { signal } = sub.controller;
+    markWorking(sub, assignment);
     const answers = () => (sub.userAnswers.length ? `\n\nThe user answered the subagent's questions:\n${sub.userAnswers.join("\n")}` : "");
-    runTurn(sub, begin, sub.controller.signal).then(async (outcome) => {
-      await settleName(sub);
-      if (outcome.answer !== undefined) {
-        const assignment = sub.task.replace(/\s+/g, " ").slice(0, 160);
-        return report(sub, "finished", `${workerLabel(sub)} finished:\nAssignment: ${assignment}\n\n${outcome.answer}${answers()}\n\nSend a follow-up with id "${sub.id}" if needed in this Pi engine session. After an engine restart, omit the id and include the context the new worker needs.`, outcome.answer);
+    const begin = async () => {
+      if (!sub.started) {
+        await sub.worker.request({ type: "set_model", provider: sub.model.provider, modelId: sub.model.id });
+        const { levels } = (await sub.worker.request({ type: "get_available_thinking_levels" })) ?? {};
+        const level = sub.efforts.find((effort) => Array.isArray(levels) && levels.includes(effort));
+        if (level) await sub.worker.request({ type: "set_thinking_level", level });
+        const state = await sub.worker.request({ type: "get_state" });
+        if (sub.caseName && (!level || state?.thinkingLevel !== level)) {
+          sub.worker.close(`Configured reasoning effort ${JSON.stringify(sub.efforts[0])} is unavailable. No task was run. Try another case.`);
+          return;
+        }
+        sub.started = true;
+        sub.effort = state?.thinkingLevel;
+        sub.updates.flush();
       }
-      const { question, to } = outcome.question;
-      report(sub, "waiting", `${workerLabel(sub)} paused with a question:\n${question}${answers()}\n\n${relayAdvice(sub, to, subagents)}`, to ? `To subagent ${to}: ${question}` : question);
-    }, (error) => {
-      const stopped = sub.controller.signal.aborted;
-      if (sub.worker.error) subagents.delete(sub.id);
-      record(sub, "error", problem(error));
+      signal.throwIfAborted();
+      const data = await sub.worker.request({ type: "prompt", message: initial ? `Subagent ${sub.id} assignment:\n${task}` : task });
+      if (data?.disposition === "handled") throw new Error("The subagent did not start its task.");
+    };
+    runTurn(sub, begin, signal, ({ question, to }) => {
+      const backlog = queued(sub, "These will wait until the question is answered and the task ends.");
+      report(sub, "waiting", `${workerLabel(sub)} paused with a question:\n${question}${answers()}\n\n${relayAdvice(sub, to, subagents)}${backlog}`, to ? `To subagent ${to}: ${question}` : question);
+    }).then(async (answer) => {
+      await settleName(sub, signal);
+      signal.throwIfAborted();
+      const assignment = sub.task.replace(/\s+/g, " ").slice(0, 160);
+      const next = queued(sub, "The next starts automatically. Wait for its separate report; do not resend.") || `\n\nInclude this result with your other findings in a standalone final answer when all work is done. Do not send acknowledgments to workers.`;
+      report(sub, "finished", `${workerLabel(sub)} finished:\nAssignment: ${assignment}\n\n${answer}${answers()}${next}`, answer);
+      runNext(sub);
+    }).catch((error) => {
+      if (closed) return;
+      const stopped = signal.aborted;
+      const reason = stopped ? "The subagent was stopped. Any running command may have changed the checkout." : problem(error);
+      if (stopped) sub.worker.close(reason);
+      const ended = stopped || Boolean(sub.worker.error);
+      const backlog = queued(sub, ended ? "They were not run." : "The next starts automatically.");
+      if (ended) {
+        sub.followUps.length = 0;
+        subagents.delete(sub.id);
+      }
+      sub.question = undefined;
+      record(sub, "error", reason);
       const label = sub.caseName ? workerLabel(sub) : `Subagent ${sub.id}`;
-      report(sub, stopped ? "stopped" : "failed", `${label}: ${problem(error)}`, problem(error));
+      report(sub, stopped ? "stopped" : "failed", `${label}: ${reason}${backlog}`, `${reason}${backlog}`);
+      if (!ended) runNext(sub);
     });
   };
 
@@ -149,11 +199,18 @@ export default async function (pi) {
     }
   });
   pi.on("session_shutdown", () => {
+    closed = true;
+    reservedIds.clear();
     for (const sub of subagents.values()) {
-      clearTimeout(sub.timer);
+      sub.updates.cancel();
+      finishWorkerUsage(sub);
+      sub.update = undefined;
+      sub.followUps.length = 0;
+      sub.controller.abort();
       sub.worker.close();
     }
     subagents.clear();
+    roster.write();
   });
 
   const registerSubagent = (enabled) => pi.registerTool({
@@ -161,21 +218,22 @@ export default async function (pi) {
     label: "Subagent",
     exposure: "model-only",
     defaultActive: enabled,
-    description: "Start a subagent in the background on a self-contained task, or continue one by id to answer its question or follow up. Returns at once; its report arrives later as a message. It has your workspace tools, possibly on another model, but not this conversation, so include every detail it needs. Relay its questions for you or another subagent.",
+    description: "Delegate independent investigations. Workers get workspace tools, not chat history. Reuse id for answers or queued follow-ups. Every call sends work; never poll.",
     promptSnippet: "Delegate a task to a background subagent, or answer a subagent's question",
-    promptGuidelines: ["Delegate when asked or for substantial independent work. Give each worker exactly one task with its objective, sources, constraints, the files it owns and expected evidence. Start independent workers together, then keep working on your own part; never edit files a running worker owns. When you need a report to continue, end your turn: you resume when it arrives, and the run stays open until every working subagent reports. Answer blocking questions on that task. For a later task, reuse the worker only if it is similar and its prior context helps; otherwise start fresh. Do small or tightly coupled work yourself. Relay peer questions and verify unsupported claims."],
+    promptGuidelines: ["Delegate when asked or for substantial independent work. For two or more unrelated investigations, start a worker before local lookups. Investigate your own part in parallel. Keep single lookups and tightly coupled work local. Give each worker one task with objective, sources, constraints, owned files and expected evidence. Start independent workers together. Never edit their files while they work. Answer blocking questions, relay peer questions and verify unsupported claims. End your turn to wait. Reports resume it automatically. After all reports arrive, give one consolidated answer. Reuse a worker for similar work only when its context helps."],
     parameters: Type.Object({
       task: Type.String({ minLength: 1, maxLength: 16_000, description: "The task, your answer to its question, or a follow-up" }),
       id: Type.Optional(Type.String({ minLength: 1, maxLength: 20, description: "Continue this subagent instead of starting a new one" })),
       ...(hasCases ? { case: Type.Optional(Type.String({ minLength: 1, description: "Exact configured case name for a new worker" })) } : {}),
     }),
-    async execute(callId, { task, id, case: caseName }, _signal, _onUpdate, ctx) {
+    async execute(callId, { task, id, case: caseName }, signal, _onUpdate, ctx) {
       let sub = id ? subagents.get(id) : undefined;
       const newId = id ? undefined : (reservedIds.get(callId) ?? String(nextId++));
       reservedIds.delete(callId);
+      if (closed || signal?.aborted) return result("The subagent call was cancelled before it could be accepted.", {}, true);
       if (id && caseName) return result("Omit case when continuing a subagent by id.", {}, true);
       if (id && !sub) return result(`Subagent ${id} is not available in this Pi engine session. IDs from earlier engine sessions cannot be reused. Known IDs in this session: ${[...subagents.keys()].join(", ") || "none"}. If you still need the work, call subagent without an id and include the task and any relevant prior findings. No replacement was started.`, {}, true);
-      if (sub?.status === "working") return result(`Subagent ${id} is still working. Its report arrives as a message; continue other work, or end your turn to wait for it.`, {}, true);
+      if (sub?.controller.signal.aborted) return result(`Subagent ${id} was stopped. No follow-up was accepted.`, {}, true);
       if (sub?.worker.error) {
         subagents.delete(sub.id);
         roster.write();
@@ -200,7 +258,8 @@ export default async function (pi) {
         const efforts = caseName ? [saved.effort] : [saved.effort, pi.getThinkingLevel()].filter((level) => typeof level === "string");
         const args = await readJson(process.env.ARMETIQ_SUBAGENT_ARGS);
         if (!Array.isArray(args)) return result("Subagents are unavailable in this session. Start a new session and try again.", {}, true);
-        sub = { id: newId, model, efforts, task, caseName, transcript: [], started: false, userAnswers: [] };
+        if (closed || signal?.aborted) return result("The subagent call was cancelled before it could be accepted.", {}, true);
+        sub = { id: newId, model, efforts, task, caseName, transcript: [], started: false, userAnswers: [], followUps: [], benchmarkWorker: true };
         const created = sub;
         sub.worker = new PiWorker({
           executable: join(process.env.ARMETIQ_PI_INSTALL ?? "", process.platform === "win32" ? "pi.exe" : "pi"),
@@ -208,44 +267,38 @@ export default async function (pi) {
           cwd: ctx.cwd,
           env: {
             ...process.env, ARMETIQ_SUBAGENT_ROLE: "worker", ARMETIQ_SUBAGENT_ID: sub.id, ARMETIQ_SUBAGENT_ROSTER: roster.file,
-            ARMETIQ_SUBAGENT_CASE_SPEED: caseName ? saved.speed : undefined,
+            ARMETIQ_SUBAGENT_CASE_SPEED: saved.speed,
           },
           onRecord: (event) => onWorkerRecord(created, event),
         });
         subagents.set(sub.id, sub);
+        sub.updates = workerUpdates(() => publishWorker(created.ui, snapshot(created)));
+        sub.update = () => {
+          created.lastProgressAt = Date.now();
+          created.updates.schedule();
+        };
       }
-      const worker = sub;
-      worker.ui = ctx.ui;
-      worker.update = () => publish(worker);
-      record(worker, "orchestrator", task);
-      const pending = worker.question;
-      // Answers and relayed peer questions continue the current task, so only new work renames it.
-      if (!pending && !task.startsWith("Question from subagent ")) nameSubagent(worker, task, ctx);
-      worker.question = undefined;
-      launch(worker, pending
-        ? async () => worker.worker.send({ type: "extension_ui_response", id: pending.id, value: task })
-        : async () => {
-            if (!worker.started) {
-              await worker.worker.request({ type: "set_model", provider: worker.model.provider, modelId: worker.model.id });
-              const { levels } = (await worker.worker.request({ type: "get_available_thinking_levels" })) ?? {};
-              const level = worker.efforts.find((effort) => Array.isArray(levels) && levels.includes(effort));
-              if (level) await worker.worker.request({ type: "set_thinking_level", level });
-              const state = await worker.worker.request({ type: "get_state" });
-              if (worker.caseName && (!level || state?.thinkingLevel !== level)) {
-                worker.worker.close(`Configured reasoning effort ${JSON.stringify(worker.efforts[0])} is unavailable. No task was run. Try another case.`);
-                return;
-              }
-              worker.started = true;
-              worker.effort = state?.thinkingLevel;
-              publish(worker, true);
-            }
-            const data = await worker.worker.request({ type: "prompt", message: id ? task : `Subagent ${worker.id} assignment:\n${task}` });
-            if (data?.disposition === "handled") throw new Error("The subagent did not start its task.");
-          });
+      const assignment = { task, ctx, initial: !id, callId, attemptId: randomUUID(), queuedAt: Date.now() };
+      const busy = sub.status === "working";
+      const pending = sub.question;
       const action = !id ? "started" : pending ? "answered" : "followed-up";
-      const lead = action === "started" ? `${workerLabel(worker)} started` : `Subagent ${worker.id} is working on your ${action === "answered" ? "answer" : "follow-up"}`;
-      return result(`${lead}. Its report arrives as a message when it finishes or asks something; keep working meanwhile, or end your turn to wait.`, {
-        action, subagent: { id: worker.id, name: worker.name, model: worker.model.name, transcript: [], caseName: worker.caseName },
+      let lead;
+      if (busy) {
+        sub.followUps.push(assignment);
+        lead = `Subagent ${sub.id} accepted your follow-up. It starts automatically after current work; wait for both reports without resending`;
+      } else if (pending) {
+        sub.ui = ctx.ui;
+        sub.question = undefined;
+        record(sub, "orchestrator", task);
+        markWorking(sub, assignment);
+        sub.worker.send({ type: "extension_ui_response", id: pending.id, value: task });
+        lead = `Subagent ${sub.id} is working on your answer`;
+      } else {
+        launch(sub, assignment);
+        lead = id ? `Subagent ${sub.id} is working on your follow-up` : `${workerLabel(sub)} started`;
+      }
+      return result(`${lead}. Reports resume your turn automatically. Once your own work is done, stop calling tools; do not repeat actions while waiting.`, {
+        action, attemptId: assignment.attemptId, subagent: { id: sub.id, name: sub.name, model: sub.model.name, transcript: [], caseName: sub.caseName },
       });
     },
   });

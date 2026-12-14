@@ -20,6 +20,7 @@ export type Trace = {
   stopRequestedAt?: number | undefined;
   lastModelStatus?: Finished | undefined;
   workers: Map<string, TraceEvent>;
+  workerTools: Map<string, TraceEvent>;
   tools: Map<string, TraceEvent>;
   toolUpdates: Map<string, number>;
   updatedAt: number;
@@ -53,6 +54,7 @@ export function newTrace(
   return {
     rows,
     workers: new Map(),
+    workerTools: new Map(),
     tools: new Map(),
     toolUpdates: new Map(),
     updatedAt,
@@ -146,6 +148,7 @@ export function closeRun(trace: Trace, status: Finished, now: number) {
   trace.stopRequestedAt = undefined;
   trace.lastModelStatus = undefined;
   trace.tools.clear();
+  trace.workerTools.clear();
   trace.toolUpdates.clear();
 }
 

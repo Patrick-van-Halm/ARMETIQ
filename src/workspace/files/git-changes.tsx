@@ -14,14 +14,25 @@ export type FileDiff = {
   moreFiles?: boolean;
 };
 
+export type GitChanges = {
+  files: FileDiff[];
+  failures: { label: string; detail: string }[];
+  omitted: string[];
+};
+
+const emptyChanges: GitChanges = { files: [], failures: [], omitted: [] };
+
 /** Uncommitted Git changes in the workspace; reloads on `refresh` and window focus. */
 export function useGitChanges(
   workspaceRoot: string | undefined,
   refresh: number,
-): FileDiff[] {
-  const [result, setResult] = useState<{ root?: string; files: FileDiff[] }>({
-    files: [],
-  });
+  stackMember: string | null,
+): GitChanges {
+  const [result, setResult] = useState<{
+    root: string;
+    stackMember: string | null;
+    changes: GitChanges;
+  }>();
   const [focused, setFocused] = useState(0);
   const toast = useToast();
   useEffect(() => {
@@ -33,14 +44,14 @@ export function useGitChanges(
   useEffect(() => {
     if (!workspaceRoot) return;
     let current = true;
-    const finish = (files: FileDiff[]) => {
-      if (current) setResult({ root: workspaceRoot, files });
-    };
-    invoke<FileDiff[]>("workspace_git_changes", { workspaceRoot }).then(
-      (files) => {
+    void invoke<GitChanges>("workspace_git_changes", {
+      workspaceRoot,
+      stackMember,
+    }).then(
+      (changes) => {
         if (!current) return;
         toast.dismiss("workspace-git-changes");
-        finish(files);
+        setResult({ root: workspaceRoot, stackMember, changes });
       },
       () => {
         if (!current) return;
@@ -54,8 +65,12 @@ export function useGitChanges(
     return () => {
       current = false;
     };
-  }, [workspaceRoot, refresh, focused, toast]);
-  return result.root === workspaceRoot ? result.files : [];
+  }, [workspaceRoot, stackMember, refresh, focused, toast]);
+  return result &&
+    result.root === workspaceRoot &&
+    result.stackMember === stackMember
+    ? result.changes
+    : emptyChanges;
 }
 
 export function diffTotals(files: Iterable<FileDiff>) {
@@ -98,8 +113,10 @@ export function DiffStat({
 export function ChangeSummary({
   files,
   onOpenFile,
+  reply = false,
   className = "mb-2",
 }: {
+  reply?: boolean;
   files: FileDiff[];
   onOpenFile?: ((path: string) => void) | undefined;
   className?: string;
@@ -117,17 +134,19 @@ export function ChangeSummary({
           type="button"
           aria-expanded={open}
           aria-controls={listId}
-          className="-ml-1 flex items-center gap-1.5 rounded-md px-1 py-0.5 hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="-ml-1 flex max-w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 whitespace-nowrap hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => setOpen((value) => !value)}
         >
           <ChevronRight
             aria-hidden="true"
             className={cn("size-3.5 transition-transform", open && "rotate-90")}
           />
-          <span>
+          <span className="min-w-0 truncate">
             {files.length}
-            {moreFiles ? "+" : ""} {files.length === 1 ? "file" : "files"}{" "}
-            changed
+            {moreFiles ? "+" : ""}{" "}
+            {reply
+              ? `${files.length === 1 ? "file" : "files"} edited in this reply`
+              : `uncommitted ${files.length === 1 ? "file" : "files"}`}
           </span>
           <DiffStat
             added={added}
@@ -135,7 +154,6 @@ export function ChangeSummary({
             separator=" / "
             partial={partial}
           />
-          {partial && <span>(partial totals)</span>}
         </button>
       </HoverCard>
       {open && (

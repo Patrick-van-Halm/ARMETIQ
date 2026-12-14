@@ -6,9 +6,9 @@ import { exposure } from "./tool-exposure.js";
 const choice = (values) => Type.Union(values.map((value) => Type.Literal(value)));
 const result = (text, isError = false) => ({ content: [{ type: "text", text }], details: {}, isError });
 
-export default function memory(pi) {
+export default function memory(pi, { projectOnly = false } = {}) {
   const root = process.env.ARMETIQ_MEMORY_DIR;
-  if (!root) return;
+  if (!root && !projectOnly) return;
   let current;
   let reminder;
   function state(cwd) {
@@ -19,7 +19,7 @@ export default function memory(pi) {
     }
     return current;
   }
-  pi.on("before_agent_start", async (event, ctx) => {
+  if (!projectOnly) pi.on("before_agent_start", async (event, ctx) => {
     reminder = undefined;
     if (!event.prompt) return;
     try {
@@ -38,7 +38,7 @@ export default function memory(pi) {
     }
   });
   // Attach hints to this request only; never copy retrieved note bodies into the session file.
-  pi.on("context_with_system", ({ messages }) => {
+  if (!projectOnly) pi.on("context_with_system", ({ messages }) => {
     if (!reminder) return;
     const index = messages.findLastIndex((message) => message.role === "user");
     if (index < 0) return;
@@ -51,15 +51,17 @@ export default function memory(pi) {
     name: "memory",
     exposure: exposure("memory"),
     label: "Conversation memory",
-    description: "Save durable lessons after verified trial and error or user corrections. Choose the audience yourself: shared = safe for repository teammates (.armetiq/memories); project = personal or machine-specific to this repo; global = user preference across projects. Never store secrets, temporary progress, or duplicate instructions. Before updating or forgetting, list with scope and title to inspect the current note. Reconcile verified changes under that title; never rename to bypass a conflict. Forget on request.",
+    description: projectOnly ? "List, save or forget private durable lessons for this repository. No global memory. Inspect an existing note before updating or forgetting it. Never store secrets." : "Save durable lessons after verified trial and error or user corrections. Choose the audience yourself: shared = safe for repository teammates (.armetiq/memories); project = personal or machine-specific to this repo; global = user preference across projects. Never store secrets, temporary progress, or duplicate instructions. Before updating or forgetting, list with scope and title to inspect the current note. Reconcile verified changes under that title; never rename to bypass a conflict. Forget on request.",
     parameters: Type.Object({
       operation: choice(["save", "list", "forget"]),
-      scope: Type.Optional(choice(["shared", "project", "global"])),
+      scope: Type.Optional(projectOnly ? Type.Literal("project") : choice(["shared", "project", "global"])),
       title: Type.Optional(Type.String()),
       cue: Type.Optional(Type.String({ description: "When this lesson applies (save)." })),
       body: Type.Optional(Type.String({ description: "Concise verified lesson; cite a relative source path when available (save)." })),
     }),
-    async execute(_id, { operation, scope, title, cue, body }, _signal, _update, ctx) {
+    async execute(_id, { operation, scope = projectOnly ? "project" : undefined, title, cue, body }, _signal, _update, ctx) {
+      if (!root) return result("Private project memory is not available on this checkout target.", true);
+      if (projectOnly && scope !== "project") return result("Only private project memory is available in this checkout.", true);
       try {
         const entry = state(ctx.cwd);
         const store = await entry.store;
@@ -68,7 +70,7 @@ export default function memory(pi) {
             const note = await store.inspect(scope, title);
             return result(note ? `${note.scope}: ${note.title}\nWhen: ${note.cue}\n${note.body}` : "No memories.");
           }
-          const notes = (await store.list()).filter((n) => (!scope || scope === n.scope) && (!title || title === n.title));
+          const notes = (await store.list(scope)).filter((n) => !title || title === n.title);
           return result(notes.slice(0, 40).map((n) => `${n.scope}: ${n.title}${title ? ` — ${n.body}` : ""}`).join("\n") + (notes.length > 40 ? `\n${notes.length - 40} more; filter by scope or title.` : "") || "No memories.");
         }
         if (operation === "forget") {

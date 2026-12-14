@@ -127,10 +127,17 @@ fn discover(
     workspace: &Workspace,
     trust: &Path,
     root: Option<&str>,
+    check_remote: bool,
 ) -> Result<BTreeSet<IssueSource>, String> {
     let mut sources = BTreeSet::new();
     let mut failed = false;
     for (_, target, path) in api_map::repos(workspace).map_err(|_| GIT_DISCOVERY_ERROR)? {
+        if !check_remote
+            && workspace.stack_name.is_some()
+            && !matches!(target, crate::stack_target::Target::Local)
+        {
+            continue;
+        }
         if root.is_some_and(|root| root != path) {
             continue;
         }
@@ -180,11 +187,19 @@ fn discover(
 #[tauri::command]
 pub(crate) async fn detect_issue_sources(
     app: AppHandle,
+    check_remote: Option<bool>,
     host: State<'_, Host>,
 ) -> Result<Vec<IssueSource>, String> {
     let workspace = host.lock()?.workspace()?.clone();
     let trust = app_data(&app)?.join("ssh");
-    run_blocking(move || Ok(discover(&workspace, &trust, None)?.into_iter().collect())).await
+    run_blocking(move || {
+        Ok(
+            discover(&workspace, &trust, None, check_remote == Some(true))?
+                .into_iter()
+                .collect(),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -205,7 +220,7 @@ pub(crate) async fn sync_issues(
     let data = app_data(&app)?;
     let trust = data.join("ssh");
     run_blocking(move || {
-        let source = discover(&workspace, &trust, Some(&source.root))?
+        let source = discover(&workspace, &trust, Some(&source.root), true)?
             .take(&source)
             .ok_or("This issue source is not a Git remote in the open workspace.")?;
         sync(&data, &source, linked_numbers.into_iter().collect())

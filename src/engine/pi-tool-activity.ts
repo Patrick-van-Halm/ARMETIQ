@@ -1,4 +1,5 @@
 import {
+  checkOutcome,
   errorText,
   readAskAnswers,
   readDuration,
@@ -32,6 +33,7 @@ function readActivity(
     startedAt: previous?.startedAt ?? (ended ? undefined : now),
     endedAt: ended ? now : undefined,
     durationMs: readDuration(event.durationMs),
+    ...checkOutcome(result),
     ...readAskAnswers(result),
     ...readSubagent(result),
   };
@@ -84,6 +86,19 @@ export function updateToolActivity(
     : items.map((item, i) =>
         i === index && item.kind === "tool" ? read(item) : item,
       );
+}
+
+export function findToolActivity(
+  items: TimelineItem[],
+  id: string,
+): ToolActivity | undefined {
+  for (const item of items) {
+    if (item.kind !== "tool") continue;
+    if (item.id === id) return item;
+    if (item.children && id.startsWith(`${item.id}/`))
+      return findToolActivity(item.children, id);
+  }
+  return undefined;
 }
 
 export function interruptTool(item: ToolActivity, now: number): ToolActivity {

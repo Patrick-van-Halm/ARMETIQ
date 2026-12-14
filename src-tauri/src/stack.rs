@@ -12,13 +12,27 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "stack_group_manage.rs"]
+mod group_manage;
+
+pub(crate) use group_manage::GroupManagement;
+
+#[cfg(test)]
+#[path = "stack_group_tests.rs"]
+mod group_tests;
+
 #[path = "stack_worker.rs"]
 mod worker;
 
 pub(crate) use worker::prepare_worker;
 
+#[path = "stack_skills.rs"]
+mod skills;
+pub(crate) use skills::project_skill_paths;
+
 const INSTRUCTION_LIMIT: usize = 64_000;
 const STACK: &str = "stack.json";
+pub(crate) const ARCHIVED: &str = ".archived";
 const GROUP: &str = "group.json";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -246,6 +260,10 @@ pub fn save(data: &Path, name: &str, members: &[Member]) -> Result<Stack, String
 }
 
 pub fn list(data: &Path) -> Result<Vec<Stack>, String> {
+    list_by_archive(data, false)
+}
+
+pub(crate) fn list_by_archive(data: &Path, archived: bool) -> Result<Vec<Stack>, String> {
     let dirs = match fs::read_dir(data.join("stacks")) {
         Ok(dirs) => dirs,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(vec![]),
@@ -254,10 +272,12 @@ pub fn list(data: &Path) -> Result<Vec<Stack>, String> {
     let mut stacks = Vec::new();
     for entry in dirs {
         let entry = entry.map_err(|e| error("Could not list saved stacks", e))?;
+        let dir = entry.path();
         if entry.file_name().to_str().is_some_and(crate::valid_id)
-            && entry.path().join(STACK).is_file()
+            && dir.join(STACK).is_file()
+            && dir.join(ARCHIVED).is_file() == archived
         {
-            stacks.push(read::<Stack>(&entry.path().join(STACK))?);
+            stacks.push(read::<Stack>(&dir.join(STACK))?);
         }
     }
     stacks.sort_by_key(|stack| stack.name.to_lowercase());
@@ -274,6 +294,9 @@ pub fn is_stack(data: &Path, main: &Path) -> bool {
 
 pub fn open(data: &Path, id: &str) -> Result<Workspace, String> {
     let dir = root(data, id)?;
+    if dir.join(ARCHIVED).is_file() {
+        return Err("Restore this stack from Manage saved stacks before opening it.".into());
+    }
     checkout(&dir, &dir)
 }
 
@@ -299,7 +322,7 @@ pub fn checkout(root: &Path, main: &Path) -> Result<Workspace, String> {
         Some(group) => (Some(group.branch), group.members),
         None => (None, stack.members),
     };
-    Ok(Workspace {
+    let mut workspace = Workspace {
         selected_path: root.into(),
         root: root.into(),
         main_root: main.into(),
@@ -311,7 +334,10 @@ pub fn checkout(root: &Path, main: &Path) -> Result<Workspace, String> {
             .iter()
             .map(|m| format!("{} · {}", target_label(&m.target), m.path))
             .collect(),
-    })
+        stack_members: Vec::new(),
+    };
+    workspace.load_stack_members()?;
+    Ok(workspace)
 }
 
 /// Label, target, and path of each repository in the selected stack checkout.
@@ -345,41 +371,33 @@ pub(crate) fn manifest_repos(
     ))
 }
 
+fn member_label(member: &Member) -> String {
+    if member.label.is_empty() {
+        Path::new(&member.path).file_name().map_or_else(
+            || member.path.clone(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    } else {
+        member.label.clone()
+    }
+}
+
 fn member_repos(members: Vec<Member>) -> Vec<(String, Target, String)> {
     members
         .into_iter()
-        .map(|member| {
-            let label = if member.label.is_empty() {
-                Path::new(&member.path).file_name().map_or_else(
-                    || member.path.clone(),
-                    |name| name.to_string_lossy().into_owned(),
-                )
-            } else {
-                member.label
-            };
-            (label, member.target, member.path)
-        })
+        .map(|member| (member_label(&member), member.target, member.path))
         .collect()
 }
 
-/// Each repository's unique folder name in the file tree and the root the file tools read.
-pub fn member_roots(workspace: &Workspace) -> Result<Vec<(String, PathBuf)>, String> {
+fn file_members(workspace: &Workspace) -> Result<Vec<(String, Member)>, String> {
+    let (stack, group) = snapshot(&workspace.root, &workspace.main_root)?;
     let mut seen = std::collections::HashSet::new();
-    repos(workspace)?
+    Ok(group
+        .map_or(stack.members, |group| group.members)
         .into_iter()
-        .map(|(label, target, path)| {
-            let root = match target {
-                Target::Local => PathBuf::from(&path),
-                Target::Wsl { distro } => PathBuf::from(format!(
-                    r"\\wsl.localhost\{distro}{}",
-                    path.replace('/', "\\")
-                )),
-                target @ Target::Ssh { .. } => {
-                    crate::remote_server::ssh_member_root(target, &path)?
-                }
-            };
+        .map(|member| {
             // Paths split on `/`, and two repositories can share a folder name.
-            let label = label.replace(['/', '\\'], "-");
+            let label = member_label(&member).replace(['/', '\\'], "-");
             let mut name = label.clone();
             for n in 2.. {
                 if seen.insert(name.clone()) {
@@ -387,9 +405,61 @@ pub fn member_roots(workspace: &Workspace) -> Result<Vec<(String, PathBuf)>, Str
                 }
                 name = format!("{label} ({n})");
             }
-            Ok((name, root))
+            (name, member)
         })
+        .collect())
+}
+
+/// Repositories ordered as in the checkout, with unique names in the file tree.
+pub(crate) fn file_repos(workspace: &Workspace) -> Result<Vec<(String, Target, String)>, String> {
+    Ok(file_members(workspace)?
+        .into_iter()
+        .map(|(label, member)| (label, member.target, member.path))
+        .collect())
+}
+
+pub(crate) fn virtual_member_root(target: &Target, path: &str) -> Result<PathBuf, String> {
+    Ok(match target {
+        Target::Local => PathBuf::from(path),
+        Target::Wsl { distro } => PathBuf::from(format!(
+            r"\\wsl.localhost\{distro}{}",
+            path.replace('/', "\\")
+        )),
+        Target::Ssh { .. } => {
+            crate::remote_server::ssh_workspace::member_virtual_root(target, path)?
+        }
+    })
+}
+
+fn file_root(member: Member) -> Result<PathBuf, String> {
+    if matches!(member.target, Target::Ssh { .. }) {
+        crate::remote_server::ssh_member_root(member.target, &member.path)
+    } else {
+        virtual_member_root(&member.target, &member.path)
+    }
+}
+
+/// Each repository's unique folder name in the file tree and the root the file tools read.
+pub fn member_roots(workspace: &Workspace) -> Result<Vec<(String, PathBuf)>, String> {
+    file_members(workspace)?
+        .into_iter()
+        .map(|(label, member)| Ok((label, file_root(member)?)))
         .collect()
+}
+
+pub(crate) fn validated_file_root(
+    workspace: &Workspace,
+    label: &str,
+    trust: &Path,
+) -> Result<PathBuf, String> {
+    let (_, member) = file_members(workspace)?
+        .into_iter()
+        .find(|(name, _)| name == label)
+        .ok_or("The stack repository is no longer available.")?;
+    if matches!(member.target, Target::Ssh { .. }) {
+        return Err("The file tree cannot change files on an SSH host.".into());
+    }
+    file_root(resolve(&member, trust)?)
 }
 
 pub fn checkouts(workspace: &Workspace) -> Result<Vec<(PathBuf, Option<String>)>, String> {
@@ -413,6 +483,18 @@ pub fn checkouts(workspace: &Workspace) -> Result<Vec<(PathBuf, Option<String>)>
     Ok(items)
 }
 
+fn group_destination(
+    stack_id: &str,
+    name: &str,
+    index: usize,
+    member: &Member,
+) -> Result<String, String> {
+    destination(
+        member,
+        &format!("armetiq-{}-{name}-{}", &stack_id[..8], index + 1),
+    )
+}
+
 fn destination(member: &Member, suffix: &str) -> Result<String, String> {
     if matches!(member.target, Target::Local) {
         return Path::new(&member.path)
@@ -428,12 +510,26 @@ fn destination(member: &Member, suffix: &str) -> Result<String, String> {
     Ok(format!("{parent}/{suffix}"))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorktreeSelection {
+    checkout: PathBuf,
+    members: Vec<WorktreeMemberSelection>,
+}
+
+#[derive(Deserialize)]
+struct WorktreeMemberSelection {
+    index: usize,
+    base: String,
+}
+
 pub fn create_worktrees(
     data: &Path,
     workspace: &Workspace,
     name: &str,
     branch: &str,
     prefix: &str,
+    selection: Option<WorktreeSelection>,
 ) -> Result<PathBuf, String> {
     let (stack, group) = snapshot(&workspace.root, &workspace.main_root)?;
     let name = name.trim();
@@ -474,28 +570,60 @@ pub fn create_worktrees(
         return Err("Enter a branch name of at most 255 bytes, including the prefix.".into());
     }
     let trust = data.join("ssh");
-    let members = group.map_or(stack.members, |g| g.members);
-    let members = members
-        .iter()
-        .map(|member| {
-            resolve(member, &trust).map_err(|e| {
-                error(
-                    &format!("{} {}", target_label(&member.target), member.path),
-                    e,
-                )
+    let available = group
+        .as_ref()
+        .map_or(stack.members.as_slice(), |g| &g.members);
+    let indices = member_indices(&stack, available)?;
+    let mut choices = if let Some(selection) = selection {
+        if workspace.root != selection.checkout {
+            return Err("The stack checkout has changed. Open New worktree again.".into());
+        }
+        selection.members
+    } else {
+        (0..available.len())
+            .map(|index| WorktreeMemberSelection {
+                index,
+                base: String::new(),
             })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let paths = members
-        .iter()
-        .enumerate()
-        .map(|(index, m)| {
-            destination(
-                m,
-                &format!("armetiq-{}-{name}-{}", &stack.id[..8], index + 1),
+            .collect()
+    };
+    choices.sort_by_key(|choice| choice.index);
+    if choices.is_empty()
+        || choices.len() > available.len()
+        || choices
+            .windows(2)
+            .any(|pair| pair[0].index == pair[1].index)
+    {
+        return Err("Choose one or more different repositories in this stack.".into());
+    }
+    let mut members = Vec::new();
+    let mut paths = Vec::new();
+    for choice in &choices {
+        let member = available
+            .get(choice.index)
+            .ok_or("Selected repository is not in this checkout.")?;
+        let base = choice.base.trim();
+        if base.len() > 255 || base.chars().any(char::is_control) {
+            return Err(format!(
+                "Enter a base of at most 255 bytes for {}.",
+                member.label
+            ));
+        }
+        let resolved = resolve(member, &trust).map_err(|e| {
+            error(
+                &format!("{} {}", target_label(&member.target), member.path),
+                e,
             )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        })?;
+        let original = indices[choice.index];
+        paths.push(group_destination(
+            &stack.id,
+            name,
+            original,
+            &stack.members[original],
+        )?);
+        members.push(resolved);
+    }
     let parent = workspace.main_root.join("groups");
     let dir = parent.join(name);
     fs::create_dir_all(&parent)
@@ -512,12 +640,12 @@ pub fn create_worktrees(
         .iter()
         .zip(&members)
         .zip(&paths)
-        .map(|((runner, member), path)| {
-            (
-                runner as &dyn GitTarget,
-                member.path.as_str(),
-                path.as_str(),
-            )
+        .zip(&choices)
+        .map(|(((runner, member), path), choice)| stack_git::Creation {
+            target: runner,
+            source: &member.path,
+            destination: path,
+            base: choice.base.trim(),
         })
         .collect();
     let group = Group {
@@ -542,21 +670,6 @@ pub fn create_worktrees(
         return Err(format!("{err}\nStack destinations:\n{labels}"));
     }
     Ok(dir)
-}
-
-pub fn discovery_workspaces(
-    workspace: &Workspace,
-) -> Result<Vec<(String, Option<PathBuf>)>, String> {
-    let (stack, group) = snapshot(&workspace.root, &workspace.main_root)?;
-    let members = group.map_or(stack.members, |group| group.members);
-    Ok(members
-        .into_iter()
-        .map(|member| {
-            let label = format!("{} · {}", target_label(&member.target), member.path);
-            let root = matches!(member.target, Target::Local).then(|| PathBuf::from(member.path));
-            (label, root)
-        })
-        .collect())
 }
 
 /// The folder scanned for a member's MCP configs. Approvals bind to this path, so a stack
@@ -603,45 +716,98 @@ pub fn mcp_members(
         .collect())
 }
 
+pub(crate) fn remote_member(member: &Member) -> bool {
+    !matches!(member.target, Target::Local)
+}
+
+fn skill_scope(stack: &Stack, index: usize) -> crate::tool_settings::Scope {
+    let member = &stack.members[index];
+    let inherits = virtual_member_root(&member.target, &member.path)
+        .ok()
+        .map(|root| {
+            let root = match member.target {
+                Target::Local => fs::canonicalize(&root).unwrap_or(root),
+                Target::Wsl { .. } if cfg!(windows) => {
+                    // Standalone workspace paths are stored in canonical UNC form.
+                    PathBuf::from(format!(
+                        r"\\?\UNC\{}",
+                        root.display().to_string().trim_start_matches('\\')
+                    ))
+                }
+                _ => root,
+            };
+            crate::tool_settings::local_scope(&root)
+        });
+    crate::tool_settings::Scope {
+        id: crate::tool_settings::stack_scope(&stack.id, index),
+        label: format!(
+            "{} · {} ({})",
+            stack.name,
+            member.path,
+            target_label(&member.target)
+        ),
+        current: false,
+        inherits,
+    }
+}
+
 pub fn skill_scopes(data: &Path) -> Result<Vec<crate::tool_settings::Scope>, String> {
     Ok(list(data)?
-        .into_iter()
-        .flat_map(|stack| {
-            stack
-                .members
-                .into_iter()
-                .enumerate()
-                .map(move |(index, member)| crate::tool_settings::Scope {
-                    id: crate::tool_settings::stack_scope(&stack.id, index),
-                    label: format!(
-                        "{} · {} ({})",
-                        stack.name,
-                        member.path,
-                        target_label(&member.target)
-                    ),
-                    current: false,
-                })
-        })
+        .iter()
+        .flat_map(|stack| (0..stack.members.len()).map(|index| skill_scope(stack, index)))
         .collect())
 }
 
-pub fn worker_skill_scopes(main: &Path, manifest: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn worker_skill_repos(
+    main: &Path,
+    manifest: &Path,
+) -> Result<Vec<(crate::tool_settings::Scope, Member)>, String> {
     let stack: Stack = read(&main.join(STACK))?;
-    if manifest.file_name().is_some_and(|name| name == GROUP) {
+    let (indices, members) = if manifest.file_name().is_some_and(|name| name == GROUP) {
         let group: Group = read(manifest)?;
-        if group.members.len() != stack.members.len()
-            || group
-                .members
-                .iter()
-                .zip(&stack.members)
-                .any(|(group, main)| group.common != main.common)
-        {
-            return Err("Stack worktree members do not match the original stack.".into());
-        }
-    }
-    Ok((0..stack.members.len())
-        .map(|index| crate::tool_settings::stack_scope(&stack.id, index))
+        (member_indices(&stack, &group.members)?, group.members)
+    } else {
+        ((0..stack.members.len()).collect(), stack.members.clone())
+    };
+    Ok(indices
+        .into_iter()
+        .zip(members)
+        .map(|(index, member)| (skill_scope(&stack, index), member))
         .collect())
+}
+
+fn worker_skill_scopes(main: &Path, manifest: &Path) -> Result<Vec<String>, String> {
+    Ok(worker_skill_repos(main, manifest)?
+        .into_iter()
+        .map(|(scope, _)| scope.id)
+        .collect())
+}
+
+pub(crate) fn current_skill_scopes(workspace: &Workspace) -> Result<Vec<String>, String> {
+    worker_skill_scopes(&workspace.main_root, &manifest(workspace))
+}
+
+fn member_indices(stack: &Stack, members: &[Member]) -> Result<Vec<usize>, String> {
+    let mut indices = Vec::new();
+    for member in members {
+        let index = stack
+            .members
+            .iter()
+            .position(|main| {
+                !member.common.is_empty()
+                    && member.target == main.target
+                    && same_path(&member.target, &member.common, &main.common)
+            })
+            .ok_or("Stack worktree members do not match the original stack.")?;
+        if indices.contains(&index) {
+            return Err("A stack worktree contains the same repository more than once.".into());
+        }
+        indices.push(index);
+    }
+    if indices.is_empty() {
+        return Err("The stack worktree does not contain any repositories.".into());
+    }
+    Ok(indices)
 }
 
 pub fn manifest(workspace: &Workspace) -> PathBuf {
@@ -668,44 +834,63 @@ struct ToolRequest {
 }
 
 fn instructions(member: &Member, runner: &Runner<'_>) -> Result<String, String> {
-    let contents = if matches!(member.target, Target::Local) {
-        let path = Path::new(&member.path).join("AGENTS.md");
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => (),
-            Ok(_) => return Err("Root AGENTS.md is not a regular file.".into()),
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(String::new()),
-            Err(err) => return Err(error("Could not inspect AGENTS.md", err)),
+    for name in [
+        "AGENTS.override.md",
+        "AGENTS.md",
+        "AGENTS.MD",
+        "CLAUDE.md",
+        "CLAUDE.MD",
+    ] {
+        let contents = if matches!(member.target, Target::Local) {
+            let path = Path::new(&member.path).join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => (),
+                Ok(_) => return Err(format!("Root {name} is not a regular file.")),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(error(&format!("Could not inspect {name}"), err)),
+            }
+            let mut contents = Vec::new();
+            fs::File::open(path)
+                .and_then(|file| {
+                    file.take((INSTRUCTION_LIMIT + 1) as u64)
+                        .read_to_end(&mut contents)
+                })
+                .map_err(|err| error(&format!("Could not read {name}"), err))?;
+            contents
+        } else {
+            let path = format!("{}/{name}", member.path.trim_end_matches('/'));
+            if !runner.path_exists(&path)? {
+                continue;
+            }
+            let output = runner.run(
+                Some(&member.path),
+                &[
+                    "sh",
+                    "-c",
+                    r#"test -f "$1" && test ! -L "$1" && exec head -c 64001 -- "$1""#,
+                    "sh",
+                    name,
+                ],
+            )?;
+            if !output.status.success() {
+                return Err(format!(
+                    "Could not read a regular root {name} on this target."
+                ));
+            }
+            output.stdout
+        };
+        if contents.len() > INSTRUCTION_LIMIT {
+            return Err(format!("Root {name} is larger than 64,000 bytes."));
         }
-        let mut contents = Vec::new();
-        fs::File::open(path)
-            .and_then(|file| {
-                file.take((INSTRUCTION_LIMIT + 1) as u64)
-                    .read_to_end(&mut contents)
-            })
-            .map_err(|e| error("Could not read AGENTS.md", e))?;
-        contents
-    } else {
-        let path = format!("{}/AGENTS.md", member.path.trim_end_matches('/'));
-        if !runner.path_exists(&path)? {
-            return Ok(String::new());
-        }
-        let output = runner.run(
-            Some(&member.path),
-            &[
-                "sh",
-                "-c",
-                "test -f AGENTS.md && test ! -L AGENTS.md && exec head -c 64001 -- AGENTS.md",
-            ],
-        )?;
-        if !output.status.success() {
-            return Err("Could not read a regular root AGENTS.md on this target.".into());
-        }
-        output.stdout
-    };
-    if contents.len() > INSTRUCTION_LIMIT {
-        return Err("Root AGENTS.md is larger than 64,000 bytes.".into());
+        let text =
+            String::from_utf8(contents).map_err(|_| format!("Root {name} must be UTF-8."))?;
+        return Ok(if text.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{name}:\n{text}")
+        });
     }
-    String::from_utf8(contents).map_err(|_| "Root AGENTS.md must be UTF-8.".into())
+    Ok(String::new())
 }
 
 fn tool(request: ToolRequest, trust: &Path) -> Result<(String, bool), String> {
@@ -732,8 +917,7 @@ fn tool(request: ToolRequest, trust: &Path) -> Result<(String, bool), String> {
             ))
         }
         Action::Search => crate::stack_search::search(&runner, &member.path, request.patterns),
-        Action::Checkout if matches!(member.target, Target::Local) => Ok((member.path, false)),
-        Action::Checkout => Err("Choose a local stack checkout.".into()),
+        Action::Checkout => Ok((member.path, false)),
     }
 }
 

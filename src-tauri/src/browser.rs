@@ -112,6 +112,7 @@ pub struct SearchResult {
 
 #[derive(Serialize)]
 pub struct BrowserCapture {
+    target: String,
     image: String,
     width: f64,
     height: f64,
@@ -339,9 +340,10 @@ pub async fn browser_inspect(
     window: WebviewWindow,
     research: bool,
     boxes: Vec<InspectBox>,
+    target: String,
 ) -> Result<Vec<Option<InspectedElement>>, String> {
     #[cfg(windows)]
-    return windows::annotate::inspect(window, View::of(Some(research), None), boxes).await;
+    return windows::annotate::inspect(window, View::of(Some(research), None), boxes, target).await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -361,11 +363,85 @@ pub async fn browser_profile(window: WebviewWindow, key: String) -> Result<(), S
     Err(UNAVAILABLE.into())
 }
 
+/// Loads the saved user tab session once for the current workspace.
+#[tauri::command]
+pub async fn browser_restore(
+    window: WebviewWindow,
+    key: String,
+    fallback: String,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    return windows::on_main(window, move |window| {
+        windows::tabs::restore_session(window, &key, &fallback)
+    })
+    .await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+/// Reopens the most recently closed user tab in this workspace.
+#[tauri::command]
+pub async fn browser_reopen(window: WebviewWindow) -> Result<bool, String> {
+    #[cfg(windows)]
+    return windows::on_main(window, windows::tabs::reopen).await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+/// Highlights matching text in the selected tab without giving the page access to the query.
+#[tauri::command]
+pub async fn browser_find(
+    window: WebviewWindow,
+    tab_id: u32,
+    action: String,
+    query: Option<String>,
+) -> Result<Option<i32>, String> {
+    #[cfg(windows)]
+    return windows::find::run(window, tab_id, action, query).await;
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+/// Opens an HTTP(S) page through the OS association, without going through a command shell.
+#[tauri::command]
+pub fn browser_open_external(url: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let address = Url::parse(&url)
+            .ok()
+            .filter(|url| {
+                web_url(url)
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+            .ok_or("Only HTTP and HTTPS addresses without credentials can be opened.")?;
+        let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+        let target: Vec<u16> = address.as_str().encode_utf16().chain([0]).collect();
+        // Both strings are null-terminated and the parsed URL cannot contain a literal null.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if result as isize > 32 {
+            return Ok(());
+        }
+        Err("Could not open the page in the system browser.".into())
+    }
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
 /// Lists the user's Browser tabs for the current project.
 #[tauri::command]
-pub async fn browser_tabs(
-    window: WebviewWindow,
-) -> Result<Vec<TabInfo>, String> {
+pub async fn browser_tabs(window: WebviewWindow) -> Result<Vec<TabInfo>, String> {
     #[cfg(windows)]
     return windows::on_main(window, move |_| Ok(windows::tabs::list())).await;
     #[cfg(not(windows))]
@@ -587,7 +663,11 @@ mod tests {
             let url = destination(input, false).unwrap();
             assert_eq!(url.scheme(), "http", "{input}");
         }
-        for input in ["http://ipc.localhost", "http://user@localhost", "https://agent.dev.local."] {
+        for input in [
+            "http://ipc.localhost",
+            "http://user@localhost",
+            "https://agent.dev.local.",
+        ] {
             assert!(destination(input, false).is_ok(), "{input}");
         }
         assert!(local_url(&destination("router.lan", false).unwrap()));
@@ -603,9 +683,7 @@ mod tests {
         assert_eq!(search.host_str(), Some("duckduckgo.com"));
         assert_eq!(search.query_pairs().next().unwrap().1, "Rust & Markdown");
         assert_eq!(
-            destination("example.com/docs", false)
-                .unwrap()
-                .as_str(),
+            destination("example.com/docs", false).unwrap().as_str(),
             "https://example.com/docs"
         );
         let forced = destination("example.com", true).unwrap();

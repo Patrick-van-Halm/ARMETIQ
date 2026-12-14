@@ -1,5 +1,12 @@
 import { type ChatImage, IMAGE_ONLY_PROMPT } from "./chat-image";
 
+export type StackMember = {
+  label: string;
+  root: string;
+  path: string;
+  environment: string;
+};
+
 export type Workspace = {
   selectedPath: string;
   root: string;
@@ -9,6 +16,7 @@ export type Workspace = {
   linked: boolean;
   stackName?: string;
   stackRepos?: string[];
+  stackMembers?: StackMember[];
 };
 
 type SessionSummary = {
@@ -58,6 +66,9 @@ export type ToolActivity = {
   subagent?: SubagentRun;
   /** What a `subagent` call did; older sessions ran the whole worker inside the call. */
   delegation?: "started" | "answered" | "followed-up";
+  checkExit?: number;
+  stackRepo?: string;
+  replayedTaskId?: string;
   startedAt?: number | undefined;
   endedAt?: number | undefined;
   durationMs?: number | undefined;
@@ -88,6 +99,8 @@ export type SubagentEntry = {
 };
 export type SubagentStatus =
   | "Queued"
+  | "Awaiting report"
+  | "Interrupted"
   | "Timed out"
   | "Running"
   | "Waiting"
@@ -98,7 +111,10 @@ export type SubagentStatus =
 export type SubagentReport = {
   kind: "subagent-report";
   id: string;
-  status: Exclude<SubagentStatus, "Queued" | "Running">;
+  status: Exclude<
+    SubagentStatus,
+    "Queued" | "Running" | "Awaiting report" | "Interrupted"
+  >;
   text: string;
   durationMs: number | undefined;
   run: SubagentRun;
@@ -111,6 +127,12 @@ export type LiveSubagent = SubagentRun & {
   startedAt: number | undefined;
   lastProgressAt?: number | undefined;
   result?: string | undefined;
+  /** Canonical stack member selector when available (labels can repeat). */
+  repoAddress?: string | undefined;
+  callId?: string | undefined;
+  /** A terminal report or tool result reached the coordinator. */
+  reported?: boolean | undefined;
+  pullRequests?: { url: string; created: boolean }[] | undefined;
 };
 /** Marks where Pi compacted earlier context. */
 export type CompactionMarker = {
@@ -314,6 +336,11 @@ export function readMessage(
     ...(role === "assistant" &&
       message.stopReason === "toolUse" && { progress: true }),
   };
+}
+
+export function checkOutcome(result: unknown) {
+  const exit = record(record(result)?.details)?.exit_code;
+  return typeof exit === "number" ? { checkExit: exit } : {};
 }
 
 export function readToolOutput(result: unknown): string | undefined {

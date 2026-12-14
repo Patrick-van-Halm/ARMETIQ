@@ -1,0 +1,188 @@
+[
+  {
+    "name": "session_create",
+    "description": "Create a named ARMETIQ chat in this checkout without switching chats.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "session_list",
+    "description": "List ARMETIQ chats in this checkout, newest first. Use offset to page.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "includeArchived": {
+          "type": "boolean"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "session_rename",
+    "description": "Rename a chat in this checkout. Use current for this chat or an ID from session_list.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "settings_get",
+    "description": "Read saved non-secret ARMETIQ desktop preferences. Unset keys are omitted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "settings_patch",
+    "description": "Change the specified desktop preferences. Quiet times use HH:MM or empty.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "values": {
+          "type": "object",
+          "description": "Booleans: confirm-one-off-close, armetiq:auto-continue-after-limit, desktop:attention, desktop:finished, desktop:failure, desktop:names. desktop:scale: 85–150 in steps of 5. desktop:startup: fresh, continue or project. desktop:quiet-start and desktop:quiet-end: HH:MM or empty.",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "values"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "models_list",
+    "description": "List available ARMETIQ models and profile options. contextWindow is the full token window, contextLimit the saved cap, maxTokens the output limit. Speeds are in addition to default. Continue with nextOffset.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "provider": { "type": "string", "description": "Exact provider ID." },
+        "offset": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "agents_list",
+    "description": "List saved ARMETIQ agent profiles.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "agents_create",
+    "description": "Add an ARMETIQ agent profile with a connected model and optional delegation cases. Existing IDs cannot be replaced.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "orchestrator": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "effort": {
+              "type": "string"
+            },
+            "speed": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "provider",
+            "id",
+            "effort"
+          ],
+          "additionalProperties": false
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "effort": {
+                "type": "string"
+              },
+              "speed": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "description",
+              "provider",
+              "id",
+              "effort"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "orchestrator"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

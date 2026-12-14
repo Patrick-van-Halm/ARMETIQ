@@ -1,110 +1,220 @@
 import { invoke } from "@tauri-apps/api/core";
-import { AtSign, Save, Undo2, X } from "lucide-react";
-import { useEffect, useState } from "react";
-import { Button } from "@/components/ui/button";
-import { ExtendingText } from "@/components/ui/extending-text";
-import { HoverCard } from "@/components/ui/hover-card";
+import { type KeyboardEvent, useLayoutEffect, useRef, useState } from "react";
 import { InlineError } from "@/components/ui/inline-error";
-import { RevealLabel } from "@/components/ui/reveal-label";
-import { CodeEditor, type LineRange } from "./code-editor";
-import { useFileDraft } from "./file-draft";
+import type { TodoCapture } from "../../todos/todo-capture";
+import { CodeEditor, type EditorJump } from "./code-editor";
+import { EditorSearch, type EditorSearchMode } from "./editor-search";
+import { FileDiffView } from "./file-diff";
+import { toLf, useDirtyFilePaths, useFileDraft } from "./file-draft";
+import {
+  type LineRange,
+  lineOffsets,
+  readPosition,
+  writePosition,
+} from "./file-position";
+import { useFilePreview } from "./file-preview";
+import { FileTabs } from "./file-tabs";
+import { FileToolbar } from "./file-toolbar";
 import { MediaPreview } from "./media-preview";
-import { dropMention, mentionToken } from "./mention-drag";
-
-type Preview = {
-  text: string | null;
-  size: number;
-  truncated: boolean;
-  editable: boolean;
-  /** MIME type of an image, audio, video or PDF the webview can show. */
-  media?: string;
-};
-type Loaded = { path: string; preview?: Preview; error?: string };
+import type { WorkspaceFiles } from "./workspace-files";
 
 const kb = (bytes: number) => `${Math.ceil(bytes / 1024).toLocaleString()} KB`;
 
-type Lines = LineRange & { path: string };
-
-const linesLabel = ({ start, end }: Lines) =>
-  end > start ? `lines ${start}–${end}` : `line ${start}`;
-
-export function FileViewer({
-  workspaceRoot,
-  canMention,
-  readOnly,
-  path,
-  refresh,
-  onSaved,
-  onClose,
-}: {
+type ViewerProps = {
   workspaceRoot: string;
   canMention: boolean;
   readOnly: boolean;
   path: string;
   refresh: number;
   onSaved: () => void;
+  onCaptureTodo?: (capture: TodoCapture) => void;
   onClose: () => void;
-}) {
-  const [loaded, setLoaded] = useState<Loaded>();
-  const [attempt, setAttempt] = useState(0);
-  const [picked, setPicked] = useState<Lines>();
-  // biome-ignore lint/correctness/useExhaustiveDependencies: attempt and refresh trigger a reload.
-  useEffect(() => {
-    let current = true;
-    void invoke<Preview>("read_workspace_file", {
-      workspaceRoot,
-      path,
-    }).then(
-      (preview) => current && setLoaded({ path, preview }),
-      (error: unknown) => current && setLoaded({ path, error: String(error) }),
-    );
-    return () => {
-      current = false;
-    };
-  }, [workspaceRoot, path, attempt, refresh]);
-  const shown = loaded?.path === path ? loaded : undefined;
-  const preview = shown?.preview;
+  files: WorkspaceFiles;
+};
+
+export function FileViewer(props: ViewerProps) {
+  const dirty = useDirtyFilePaths(props.workspaceRoot);
+  return (
+    <section
+      aria-label={`File ${props.path}`}
+      className="@container flex min-h-0 min-w-0 flex-1 flex-col"
+    >
+      <FileTabs files={props.files} dirty={dirty} />
+      <FileDocument key={props.path} {...props} />
+    </section>
+  );
+}
+
+type Version = { name: string; text: string; kind: "disk" | "base" | "git" };
+type Comparison = "loading" | Version | { error: string };
+
+function FileDocument({
+  workspaceRoot,
+  canMention,
+  readOnly,
+  path,
+  refresh,
+  onSaved,
+  onCaptureTodo,
+  files,
+}: ViewerProps) {
+  const loaded = useFilePreview(workspaceRoot, path, refresh);
+  const preview = loaded.preview;
   const draft = useFileDraft({
     workspaceRoot,
     path,
     disk: preview?.text,
     onSaved: (text) => {
-      setLoaded((current) =>
-        current?.path === path && current.preview
-          ? { path, preview: { ...current.preview, text } }
-          : current,
-      );
+      loaded.saved(text);
       onSaved();
     },
   });
-  const editable = !readOnly && Boolean(preview?.editable);
-  const lineCount = draft.text?.split("\n").length ?? 0;
-  const selection =
-    picked?.path === path && picked.end <= lineCount ? picked : undefined;
-  const save = () => void draft.save();
+  const editable =
+    !readOnly &&
+    (Boolean(preview?.editable) || (draft.dirty && Boolean(loaded.error)));
+  const [position] = useState(() => readPosition(workspaceRoot, path));
+  const [picked, setPicked] = useState<LineRange | undefined>(
+    position.selection ?? undefined,
+  );
+  const [jump, setJump] = useState<EditorJump>();
+  const [targetVisit, setTargetVisit] = useState<number>();
+  const [find, setFind] = useState<EditorSearchMode>();
+  const [comparison, setComparison] = useState<Comparison>();
+  const [showCompare, setShowCompare] = useState(false);
+  const [scrollPosition, setScrollPosition] = useState(position);
+  const view = useRef<HTMLDivElement>(null);
+  const findTrigger = useRef<HTMLButtonElement>(null);
+  const [cursor, setCursor] = useState(position.from ?? 0);
 
-  let body = null;
-  if (shown?.error)
+  const setSelection = (range: LineRange | undefined) => {
+    setPicked(range);
+    writePosition(workspaceRoot, path, { selection: range ?? null });
+  };
+  if (
+    files.target &&
+    files.target.visit !== targetVisit &&
+    draft.text !== null
+  ) {
+    const offsets = lineOffsets(draft.text, files.target.location);
+    setTargetVisit(files.target.visit);
+    setShowCompare(false);
+    setPicked({
+      start: offsets.start,
+      end: offsets.end,
+      anchor: offsets.start,
+    });
+    setJump({ ...offsets, line: offsets.start });
+  }
+
+  useLayoutEffect(() => {
+    if (targetVisit === undefined || !jump) return;
+    writePosition(workspaceRoot, path, { from: jump.from, to: jump.to });
+  }, [targetVisit, jump, workspaceRoot, path]);
+
+  const selection =
+    picked && picked.end <= (draft.text?.split("\n").length ?? 0)
+      ? picked
+      : undefined;
+  const save = () => void draft.save();
+  const openFind = (mode: EditorSearchMode) => {
+    setShowCompare(false);
+    setFind(mode);
+  };
+  const closeFind = () => {
+    setFind(undefined);
+    findTrigger.current?.focus();
+  };
+  const editorKeys = (event: KeyboardEvent) => {
+    if (event.defaultPrevented) return;
+    const key = event.key.toLowerCase();
+    if (event.altKey && (key === "arrowleft" || key === "arrowright")) {
+      event.preventDefault();
+      event.stopPropagation();
+      files.step(key === "arrowleft" ? -1 : 1);
+    }
+    if (
+      (!event.ctrlKey && !event.metaKey) ||
+      event.altKey ||
+      draft.text === null
+    )
+      return;
+    if (key === "f" || key === "g" || (key === "h" && editable)) {
+      event.preventDefault();
+      event.stopPropagation();
+      openFind(key === "f" ? "find" : key === "g" ? "line" : "replace");
+    } else if (key === "s" && !event.shiftKey && draft.dirty) {
+      event.preventDefault();
+      event.stopPropagation();
+      save();
+    }
+  };
+
+  const compare = (disk = false) => {
+    if (view.current) {
+      setScrollPosition({
+        ...readPosition(workspaceRoot, path),
+        top: view.current.scrollTop,
+        left: view.current.scrollLeft,
+      });
+    }
+    setShowCompare(true);
+    setFind(undefined);
+    if (disk && preview?.text != null) {
+      setComparison({
+        name: "Disk now",
+        text: toLf(preview.text),
+        kind: "disk",
+      });
+    } else if (draft.base !== undefined && !disk) {
+      setComparison({
+        name: "Before your edits",
+        text: toLf(draft.base),
+        kind: "base",
+      });
+    } else if (!disk) {
+      setComparison("loading");
+      void invoke<string | null>("read_workspace_file_base", {
+        workspaceRoot,
+        path,
+      }).then(
+        (text) =>
+          setComparison({
+            name: text === null ? "New file" : "Git HEAD",
+            text: toLf(text ?? ""),
+            kind: "git",
+          }),
+        (error: unknown) => setComparison({ error: String(error) }),
+      );
+    }
+  };
+  const before =
+    comparison && comparison !== "loading" && "text" in comparison
+      ? comparison.kind === "disk" && preview?.text != null
+        ? { ...comparison, text: toLf(preview.text) }
+        : comparison
+      : undefined;
+
+  let body: React.ReactNode;
+  if (draft.text !== null && (!preview?.media || draft.dirty)) {
     body = (
-      <div className="p-3">
-        <InlineError
-          compact
-          message="Could not open this file."
-          detail={shown.error}
-          action={{
-            label: "Try again",
-            onClick: () => setAttempt((n) => n + 1),
-          }}
-        />
-      </div>
+      <CodeEditor
+        path={path}
+        text={draft.text}
+        selectable={canMention || Boolean(onCaptureTodo)}
+        selection={selection}
+        onSelect={setSelection}
+        onEdit={editable ? draft.edit : undefined}
+        onSave={save}
+        scroller={view}
+        position={scrollPosition}
+        jump={jump}
+        onPosition={(value) => {
+          if (value.from !== undefined) setCursor(value.from);
+          writePosition(workspaceRoot, path, value);
+        }}
+      />
     );
-  else if (!preview)
-    body = (
-      <p role="status" className="p-3 text-sm text-muted-foreground">
-        Opening file…
-      </p>
-    );
-  else if (preview.media)
+  } else if (preview?.media) {
     body = (
       <MediaPreview
         workspaceRoot={workspaceRoot}
@@ -113,135 +223,99 @@ export function FileViewer({
         refresh={refresh}
       />
     );
-  else if (draft.text === null)
+  } else if (preview) {
     body = (
       <p className="p-3 text-sm text-muted-foreground">
-        This file is binary ({kb(preview.size)}) and can't be shown as text.
+        This file is binary ({kb(preview.size)}) and can’t be shown as text.
       </p>
     );
-  else
+  } else if (!loaded.error) {
     body = (
-      <CodeEditor
-        path={path}
-        text={draft.text}
-        canMention={canMention}
-        selection={selection}
-        onSelect={(range) => setPicked(range && { path, ...range })}
-        onEdit={editable ? draft.edit : undefined}
-        onSave={save}
-      />
+      <p role="status" className="p-3 text-sm text-muted-foreground">
+        Opening file…
+      </p>
     );
+  }
 
   return (
+    // aislop-ignore-next-line jsx-a11y/no-noninteractive-element-interactions -- delegate editor shortcuts from focused controls without capturing chat input.
     <section
-      aria-label={`File ${path}`}
+      aria-label="File document"
       className="flex min-h-0 min-w-0 flex-1 flex-col"
+      onKeyDown={editorKeys}
     >
-      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border pr-1 pl-3">
-        <h3 className="min-w-0 font-mono text-xs">
-          <ExtendingText>{path}</ExtendingText>
-        </h3>
-        {draft.dirty && (
-          <span className="shrink-0 text-xs text-muted-foreground">
-            {draft.saving ? "Saving…" : "Unsaved"}
-          </span>
-        )}
-        <span className="flex-1" />
-        {canMention && selection && (
-          <HoverCard content="Clear line selection">
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setPicked(undefined)}
-            >
-              Clear
-            </Button>
-          </HoverCard>
-        )}
-        {canMention && (
-          <HoverCard
-            content={
-              selection
-                ? `Mention ${linesLabel(selection)} in the prompt`
-                : "Mention this file in the prompt. Click or drag over line numbers to mention lines."
+      <FileToolbar
+        path={path}
+        hasText={draft.text !== null}
+        editable={editable}
+        dirty={draft.dirty}
+        saving={draft.saving}
+        conflict={draft.conflict}
+        compareDisabled={Boolean(preview?.truncated)}
+        selection={selection}
+        canMention={canMention}
+        findTrigger={findTrigger}
+        onFind={openFind}
+        onCompare={() => compare()}
+        onClearSelection={() => setSelection(undefined)}
+        onCaptureTodo={onCaptureTodo}
+        onRevert={() => {
+          draft.revert();
+          setShowCompare(false);
+          loaded.reload();
+        }}
+        onSave={save}
+      />
+      {loaded.error && (
+        <div className="border-b border-border p-2">
+          <InlineError
+            compact
+            message={
+              draft.dirty
+                ? "Could not read the file on disk. Your edits are still here."
+                : "Could not open this file."
             }
-          >
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() =>
-                dropMention([mentionToken(path, false, selection)])
-              }
-            >
-              <AtSign aria-hidden="true" />
-              {selection
-                ? `Mention ${selection.end > selection.start ? `L${selection.start}–${selection.end}` : `L${selection.start}`}`
-                : "Mention"}
-            </Button>
-          </HoverCard>
-        )}
-        {draft.dirty && (
-          <>
-            <HoverCard content="Discard your changes and show the file on disk">
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={draft.saving}
-                onClick={() => {
-                  draft.revert();
-                  setAttempt((n) => n + 1);
-                }}
-              >
-                <Undo2 aria-hidden="true" />
-                Revert
-              </Button>
-            </HoverCard>
-            <HoverCard content="Save (Ctrl+S)">
-              <Button
-                size="sm"
-                aria-keyshortcuts="Control+S Meta+S"
-                disabled={draft.saving}
-                onClick={save}
-              >
-                <Save aria-hidden="true" />
-                Save
-              </Button>
-            </HoverCard>
-          </>
-        )}
-        <HoverCard
-          content={
-            draft.dirty
-              ? "Close file. Unsaved changes are kept until you reopen it."
-              : undefined
-          }
-          align="end"
+            detail={loaded.error}
+            action={{ label: "Try again", onClick: loaded.reload }}
+          />
+        </div>
+      )}
+      {!draft.recoverable && draft.dirty && (
+        <p
+          role="alert"
+          className="border-b border-border p-2 text-xs text-destructive"
         >
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="Close file"
-            onClick={onClose}
-            className="group/reveal relative hover:z-10 focus-visible:z-10"
-          >
-            {!draft.dirty && (
-              <RevealLabel className="pr-9">Close file</RevealLabel>
-            )}
-            <X aria-hidden="true" className="relative" />
-          </Button>
-        </HoverCard>
-      </div>
+          Could not back up this draft. Save the file before closing ARMETIQ.
+        </p>
+      )}
       {draft.conflict ? (
         <div className="border-b border-border p-2">
           <InlineError
             compact
-            message="This file changed on disk after you started editing."
-            detail="Save over it with your version, or Revert to load the version on disk."
-            action={{
-              label: "Overwrite",
-              disabled: draft.saving,
-              onClick: () => void draft.save(true),
-            }}
+            message="This file changed on disk. Your edits are intact."
+            detail={
+              before?.kind === "disk" && showCompare
+                ? "Review the comparison before overwriting. Revert to keep the disk version."
+                : "Compare your edits with the disk version before choosing what to keep."
+            }
+            action={
+              showCompare &&
+              before?.kind === "disk" &&
+              !loaded.error &&
+              preview?.text != null
+                ? {
+                    label: "Overwrite disk",
+                    disabled: draft.saving,
+                    onClick: () => {
+                      if (preview.text !== null) void draft.save(preview.text);
+                    },
+                  }
+                : {
+                    label: "Compare with disk",
+                    disabled: Boolean(loaded.error) || preview?.text == null,
+                    onClick: () => compare(true),
+                  }
+            }
           />
         </div>
       ) : (
@@ -262,11 +336,79 @@ export function FileViewer({
       )}
       {preview?.truncated && (
         <p className="border-b border-border px-3 py-1.5 text-xs text-muted-foreground">
-          Showing the first {kb(512 * 1024)} of {kb(preview.size)}.
-          {readOnly ? "" : " Files this large open read-only."}
+          Showing the first {kb(512 * 1024)} of {kb(preview.size)}. Files this
+          large open read-only.
         </p>
       )}
-      <div className="min-h-0 flex-1 overflow-auto">{body}</div>
+      {find && draft.text !== null && (
+        <EditorSearch
+          key={find}
+          mode={find}
+          text={draft.text}
+          cursor={cursor}
+          onEdit={editable ? draft.edit : undefined}
+          onClose={closeFind}
+          onJump={(next) => {
+            setJump(next);
+            setSelection({
+              anchor: next.line,
+              start: next.line,
+              end: next.line,
+            });
+          }}
+        />
+      )}
+      {showCompare && before && draft.text !== null ? (
+        <FileDiffView
+          before={before.text}
+          after={draft.text}
+          beforeLabel={before.name}
+          afterLabel={draft.dirty ? "Your edits" : "Working copy"}
+          onClose={() => {
+            setJump(undefined);
+            setShowCompare(false);
+          }}
+        />
+      ) : (
+        <>
+          {showCompare && comparison === "loading" && (
+            <p
+              className="border-b border-border p-2 text-xs text-muted-foreground"
+              role="status"
+            >
+              Loading comparison…
+            </p>
+          )}
+          {showCompare &&
+            comparison &&
+            typeof comparison !== "string" &&
+            "error" in comparison && (
+              <div className="border-b border-border p-2">
+                <InlineError
+                  compact
+                  message="Could not load comparison."
+                  detail={comparison.error}
+                  action={{
+                    label: "Dismiss",
+                    onClick: () => setShowCompare(false),
+                  }}
+                />
+              </div>
+            )}
+          <div
+            ref={view}
+            className="min-h-0 flex-1 overflow-auto"
+            onScroll={(event) => {
+              writePosition(workspaceRoot, path, {
+                top: event.currentTarget.scrollTop,
+                left: event.currentTarget.scrollLeft,
+              });
+            }}
+          >
+            {body}
+          </div>
+        </>
+      )}
     </section>
   );
 }

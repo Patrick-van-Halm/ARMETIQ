@@ -5,6 +5,8 @@ export const IMAGE_ONLY_PROMPT = "[Image shared as context]";
 
 export type ChatImage = {
   data: string;
+  /** Draft-only. Fold into prompt text before dispatch. */
+  caption?: string;
   mimeType: "image/png" | "image/jpeg";
 };
 

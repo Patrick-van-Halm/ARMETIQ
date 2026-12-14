@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { Archive, Copy, LoaderCircle } from "lucide-react";
+import { Archive, Copy, LoaderCircle, Pin } from "lucide-react";
 import { type KeyboardEventHandler, useEffect, useId, useRef } from "react";
 import { ExtendingText } from "@/components/ui/extending-text";
 import { HoverCard } from "@/components/ui/hover-card";
@@ -43,6 +43,9 @@ export function SessionRow({
   onClick,
   transcript,
   position,
+  actions,
+  pinned,
+  onRename,
 }: {
   active: boolean;
   label: string;
@@ -60,6 +63,9 @@ export function SessionRow({
   transcript?: { checkout: string; id: string } | undefined;
   /** Row index; when the active row moves, the list scrolls to keep it visible. */
   position?: number;
+  pinned?: boolean;
+  onRename?: (() => void) | undefined;
+  actions?: { label: string; onSelect: () => void; disabled?: boolean }[];
 }) {
   const gradientId = useId();
   const rowRef = useRef<HTMLButtonElement>(null);
@@ -102,6 +108,7 @@ export function SessionRow({
       onKeyDown={onKeyDown}
       aria-disabled={disabled || undefined}
       onClick={disabled ? undefined : onClick}
+      onDoubleClick={onRename}
       className={`relative flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-2.5 text-left text-sm transition-colors focus-visible:-outline-offset-2 aria-disabled:cursor-default ${
         active
           ? "bg-accent font-medium text-foreground before:absolute before:inset-y-1.5 before:-left-[0.4375rem] before:w-0.5 before:rounded-full before:bg-primary"
@@ -109,6 +116,7 @@ export function SessionRow({
       }`}
     >
       {archived && <Archive aria-hidden="true" className="size-4 shrink-0" />}
+      {pinned && <Pin aria-label="Pinned" className="size-3.5 shrink-0" />}
       <ExtendingText className="min-w-0 flex-1">{label}</ExtendingText>
       {date && Number.isFinite(date.getTime()) && (
         <HoverCard content={date.toLocaleString()} align="end">
@@ -157,19 +165,26 @@ export function SessionRow({
       ) : null}
     </button>
   );
-  if (!transcript) return row;
+  if (!transcript && !actions?.length) return row;
   // Right-click, Shift+F10, and the Menu key open the session actions.
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>{row}</ContextMenuTrigger>
       <ContextMenuContent className="w-52">
-        <ContextMenuItem
-          onSelect={() =>
-            void copyTranscriptPath(transcript.checkout, transcript.id)
-          }
-        >
-          <Copy aria-hidden="true" /> Copy transcript path
-        </ContextMenuItem>
+        {actions?.map(({ label, onSelect, disabled }) => (
+          <ContextMenuItem key={label} onSelect={onSelect} disabled={disabled}>
+            {label}
+          </ContextMenuItem>
+        ))}
+        {transcript && (
+          <ContextMenuItem
+            onSelect={() =>
+              void copyTranscriptPath(transcript.checkout, transcript.id)
+            }
+          >
+            <Copy aria-hidden="true" /> Copy transcript path
+          </ContextMenuItem>
+        )}
       </ContextMenuContent>
     </ContextMenu>
   );

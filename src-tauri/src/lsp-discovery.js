@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { opendir, realpath, stat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
-import { SymbolLookupError } from "./code-navigation.js";
+import { SymbolLookupError, workspacePathProblem } from "./code-navigation.js";
 import { inside, projectRoot } from "./lsp-roots.js";
 import { languageFor, selectServer, serverProfiles } from "./lsp-servers.js";
 import { unityDescription, unitySetupHint, unityVersionFile } from "./lsp-unity.js";
@@ -82,6 +82,7 @@ async function sample(scope, workspace, servers, signal) {
       signal?.throwIfAborted();
       if (++entries > maxEntries) return { files: [...groups.values()], partial: true };
       const path = join(dir, entry.name);
+      if (workspacePathProblem(path)) continue;
       // Unity's Library folder holds imported package caches, not project source.
       const unityCache = entry.name === "Library" && existsSync(join(dir, unityVersionFile));
       if (entry.isDirectory() && !entry.name.startsWith(".") && !skipped.has(entry.name.toLowerCase()) && !unityCache) pending.push(path);
@@ -117,6 +118,8 @@ export async function describeServers(cwd, path, servers, typescript, signal) {
     throw error;
   });
   if (!inside(workspace, scope)) throw new SymbolLookupError("Pass a file or folder inside the workspace.");
+  const problem = workspacePathProblem(scope);
+  if (problem) throw new SymbolLookupError(problem);
   const info = await stat(scope);
   if (!info.isFile() && !info.isDirectory()) throw new SymbolLookupError("Pass a regular workspace file or folder.");
   const single = info.isFile();

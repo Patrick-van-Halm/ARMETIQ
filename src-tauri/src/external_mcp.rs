@@ -31,12 +31,22 @@ impl Imports {
         target.insert(name.replace('-', "_"), (name, config));
     }
 
-    pub(crate) fn write_local(&self, config: &Path) -> Result<bool, String> {
+    pub(crate) fn write_local(mut self, app: &AppHandle, config: &Path) -> Result<bool, String> {
+        for (name, server) in crate::tool_settings::user_mcp_servers(app)? {
+            let key = name.replace('-', "_");
+            // Explicit global settings win over discovered servers with the same tool prefix.
+            self.workspace.remove(&key);
+            if server.get("enabled").and_then(Value::as_bool) == Some(false) {
+                self.user.remove(&key);
+            } else {
+                self.user.insert(key, (name, server));
+            }
+        }
         if self.user.is_empty() && self.workspace.is_empty() {
             return Ok(false);
         }
         let json =
-            serde_json::to_vec(self).map_err(|_| "Could not encode external MCP settings.")?;
+            serde_json::to_vec(&self).map_err(|_| "Could not encode external MCP settings.")?;
         fs::write(config, json)
             .map_err(|error| format!("Could not prepare external MCP settings: {error}"))?;
         Ok(true)
@@ -277,7 +287,7 @@ pub(crate) fn apply(
         cmd.env(crate::remote_server::MCP_SERVERS_ENV, config);
     } else {
         let config = scratch.join("external-mcp.json");
-        if !imports.write_local(&config)? {
+        if !imports.write_local(app, &config)? {
             return Ok(());
         }
         cmd.env("ARMETIQ_EXTERNAL_MCP", config);
@@ -295,37 +305,41 @@ pub(crate) fn write_extension(scratch: &Path) -> Result<(), String> {
     .map_err(|error| format!("Could not prepare external MCP extension: {error}"))
 }
 
-/// A remote engine doesn't read ARMETIQ's `mcp.json`, so it gets every server through the
-/// extension. ARMETIQ's servers run on this PC unless marked remote; imports from tools on this
+/// Resolve the same global servers and imports for the remote engine. ARMETIQ's servers
+/// run on this PC unless marked remote; imports from tools on this
 /// PC run here too, while a project's own servers run with the project on the remote machine.
 pub(crate) fn write_remote(app: &AppHandle, imports: Imports, config: &Path) -> Result<(), String> {
     use crate::remote_server::{MCP_RUNS_ON, RemoteMcp};
     let own = crate::tool_settings::user_mcp_servers(app)?;
-    let taken: std::collections::BTreeSet<_> =
-        own.iter().map(|(name, _)| name.replace('-', "_")).collect();
-    let servers: Vec<RemoteMcp> = own
-        .into_iter()
-        .map(|(name, config)| RemoteMcp {
-            local: config.get(MCP_RUNS_ON).and_then(Value::as_str) != Some("remote"),
-            name,
-            config,
-        })
-        .chain(
-            [(imports.user, true), (imports.workspace, false)]
-                .into_iter()
-                .flat_map(|(servers, local)| {
-                    servers
-                        .into_iter()
-                        .map(move |(key, (name, config))| (key, name, config, local))
-                })
-                .filter(|(key, ..)| !taken.contains(key))
-                .map(|(_, name, config, local)| RemoteMcp {
+    let mut servers = BTreeMap::new();
+    for (imports, local) in [(imports.user, true), (imports.workspace, false)] {
+        for (key, (name, config)) in imports {
+            servers.insert(
+                key,
+                RemoteMcp {
                     name,
                     config,
                     local,
-                }),
-        )
-        .collect();
+                },
+            );
+        }
+    }
+    for (name, config) in own {
+        let key = name.replace('-', "_");
+        if config.get("enabled").and_then(Value::as_bool) == Some(false) {
+            servers.remove(&key);
+            continue;
+        }
+        servers.insert(
+            key,
+            RemoteMcp {
+                local: config.get(MCP_RUNS_ON).and_then(Value::as_str) != Some("remote"),
+                name,
+                config,
+            },
+        );
+    }
+    let servers: Vec<_> = servers.into_values().collect();
     let json = serde_json::to_vec(&servers).map_err(|_| "Could not encode MCP settings.")?;
     fs::write(config, json).map_err(|error| format!("Could not prepare MCP settings: {error}"))
 }

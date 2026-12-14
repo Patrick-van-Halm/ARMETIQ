@@ -88,12 +88,15 @@ fn join(base: &str, rest: &Path) -> String {
 
 /// Uploadable files under `root` (or `root` itself), excluding links and local telemetry.
 /// Returns `None` when the root is missing or the uploadable files are too large.
-fn walk(root: &Path, limit: u64) -> Option<(Vec<Entry>, u64)> {
+fn walk(root: &Path, limit: u64, session: bool) -> Option<(Vec<Entry>, u64)> {
     let mut entries = Vec::new();
     let mut fingerprint = DefaultHasher::new();
     let mut total = 0;
     let mut pending = vec![(root.to_path_buf(), String::new())];
     while let Some((path, relative)) = pending.pop() {
+        if session && crate::session_recovery::desktop_only(&path) {
+            continue;
+        }
         let metadata = fs::symlink_metadata(&path).ok()?;
         if metadata.file_type().is_symlink() || crate::installer::is_reparse_point(&metadata) {
             continue;
@@ -192,7 +195,7 @@ impl<'a> Relay<'a> {
             .file_name()
             .map_or("file".into(), |name| name.to_string_lossy().into_owned());
         let fresh = || format!("u{}/{name}", uuid::Uuid::new_v4().simple());
-        let found = walk(root, MAX_UPLOAD);
+        let found = walk(root, MAX_UPLOAD, false);
         let mut uploads = self
             .uploads
             .0
@@ -229,12 +232,12 @@ impl<'a> Relay<'a> {
     /// Copies the temporary folder and the session folder. Call after mapping every value.
     pub(super) fn finish(&self) -> Result<(), String> {
         let (scratch, relative) = &self.scratch;
-        let (entries, _) = walk(scratch, MAX_UPLOAD)
+        let (entries, _) = walk(scratch, MAX_UPLOAD, false)
             .ok_or("ARMETIQ's session files are missing or too large to copy.")?;
         self.send("files", relative, &entries)?;
         if let Some((dir, relative)) = &self.session {
             check_mirror(dir)?;
-            let (entries, _) = walk(dir, MAX_SESSION)
+            let (entries, _) = walk(dir, MAX_SESSION, true)
                 .ok_or("Could not read the conversation, or it is too large to copy.")?;
             let stage = format!("{relative}.upload-{}", uuid::Uuid::new_v4().simple());
             // Each put is acknowledged only after the server writes the bytes.
@@ -320,7 +323,9 @@ impl Drop for SessionWatch {
 
 /// Sends a session file that ARMETIQ changed on Windows to the engine using that session.
 pub fn sync_session_file(path: &Path) -> Result<(), String> {
-    if crate::session_telemetry::is_telemetry_file(path) {
+    if crate::session_telemetry::is_telemetry_file(path)
+        || crate::session_recovery::desktop_only(path)
+    {
         return Ok(());
     }
     let target = LIVE.lock().ok().and_then(|live| {
@@ -357,7 +362,9 @@ mod tests {
             b"local only",
         )
         .unwrap();
-        let (files, _) = walk(dir.path(), 4).unwrap();
+        fs::write(dir.path().join("composer.json"), b"unsent prompt").unwrap();
+        fs::write(dir.path().join("composer.draft-123"), b"pending save").unwrap();
+        let (files, _) = walk(dir.path(), 4, true).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].relative, "history.jsonl");
     }

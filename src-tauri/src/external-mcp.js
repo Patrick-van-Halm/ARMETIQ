@@ -9,7 +9,7 @@ export default function (pi) {
     const { user, workspace } = JSON.parse(inline || readFileSync(file, "utf8"));
     // ARMETIQ already checks approval for each entry, independently of Pi project trust.
     for (const [name, config] of Object.values({ ...user, ...workspace })) {
-      if (!config) continue;
+      if (!config || name.toLowerCase() === "armetiq") continue;
       try {
         pi.registerMcpServer(name, config);
       } catch {

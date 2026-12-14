@@ -9,8 +9,10 @@ use std::{
 
 mod askpass;
 mod credentials;
+pub(crate) mod host_key;
 mod key_copy;
 mod password;
+pub(crate) mod requests;
 
 pub(crate) use askpass::answer as answer_askpass;
 
@@ -47,8 +49,6 @@ pub enum Remote {
         #[serde(default)]
         stored_password: bool,
         remember_password: Option<bool>,
-        #[serde(default)]
-        trust_new_host: bool,
     },
 }
 
@@ -94,6 +94,8 @@ pub(crate) fn wsl_command(distro: &str) -> Result<Command, String> {
 }
 
 pub(crate) fn command_output(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    use crate::remote_server::connecting::check_cancelled;
+    check_cancelled()?;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -111,6 +113,11 @@ pub(crate) fn command_output(mut command: Command, timeout: Duration) -> Result<
     let stderr = capture(child.stderr.take().expect("stderr is piped"));
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if let Err(error) = check_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         match child.try_wait() {
             Ok(Some(status)) if stdout.is_finished() && stderr.is_finished() => break status,
             Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
@@ -159,7 +166,23 @@ pub(crate) fn posix_exit_status(code: u8) -> ExitStatus {
 fn output(command: Command, failure: &str) -> Result<Vec<u8>, String> {
     let result = command_output(command, Duration::from_secs(12))?;
     if !result.status.success() {
-        return Err(failure.into());
+        let detail = String::from_utf8_lossy(&result.stderr).to_ascii_lowercase();
+        let hint = if detail.contains("host key verification failed")
+            || detail.contains("remote host identification has changed")
+        {
+            "The SSH host key could not be verified. Confirm the fingerprint with your server administrator before changing known hosts."
+        } else if detail.contains("could not resolve hostname") {
+            "SSH could not resolve the host name. Check the address and your network."
+        } else if detail.contains("connection refused") {
+            "The remote machine refused the connection. Check the SSH port and service."
+        } else if detail.contains("permission denied (") {
+            "SSH sign-in was denied. Check the account and its authorized key."
+        } else if detail.contains("connection timed out") {
+            "SSH could not reach the host before the connection timed out."
+        } else {
+            failure
+        };
+        return Err(hint.into());
     }
     Ok(result.stdout)
 }
@@ -174,9 +197,15 @@ pub async fn browse_remote_folders(
     app: tauri::AppHandle,
     target: Remote,
     path: String,
+    request_id: Option<String>,
 ) -> Result<Folders, String> {
     let trust_dir = crate::app_data(&app)?.join("ssh");
-    crate::run_blocking(move || list(target, path, "", &trust_dir)).await
+    let request = requests::Request::start(request_id)?;
+    crate::run_blocking(move || match request {
+        Some(request) => request.run(|| list(target, path, "", &trust_dir)),
+        None => list(target, path, "", &trust_dir),
+    })
+    .await
 }
 
 #[tauri::command]
@@ -261,10 +290,9 @@ fn list(remote: Remote, path: String, name: &str, trust_dir: &Path) -> Result<Fo
             password,
             stored_password,
             remember_password,
-            trust_new_host,
         } => {
             validate_ssh(&host, port, &user)?;
-            let trust = trust::Trust::open(trust_dir, trust_new_host)?;
+            let trust = trust::Trust::open(trust_dir, false)?;
             let remote_command = format!(
                 "sh -c {} armetiq {} {}",
                 quote(LIST),
@@ -295,6 +323,7 @@ fn list(remote: Remote, path: String, name: &str, trust_dir: &Path) -> Result<Fo
                     },
                 )?)?;
                 if let Some(remember) = remember_password {
+                    crate::remote_server::connecting::check_cancelled()?;
                     credentials::update(&account, remember.then_some(password.as_str()))?;
                 }
                 return Ok(folders);
@@ -307,7 +336,6 @@ fn list(remote: Remote, path: String, name: &str, trust_dir: &Path) -> Result<Fo
                 SignIn::Key(key.as_deref()),
                 &remote_command,
                 &trust,
-                trust_new_host,
             )?;
             return parse_folders(output(
                 command,
@@ -360,7 +388,6 @@ fn ssh_command(
     sign_in: SignIn<'_>,
     remote_command: &str,
     trust: &trust::Trust,
-    trust_new_host: bool,
 ) -> Result<Command, String> {
     let password = matches!(sign_in, SignIn::SavedPassword);
     let mut command = program(if cfg!(windows) {
@@ -382,11 +409,7 @@ fn ssh_command(
             "BatchMode=yes"
         },
         "-o",
-        if trust_new_host {
-            "StrictHostKeyChecking=accept-new"
-        } else {
-            "StrictHostKeyChecking=yes"
-        },
+        "StrictHostKeyChecking=yes",
         "-o",
         &trust.openssh_option()?,
         "-o",
@@ -447,7 +470,7 @@ pub(crate) fn ssh_stream(
     };
     let trust = trust::Trust::open(trust_dir, false)?;
     let lock = trust.lock()?;
-    let command = ssh_command(host, port, user, sign_in, remote_command, &trust, false)?;
+    let command = ssh_command(host, port, user, sign_in, remote_command, &trust)?;
     Ok((command, lock))
 }
 
@@ -476,15 +499,7 @@ pub(crate) fn run_ssh(
         return password::run(host, port, user, &password, remote_command, trust, timeout);
     }
     let _lock = trust.lock()?;
-    let command = ssh_command(
-        host,
-        port,
-        user,
-        SignIn::Key(key),
-        remote_command,
-        &trust,
-        false,
-    )?;
+    let command = ssh_command(host, port, user, SignIn::Key(key), remote_command, &trust)?;
     command_output(command, timeout)
 }
 

@@ -1,4 +1,4 @@
-import { Folder, Layers, Star, X } from "lucide-react";
+import { Folder, Layers, Pencil, Star, X } from "lucide-react";
 import { useState } from "react";
 import {
   CommandGroup,
@@ -7,44 +7,67 @@ import {
 } from "@/components/ui/command";
 import { ExtendingText } from "@/components/ui/extending-text";
 import { HoverCard } from "@/components/ui/hover-card";
-import { RevealLabel } from "@/components/ui/reveal-label";
-import { remoteFolder } from "@/display-path";
+import { displayPath, folderName, remoteFolder } from "@/display-path";
 import { RemoteFolderIcon } from "./remote/remote-folder-icon";
 import type { Stack } from "./stack/stack-members";
-import { displayPath, folderName } from "./workspace-sidebar";
+import type { stackHistory } from "./stack-favorites";
 
-export type FolderRow = { folder: string; favorite: boolean; stack?: Stack };
+type FolderRow = {
+  folder: string;
+  favorite: boolean;
+  recent: boolean;
+  accessed: number | undefined;
+  stack?: Stack;
+};
 export const stackRowPrefix = "stack:";
 
 export function folderRows(
   recents: string[],
   favorites: string[],
+  accessTimes: Record<string, number>,
   query: string,
-  stacks: Stack[] = [],
+  stacks: Stack[],
+  history: ReturnType<typeof stackHistory>,
 ): FolderRow[] {
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   const matches = (text: string) => {
     const value = text.toLowerCase();
     return terms.every((term) => value.includes(term));
   };
+  const folders = [...new Set([...favorites, ...recents])]
+    .filter((folder) => matches(displayPath(folder)))
+    .map((folder) => ({
+      folder,
+      favorite: favorites.includes(folder),
+      recent: recents.includes(folder),
+      accessed: accessTimes[folder],
+    }));
+  const saved = stacks
+    .filter((stack) =>
+      matches(
+        [stack.name, ...stack.members.map(({ path }) => path)].join("\n"),
+      ),
+    )
+    .map((stack) => ({
+      folder: `${stackRowPrefix}${stack.id}`,
+      favorite: history.favorites.includes(stack.id),
+      recent: (history.openedAt[stack.id] ?? 0) > 0,
+      accessed: history.openedAt[stack.id] || undefined,
+      stack,
+    }))
+    .filter(
+      ({ stack, favorite }) =>
+        favorite || terms.length > 0 || history.openedAt[stack.id] !== 0,
+    );
+  // Match visual group order so keyboard selection and removal use the same order.
   return [
-    ...stacks
-      .filter((stack) =>
-        matches(
-          [stack.name, ...stack.members.map(({ path }) => path)].join("\n"),
-        ),
-      )
-      .map((stack) => ({
-        folder: `${stackRowPrefix}${stack.id}`,
-        favorite: false,
-        stack,
-      })),
-    ...[
-      ...favorites.map((folder) => ({ folder, favorite: true })),
-      ...recents
-        .filter((folder) => !favorites.includes(folder))
-        .map((folder) => ({ folder, favorite: false })),
-    ].filter(({ folder }) => matches(displayPath(folder))),
+    ...folders.filter((row) => row.favorite),
+    ...saved.filter((row) => row.favorite),
+    ...saved
+      .filter((row) => !row.favorite && row.recent)
+      .sort((a, b) => (b.accessed ?? 0) - (a.accessed ?? 0)),
+    ...folders.filter((row) => !row.favorite),
+    ...saved.filter((row) => !row.favorite && !row.recent),
   ];
 }
 
@@ -75,26 +98,26 @@ export function WorkspaceMenuList({
   rows,
   activeFolder,
   currentPath,
-  accessTimes,
   busy,
   onActivate,
   onOpen,
   onToggleFavorite,
   onRemove,
+  onRename,
 }: {
   rows: FolderRow[];
   activeFolder: string | null;
   currentPath: string | null;
-  accessTimes: Record<string, number>;
   busy: boolean;
   onActivate: (folder: string) => void;
   onOpen: (folder: string) => void;
   onToggleFavorite: (folder: string) => void;
   onRemove: (folder: string) => void;
+  onRename: (stack: Stack) => void;
 }) {
   // Relative ages are measured from when the menu opened.
   const [now] = useState(Date.now);
-  const row = ({ folder, favorite, stack }: FolderRow) => {
+  const row = ({ folder, favorite, recent, accessed, stack }: FolderRow) => {
     const path = stack
       ? stack.members.map((member) => folderName(member.path)).join(", ")
       : displayPath(folder);
@@ -104,7 +127,41 @@ export function WorkspaceMenuList({
       `${remote.kind === "ssh" ? "SSH" : "WSL"} · ${remote.connection}`;
     const current = folder === currentPath;
     const active = folder === activeFolder;
-    const accessed = accessTimes[folder];
+    const rowAction = (
+      label: string,
+      shortcut: string,
+      Icon: typeof Pencil,
+      invoke: () => void,
+    ) => (
+      <HoverCard
+        content={
+          <>
+            {label}{" "}
+            <span className="font-normal text-muted-foreground">
+              {shortcut}
+            </span>
+          </>
+        }
+        align="end"
+      >
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-hidden="true"
+          aria-label={label}
+          disabled={busy}
+          className={` relative pointer-events-auto flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-background/60 hover:text-foreground ${active ? "opacity-100" : "opacity-0"}`}
+          onPointerDown={(event) => event.preventDefault()}
+          onPointerMove={() => onActivate(folder)}
+          onClick={(event) => {
+            event.stopPropagation();
+            invoke();
+          }}
+        >
+          <Icon aria-hidden="true" className="size-4" />
+        </button>
+      </HoverCard>
+    );
     const starLabel = `${favorite ? "Remove from" : "Add to"} favorites`;
     return (
       <CommandItem
@@ -112,6 +169,7 @@ export function WorkspaceMenuList({
         value={folder}
         disabled={busy}
         aria-current={current ? "true" : undefined}
+        aria-keyshortcuts={`Control+D${recent && !favorite ? " Shift+Delete" : ""}${stack ? " F2" : ""}`}
         className="gap-2.5 py-1.5 pr-1"
         onSelect={() => onOpen(folder)}
       >
@@ -164,14 +222,26 @@ export function WorkspaceMenuList({
             </HoverCard>
           )
         )}
+        {stack &&
+          // Keyboard users rename the active stack with F2.
+          rowAction("Rename stack", "F2", Pencil, () => onRename(stack))}
         {/* Keyboard users toggle this with Ctrl+D on the active row. */}
-        {!stack && (
+        <HoverCard
+          content={
+            <>
+              {starLabel}{" "}
+              <span className="font-normal text-muted-foreground">Ctrl+D</span>
+            </>
+          }
+          align="end"
+        >
           <button
             type="button"
             tabIndex={-1}
             aria-hidden="true"
             aria-label={starLabel}
-            className={`group/reveal relative hover:z-10 focus-visible:z-10 pointer-events-auto flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-opacity hover:bg-background/60 ${favorite || active ? "opacity-100" : "opacity-0"} ${favorite ? "text-warning" : "text-muted-foreground hover:text-foreground"}`}
+            disabled={busy}
+            className={` relative pointer-events-auto flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-opacity hover:bg-background/60 ${favorite || active ? "opacity-100" : "opacity-0"} ${favorite ? "text-warning" : "text-muted-foreground hover:text-foreground"}`}
             onPointerDown={(event) => event.preventDefault()}
             onPointerMove={() => onActivate(folder)}
             onClick={(event) => {
@@ -179,63 +249,50 @@ export function WorkspaceMenuList({
               onToggleFavorite(folder);
             }}
           >
-            <RevealLabel className="pr-9">
-              {starLabel}{" "}
-              <span className="font-normal text-muted-foreground">Ctrl+D</span>
-            </RevealLabel>
             <Star
               aria-hidden="true"
               className={`relative size-4 ${favorite ? "fill-current" : ""}`}
             />
           </button>
-        )}
+        </HoverCard>
         {/* Keyboard users remove the active row with Shift+Delete. */}
-        {!stack && !favorite && (
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-hidden="true"
-            aria-label="Remove from recents"
-            disabled={busy}
-            className={`group/reveal relative hover:z-10 focus-visible:z-10 pointer-events-auto flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-background/60 hover:text-foreground ${active ? "opacity-100" : "opacity-0"}`}
-            onPointerDown={(event) => event.preventDefault()}
-            onPointerMove={() => onActivate(folder)}
-            onClick={(event) => {
-              event.stopPropagation();
-              onRemove(folder);
-            }}
-          >
-            <RevealLabel className="pr-9">
-              Remove from recents{" "}
-              <span className="font-normal text-muted-foreground">
-                Shift+Delete
-              </span>
-            </RevealLabel>
-            <X aria-hidden="true" className="relative size-4" />
-          </button>
-        )}
+        {recent &&
+          !favorite &&
+          rowAction("Remove from recents", "Shift+Delete", X, () =>
+            onRemove(folder),
+          )}
       </CommandItem>
     );
   };
 
-  const stacks = rows.filter((item) => item.stack);
   const favorites = rows.filter((item) => item.favorite);
+  const recentStacks = rows.filter(
+    (item) => item.stack && item.recent && !item.favorite,
+  );
   const recents = rows.filter((item) => !item.stack && !item.favorite);
+  const savedStacks = rows.filter(
+    (item) => item.stack && !item.recent && !item.favorite,
+  );
   return (
     <CommandList className="max-h-none min-h-0 flex-1 px-0.5 pb-1">
-      {stacks.length > 0 && (
-        <CommandGroup heading="Stacks" className={headingClass}>
-          {stacks.map(row)}
-        </CommandGroup>
-      )}
       {favorites.length > 0 && (
         <CommandGroup heading="Favorites" className={headingClass}>
           {favorites.map(row)}
         </CommandGroup>
       )}
+      {recentStacks.length > 0 && (
+        <CommandGroup heading="Recent stacks" className={headingClass}>
+          {recentStacks.map(row)}
+        </CommandGroup>
+      )}
       {recents.length > 0 && (
         <CommandGroup heading="Recent folders" className={headingClass}>
           {recents.map(row)}
+        </CommandGroup>
+      )}
+      {savedStacks.length > 0 && (
+        <CommandGroup heading="Saved stacks" className={headingClass}>
+          {savedStacks.map(row)}
         </CommandGroup>
       )}
     </CommandList>

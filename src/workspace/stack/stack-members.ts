@@ -1,3 +1,5 @@
+import type { Workspace } from "../../engine/pi-events";
+import { desktopPreferences } from "../../settings/desktop-preferences";
 import { connectionId, connections } from "../remote/ssh-connections";
 
 export type StackMember = {
@@ -17,6 +19,27 @@ export type StackMember = {
 
 export type Stack = { id: string; name: string; members: StackMember[] };
 export type Target = StackMember["target"];
+
+export function lastStackMember(workspace: Workspace | null | undefined) {
+  if (!workspace?.stackName) return null;
+  const label = desktopPreferences.read(
+    `armetiq:stack-member:${workspace.mainRoot}`,
+  );
+  return workspace.stackMembers?.some((member) => member.label === label)
+    ? label
+    : null;
+}
+
+export function rememberStackMember(
+  workspace: Workspace | null | undefined,
+  member: string | null,
+) {
+  if (!workspace?.stackName) return;
+  desktopPreferences.write(
+    `armetiq:stack-member:${workspace.mainRoot}`,
+    member ?? "",
+  );
+}
 
 export function sshOptions() {
   return connections().flatMap((entry) => {

@@ -1,5 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import { type RefObject, useCallback, useLayoutEffect, useRef } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   firstLoopStep,
   type LoopPlan,
@@ -32,6 +38,13 @@ const recallId = () => `armetiq-recall-${crypto.randomUUID()}`;
 const imageModelError =
   "Choose a model that supports images or remove the screenshot.";
 
+import { clearRecovery, trackRecovery } from "../desktop/activity";
+import {
+  flushComposer,
+  rememberedSessions,
+  saveComposer,
+} from "./composer-recovery";
+
 export function useSessionViews(
   current: RefObject<Model>,
   update: (reduce: (state: Model) => Model) => void,
@@ -40,7 +53,8 @@ export function useSessionViews(
   const background = useRef(new Map<string, SessionView>());
   const viewing = useRef(false);
   const listRequest = useRef(0);
-  const lastSessions = useRef(new Map<string, [string, string]>());
+  const [savedSessions] = useState(rememberedSessions);
+  const lastSessions = useRef(savedSessions);
   const checkoutLists = useRef(new Map<string, CheckoutSessions[]>());
   /** Workspace each stashed process belongs to, keyed by process ID. */
   const sessionWorkspaces = useRef(new Map<string, Workspace>());
@@ -114,6 +128,11 @@ export function useSessionViews(
         const previous = background.current.get(processId);
         if (!previous) return;
         const view = reduce(previous);
+        const workspace = sessionWorkspaces.current.get(processId);
+        if (workspace) {
+          saveComposer(previous, view);
+          trackRecovery(workspace, previous, view);
+        }
         background.current.set(processId, view);
         if (
           previous.lastUserMessageAt !== view.lastUserMessageAt ||
@@ -208,6 +227,7 @@ export function useSessionViews(
           message,
           images,
           validation: validation ? (loop.retry ? "retry" : "check") : null,
+          allowDayMention: source === "draft",
         });
         return true;
       } catch (error) {
@@ -473,7 +493,9 @@ export function useSessionViews(
     try {
       for (const sessionId of sessionIds) {
         const view = getSessionView(sessionId);
+        await flushComposer(sessionId);
         await invoke("change_session_history", { checkout, sessionId, action });
+        if (action === "delete") clearRecovery(sessionId);
         changed++;
         if (action !== "restore") {
           if (

@@ -246,6 +246,35 @@ fn scan_ssh(discovery: &mut Discovery, label: &str, root: &Path) {
     }
 }
 
+pub(crate) const PROJECT_SKILL_DIRS: [(&str, &str); 2] =
+    [(".pi/skills", "Pi"), (".agents/skills", "Agent Skills")];
+
+pub(crate) fn skill_files(root: &Path, dir: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let directory = root.join(dir);
+    if dir == ".pi/skills"
+        && contained(root, &directory)
+        && let Ok(entries) = fs::read_dir(&directory)
+    {
+        files.extend(
+            entries
+                .flatten()
+                .take(256)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension().is_some_and(|ext| ext == "md")
+                        && path.file_name().is_some_and(|name| {
+                            name != "SKILL.md" && !name.to_string_lossy().starts_with('.')
+                        })
+                        && contained(root, path)
+                        && path.is_file()
+                }),
+        );
+    }
+    workspace_skills(root, &directory, 0, &mut BTreeSet::new(), &mut files);
+    files
+}
+
 fn scan_workspaces(
     discovery: &mut Discovery,
     workspaces: Vec<(String, Option<PathBuf>)>,
@@ -282,29 +311,7 @@ fn scan_workspaces(
                 (".codex/skills", "Codex"),
                 (".zed/skills", "Zed"),
             ] {
-                let mut files = Vec::new();
-                let directory = root.join(dir);
-                if dir == ".pi/skills"
-                    && contained(&root, &directory)
-                    && let Ok(entries) = fs::read_dir(&directory)
-                {
-                    files.extend(
-                        entries
-                            .flatten()
-                            .take(256)
-                            .map(|entry| entry.path())
-                            .filter(|path| {
-                                path.extension().is_some_and(|ext| ext == "md")
-                                    && path.file_name().is_some_and(|name| {
-                                        name != "SKILL.md"
-                                            && !name.to_string_lossy().starts_with('.')
-                                    })
-                                    && contained(&root, path)
-                                    && path.is_file()
-                            }),
-                    );
-                }
-                workspace_skills(&root, &directory, 0, &mut BTreeSet::new(), &mut files);
+                let files = skill_files(&root, dir);
                 discovery
                     .entries
                     .extend(files.into_iter().map(|file| Entry {
@@ -439,6 +446,7 @@ pub async fn discover_resources(
     app: AppHandle,
     host: State<'_, crate::Host>,
     skills: bool,
+    include_remote: Option<bool>,
 ) -> Result<Discovery, String> {
     let workspace = host.lock()?.workspace.clone();
     crate::run_blocking(move || {
@@ -447,11 +455,46 @@ pub async fn discover_resources(
         } else {
             Discovery::mcp(&app, workspace.is_some())
         };
+        if let Some(workspace) = workspace
+            .as_ref()
+            .filter(|w| skills && w.stack_name.is_some())
+        {
+            let trust = crate::external_mcp::trust_dir(&app)?;
+            let members = crate::stack::worker_skill_repos(
+                &workspace.main_root,
+                &crate::stack::manifest(workspace),
+            )?;
+            for (scope, member) in members {
+                if !include_remote.unwrap_or(false) && crate::stack::remote_member(&member) {
+                    discovery.notes.push(format!(
+                        "{}: choose Scan to check this remote repository.",
+                        scope.label
+                    ));
+                    continue;
+                }
+                match crate::stack::project_skill_paths(&member, &trust) {
+                    Ok(paths) => {
+                        discovery
+                            .entries
+                            .extend(paths.into_iter().map(|(path, source)| Entry {
+                                name: crate::tool_settings::name(&path),
+                                source,
+                                path,
+                                workspace: Some(scope.label.clone()),
+                                repo: None,
+                                approval: None,
+                            }));
+                    }
+                    Err(error) => discovery.notes.push(format!("{}: {error}", scope.label)),
+                }
+            }
+            discovery.entries.sort_by(|a, b| {
+                (&a.workspace, &a.name, &a.path).cmp(&(&b.workspace, &b.name, &b.path))
+            });
+            return Ok(discovery);
+        }
         let mut repos = std::collections::BTreeMap::new();
         let workspaces = match workspace {
-            Some(workspace) if workspace.stack_name.is_some() && skills => {
-                crate::stack::discovery_workspaces(&workspace)?
-            }
             // Scan the same folders stack workers load MCP settings from, so approvals match.
             Some(workspace) if workspace.stack_name.is_some() => {
                 crate::stack::mcp_members(&workspace, &crate::external_mcp::trust_dir(&app)?)?

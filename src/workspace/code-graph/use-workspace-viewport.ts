@@ -1,10 +1,19 @@
 import { type OnMove, useReactFlow, type Viewport } from "@xyflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CodeNode } from "./code-graph-model";
+import { COLUMN_WIDTH, ROW_HEIGHT } from "./graph-paths";
+import type { CameraLocation } from "./graph-view-state";
+
+export const OVERVIEW_MIN_FIT = 0.8;
+export const OVERVIEW_MAX_FIT = 0.95;
 
 const FOCUS_ZOOM = 1.12;
 const OVERVIEW_ZOOM = 0.88;
 const ITEM_ZOOM = 1; // Between both thresholds, so the level stays put.
+// The project card plus an edge chip on each side, in flow units.
+const PROJECT_ROW_WIDTH = 380;
+// Narrow panes zoom out to fit that row, but stay above OVERVIEW_ZOOM.
+const NARROW_FOCUS_ZOOM = 0.9;
 const FADE_MS = 150; // Matches the frame's duration-150.
 const ZOOM_IN_MS = 240;
 
@@ -37,8 +46,8 @@ const reduceMotion = () =>
   window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 const center = (node: CodeNode) => ({
-  x: node.column * 216 + 80,
-  y: node.row * 84 + 30,
+  x: node.column * COLUMN_WIDTH + 80,
+  y: node.row * ROW_HEIGHT + 30,
 });
 
 function findProject(projects: CodeNode[], point: { x: number; y: number }) {
@@ -55,30 +64,42 @@ function findProject(projects: CodeNode[], point: { x: number; y: number }) {
   return nearest;
 }
 
-function overviewCenter(nodes: CodeNode[], width: number, height: number) {
+function overviewCenter(
+  nodes: CodeNode[],
+  width: number,
+  height: number,
+  fitAll = false,
+) {
   if (!nodes.length) return undefined;
   let left = Infinity;
   let right = -Infinity;
   let top = Infinity;
   let bottom = -Infinity;
   for (const node of nodes) {
-    left = Math.min(left, node.column * 216);
-    right = Math.max(right, node.column * 216 + 160);
-    top = Math.min(top, node.row * 84);
-    bottom = Math.max(bottom, node.row * 84 + 64);
+    left = Math.min(left, node.column * COLUMN_WIDTH);
+    right = Math.max(right, node.column * COLUMN_WIDTH + 160);
+    top = Math.min(top, node.row * ROW_HEIGHT);
+    bottom = Math.max(bottom, node.row * ROW_HEIGHT + 64);
   }
-  return {
-    x: (left + right) / 2,
-    y: (top + bottom) / 2,
-    zoom: Math.max(
-      0.025,
-      Math.min(
-        0.82,
-        (width - 72) / (right - left),
-        (height - 72) / (bottom - top),
-      ),
+  const zoom = Math.max(
+    fitAll ? 0.025 : OVERVIEW_MIN_FIT,
+    Math.min(
+      fitAll ? 1.2 : OVERVIEW_MAX_FIT,
+      (width - 72) / (right - left),
+      (height - 72) / (bottom - top),
     ),
+  );
+  // Large graphs start at the upper left rather than shrinking labels or hiding the first column.
+  return {
+    x: Math.min((left + right) / 2, left + Math.max(0, width / 2 - 40) / zoom),
+    y: Math.min((top + bottom) / 2, top + Math.max(0, height / 2 - 24) / zoom),
+    zoom,
   };
+}
+
+// Leave space for files without pushing the project card above a short canvas.
+function projectOffset(height: number, zoom: number) {
+  return Math.max(0, Math.min(height / (4 * zoom), height / (2 * zoom) - 36));
 }
 
 function useCanvasSize() {
@@ -101,8 +122,10 @@ function useResizeCamera(
   width: number,
   height: number,
   nodes: CodeNode[],
-  fitted: { current: boolean },
+  fittedRef: { current: boolean },
   moveCamera: (x: number, y: number, zoom: number) => void,
+  focus: string,
+  transition: { current: symbol | null },
 ) {
   const { getViewport } = useReactFlow();
   const lastSize = useRef({ width, height });
@@ -110,58 +133,83 @@ function useResizeCamera(
     const previous = lastSize.current;
     lastSize.current = { width, height };
     if (
-      !previous.width ||
+      transition.current ||
       (width === previous.width && height === previous.height)
     )
       return;
-    if (!fitted.current) {
+    if (!fittedRef.current) {
+      if (!previous.width || !previous.height) return;
       const { x, y, zoom } = getViewport();
+      const delta = focus
+        ? projectOffset(height, zoom) - projectOffset(previous.height, zoom)
+        : 0;
       moveCamera(
         (previous.width / 2 - x) / zoom,
-        (previous.height / 2 - y) / zoom,
+        (previous.height / 2 - y) / zoom + delta,
         zoom,
       );
       return;
     }
     const target = overviewCenter(nodes, width, height);
     if (target) moveCamera(target.x, target.y, target.zoom);
-  }, [width, height, nodes, fitted, moveCamera, getViewport]);
+  }, [
+    width,
+    height,
+    nodes,
+    fittedRef,
+    moveCamera,
+    getViewport,
+    focus,
+    transition,
+  ]);
 }
 
 export function useWorkspaceViewport(
   projects: CodeNode[],
   nodes: CodeNode[],
-  onFocusChange: () => void,
+  initial: CameraLocation,
+  onNavigate: (previous: CameraLocation) => void,
 ) {
-  const { setCenter, getViewport } = useReactFlow();
+  const {
+    setCenter,
+    getViewport,
+    setViewport: moveToViewport,
+  } = useReactFlow();
   const { frame, width, height } = useCanvasSize();
-  const fitted = useRef(true);
-  const focusRef = useRef("");
+  const fitted = useRef(!initial.viewport && !initial.focus);
+  const focusRef = useRef(initial.focus);
   const cameraMove = useRef<symbol | null>(null);
   const transition = useRef<symbol | null>(null);
-  const [focus, setFocus] = useState("");
+  const [focus, setFocus] = useState(initial.focus);
   const [faded, setFaded] = useState(false);
-  const [viewport, setViewport] = useState<Viewport>({ x: 0, y: 0, zoom: 1 });
+  const [viewport, setViewport] = useState<Viewport | null>(initial.viewport);
   const updateFocus = (path: string) => {
-    if (focusRef.current === path) return;
     focusRef.current = path;
     setFocus(path);
-    onFocusChange();
   };
+
+  function snapshot(): CameraLocation {
+    return {
+      focus: focusRef.current,
+      viewport: viewport ? getViewport() : null,
+    };
+  }
 
   const moveCamera = useCallback(
     (x: number, y: number, zoom: number) => {
       const move = Symbol();
       cameraMove.current = move;
       const finish = () => {
-        if (cameraMove.current === move) cameraMove.current = null;
+        if (cameraMove.current !== move) return;
+        cameraMove.current = null;
+        setViewport(getViewport());
       };
       void setCenter(x, y, { zoom }).then(finish, finish);
     },
-    [setCenter],
+    [getViewport, setCenter],
   );
 
-  useResizeCamera(width, height, nodes, fitted, moveCamera);
+  useResizeCamera(width, height, nodes, fitted, moveCamera, focus, transition);
 
   /** Fades the current level out, swaps to `path`, then fades the new level in.
    * Without a target the camera returns to where it started. */
@@ -169,12 +217,14 @@ export function useWorkspaceViewport(
     path: string,
     target: Camera | undefined,
     direction: Direction,
+    onArrive?: () => void,
   ) {
     const token = Symbol();
     transition.current = token;
     const current = () => transition.current === token;
     const motion = !reduceMotion();
     const start = getViewport();
+    const previous = { focus: focusRef.current, viewport: start };
     const end = target ?? {
       x: (width / 2 - start.x) / start.zoom,
       y: (height / 2 - start.y) / start.zoom,
@@ -192,7 +242,9 @@ export function useWorkspaceViewport(
         await wait(FADE_MS);
       }
       if (!current()) return;
+      onNavigate(previous);
       updateFocus(path);
+      onArrive?.();
       await setCenter(end.x, end.y, {
         zoom: end.zoom * (motion ? enterScale[direction] : 1),
       });
@@ -221,11 +273,22 @@ export function useWorkspaceViewport(
 
   function showProject(
     project: CodeNode,
-    zoom = FOCUS_ZOOM,
+    requested?: number,
     direction: Direction = "in",
   ) {
     fitted.current = false;
-    void transitionTo(project.id, { ...center(project), zoom }, direction);
+    const zoom =
+      requested ??
+      Math.max(
+        NARROW_FOCUS_ZOOM,
+        Math.min(FOCUS_ZOOM, width / PROJECT_ROW_WIDTH),
+      );
+    const { x, y } = center(project);
+    void transitionTo(
+      project.id,
+      { x, y: y + projectOffset(height, zoom), zoom },
+      direction,
+    );
   }
 
   function openFolder(path: string) {
@@ -235,21 +298,27 @@ export function useWorkspaceViewport(
   }
 
   /** Leaves the current level and centers the overview on a project, package or API. */
-  function focusItem(node: CodeNode) {
+  function focusItem(node: CodeNode, onArrive?: () => void) {
     if (node.kind === "repository") {
-      showProject(node, FOCUS_ZOOM, "jump");
+      showProject(node, undefined, "jump");
       return;
     }
     fitted.current = false;
-    void transitionTo("", { ...center(node), zoom: ITEM_ZOOM }, "jump");
+    void transitionTo(
+      "",
+      { ...center(node), zoom: ITEM_ZOOM },
+      "jump",
+      onArrive,
+    );
   }
 
   const onMoveEnd: OnMove = (event, next) => {
-    setViewport(next);
     if (transition.current) return;
+    setViewport(next);
     // Buttons set the semantic level directly; do not infer it from their camera event.
     if (!event && cameraMove.current) return;
     if (event) fitted.current = false;
+    if (viewport?.zoom === next.zoom) return;
     if (next.zoom <= OVERVIEW_ZOOM) {
       if (focusRef.current) void transitionTo("", undefined, "none");
       return;
@@ -269,24 +338,59 @@ export function useWorkspaceViewport(
     if (nearest) showProject(nearest, next.zoom, "none");
   };
 
-  function showOverview() {
+  function showOverview(overviewNodes: CodeNode[]) {
     fitted.current = true;
-    void transitionTo("", overviewCenter(nodes, width, height), "out");
+    void transitionTo("", overviewCenter(overviewNodes, width, height), "out");
   }
 
-  const bounds = useMemo(
-    () => ({
-      left: -viewport.x / viewport.zoom,
-      top: -viewport.y / viewport.zoom,
-      right: (width - viewport.x) / viewport.zoom,
-      bottom: (height - viewport.y) / viewport.zoom,
-    }),
-    [viewport, width, height],
-  );
+  function fit(nodesToFit: CodeNode[]) {
+    cancelTransition();
+    fitted.current = false;
+    const target = overviewCenter(
+      nodesToFit.filter(({ kind }) => kind !== "boundary"),
+      width,
+      height,
+      true,
+    );
+    if (target) moveCamera(target.x, target.y, target.zoom);
+  }
+
+  function restore(location: CameraLocation) {
+    cancelTransition();
+    updateFocus(location.focus);
+    if (!location.viewport) return;
+    fitted.current = false;
+    setViewport(location.viewport);
+    const move = Symbol();
+    cameraMove.current = move;
+    const finish = () => {
+      if (cameraMove.current === move) cameraMove.current = null;
+    };
+    void moveToViewport(location.viewport).then(finish, finish);
+  }
+
+  function cancelTransition() {
+    transition.current = null;
+    setFaded(false);
+  }
+
+  const bounds = useMemo(() => {
+    const { x, y, zoom } = viewport ?? { x: 0, y: 0, zoom: 1 };
+    return {
+      left: -x / zoom,
+      top: -y / zoom,
+      right: (width - x) / zoom,
+      bottom: (height - y) / zoom,
+    };
+  }, [viewport, width, height]);
 
   return {
     frame,
     focus,
+    viewport,
+    snapshot,
+    restore,
+    fit,
     faded,
     openFolder,
     focusItem,

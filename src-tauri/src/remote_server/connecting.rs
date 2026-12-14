@@ -1,48 +1,137 @@
-//! Tells the UI while ARMETIQ opens a new connection to a WSL or SSH machine, so the
-//! project splash can say so.
+//! Progress and cancellation for a new remote engine connection, not an existing session.
 
 use crate::stack_target::Target;
-use std::sync::{Mutex, OnceLock};
+use serde::Serialize;
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tauri::{AppHandle, Emitter};
 
 const EVENT: &str = "remote-connecting";
+pub(crate) const CANCELLED: &str =
+    "Remote connection cancelled. You can try opening the workspace again.";
 static APP: OnceLock<AppHandle> = OnceLock::new();
-static CURRENT: Mutex<Option<String>> = Mutex::new(None);
+static CURRENT: Mutex<Option<Attempt>> = Mutex::new(None);
+thread_local! {
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
 
-/// Sends connection updates to this app's windows.
+#[derive(Clone, Serialize)]
+pub struct Progress {
+    id: String,
+    machine: String,
+    step: &'static str,
+    cancelling: bool,
+}
+
+struct Attempt {
+    progress: Progress,
+    cancel: Arc<AtomicBool>,
+}
+
 pub fn watch(app: &AppHandle) {
     let _ = APP.set(app.clone());
 }
 
-/// The machine ARMETIQ is connecting to, for a window that missed the event.
 #[tauri::command]
-pub fn remote_connecting() -> Option<String> {
-    CURRENT.lock().ok().and_then(|current| current.clone())
+pub fn remote_connecting() -> Option<Progress> {
+    CURRENT
+        .lock()
+        .ok()?
+        .as_ref()
+        .map(|attempt| attempt.progress.clone())
 }
 
-/// Reports the connection to `target` until the returned guard drops.
+#[tauri::command]
+pub fn cancel_remote_connecting(id: String) -> Result<(), String> {
+    let mut current = CURRENT
+        .lock()
+        .map_err(|_| "Remote connection state is unavailable.")?;
+    if let Some(attempt) = current.as_mut().filter(|attempt| attempt.progress.id == id) {
+        attempt.cancel.store(true, Ordering::Relaxed);
+        attempt.progress.cancelling = true;
+        emit(Some(&attempt.progress));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_cancelled() -> Result<(), String> {
+    CANCEL.with_borrow(|cancel| {
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            Err(CANCELLED.into())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+pub(crate) fn cancelable() -> bool {
+    CANCEL.with_borrow(Option::is_some)
+}
+
+struct CancellationScope(Option<Arc<AtomicBool>>);
+
+impl Drop for CancellationScope {
+    fn drop(&mut self) {
+        CANCEL.replace(self.0.take());
+    }
+}
+
+pub(crate) fn with_cancellation<T>(cancel: Arc<AtomicBool>, action: impl FnOnce() -> T) -> T {
+    let _scope = CancellationScope(CANCEL.replace(Some(cancel)));
+    action()
+}
+
 pub(super) fn report(target: &Target) -> Reporting {
-    set(Some(match target {
-        Target::Wsl { distro } => distro.clone(),
-        Target::Ssh { host, user, .. } => format!("{user}@{host}"),
-        Target::Local => "this computer".into(),
-    }));
-    Reporting
+    let progress = Progress {
+        id: uuid::Uuid::new_v4().to_string(),
+        machine: crate::stack::target_label(target),
+        step: "Checking the remote Pi engine…",
+        cancelling: false,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let previous = CANCEL.replace(Some(cancel.clone()));
+    if let Ok(mut current) = CURRENT.lock() {
+        emit(Some(&progress));
+        *current = Some(Attempt { progress, cancel });
+    }
+    Reporting {
+        _scope: CancellationScope(previous),
+    }
 }
 
-pub(super) struct Reporting;
+pub(super) struct Reporting {
+    _scope: CancellationScope,
+}
 
 impl Drop for Reporting {
     fn drop(&mut self) {
-        set(None);
+        if let Ok(mut current) = CURRENT.lock() {
+            *current = None;
+            emit(None);
+        }
     }
 }
 
-fn set(machine: Option<String>) {
-    if let Ok(mut current) = CURRENT.lock() {
-        current.clone_from(&machine);
+pub(super) fn step(step: &'static str) {
+    if let Ok(mut current) = CURRENT.lock()
+        && let Some(attempt) = current.as_mut()
+        && cancelable()
+    {
+        attempt.progress.step = step;
+        emit(Some(&attempt.progress));
     }
+}
+
+fn emit(progress: Option<&Progress>) {
     if let Some(app) = APP.get() {
-        let _ = app.emit(EVENT, machine);
+        let _ = app.emit(EVENT, progress);
     }
 }

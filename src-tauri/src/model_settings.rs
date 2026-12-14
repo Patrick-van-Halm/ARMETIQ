@@ -47,6 +47,27 @@ pub enum Change {
     },
 }
 
+#[tauri::command]
+pub(crate) async fn provider_settings_action(
+    host: tauri::State<'_, crate::Host>,
+    action: String,
+    provider: Option<String>,
+) -> Result<Value, String> {
+    let host = host.inner().clone();
+    crate::run_blocking(move || {
+        let session = host.lock()?.active()?.begin_settings()?;
+        match action.as_str() {
+            "refresh" => session.refresh_models().map(|()| Value::Null),
+            "disconnect" => session
+                .disconnect_provider(provider.as_deref().ok_or("Choose a provider.")?)
+                .map(|()| Value::Null),
+            "mcpStatus" => session.mcp_status(),
+            _ => Err("Unknown settings action.".into()),
+        }
+    })
+    .await
+}
+
 #[derive(Deserialize, PartialEq, Serialize)]
 struct ModelId {
     provider: String,
@@ -62,12 +83,21 @@ struct PiModel {
     api: String,
     base_url: String,
     context_window: u64,
+    max_tokens: Option<u64>,
     #[serde(default)]
     reasoning: bool,
     #[serde(default)]
     input: Vec<String>,
     #[serde(default)]
     thinking_level_map: Option<HashMap<String, Value>>,
+    #[serde(default)]
+    cost: Option<ModelCost>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ModelCost {
+    input: f64,
+    output: f64,
 }
 
 // Mirrors Pi's documented thinkingLevelMap rules so settings can list efforts without switching models.
@@ -97,6 +127,8 @@ pub struct ProviderEntry {
     pub(crate) id: String,
     name: String,
     can_connect: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     /// When the sign-in expires, for providers that report it (ISO 8601).
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub(crate) login_expires_at: Option<String>,
@@ -179,8 +211,34 @@ struct Choice {
     speeds: Vec<String>,
     efforts: Vec<String>,
     context_window: u64,
+    max_tokens: Option<u64>,
     minimum_context_window: u64,
     context_limit: Option<u64>,
+    supports_images: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<ModelCost>,
+}
+
+impl PiModel {
+    fn choice(self, limits: &Limits, ultrafast_models: &[String]) -> Choice {
+        let speeds = supported_speeds(&self, ultrafast_models);
+        let efforts = supported_efforts(&self);
+        let context_limit = limits.get(&self.key.provider, &self.key.id, self.context_window);
+        Choice {
+            key: self.key,
+            name: self.name,
+            speeds,
+            efforts,
+            context_window: self.context_window,
+            max_tokens: self.max_tokens,
+            minimum_context_window: context_limits::minimum(self.context_window),
+            context_limit,
+            supports_images: self.input.iter().any(|input| input == "image"),
+            cost: self
+                .cost
+                .filter(|cost| cost.input > 0.0 || cost.output > 0.0),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -216,11 +274,50 @@ struct PiState {
 #[derive(Deserialize)]
 struct Catalog {
     models: Vec<PiModel>,
+    #[serde(default)]
+    ultrafast: Vec<String>,
+}
+
+fn mcp_catalog(value: &Value) -> Result<Catalog, String> {
+    Catalog::deserialize(value).map_err(|e| format!("Invalid model catalog: {e}"))
+}
+
+pub(crate) fn list_models(data: &Path, value: &Value) -> Result<Value, String> {
+    let catalog = mcp_catalog(value)?;
+    let limits = Limits::load(data)?;
+    let choices: Vec<_> = catalog
+        .models
+        .into_iter()
+        .map(|model| model.choice(&limits, &catalog.ultrafast))
+        .collect();
+    Ok(json!({"models": choices, "nextOffset": value["nextOffset"]}))
 }
 
 #[derive(Deserialize)]
 struct Levels {
     levels: Vec<String>,
+}
+
+static PROFILES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Adds a profile without an engine session, checking it against a caller-supplied model catalog
+/// (`models`: Pi model objects) so it works while a run is active.
+pub(crate) fn create_agent(
+    app_data: &Path,
+    mut agent: Profile,
+    value: &Value,
+) -> Result<Profile, String> {
+    let catalog = mcp_catalog(value)?;
+    agent.validate(&catalog, &catalog.ultrafast)?;
+    let _guard = PROFILES_LOCK.lock().map_err(|e| e.to_string())?;
+    let path = app_data.join("agent-profiles.json");
+    let mut profiles: Vec<Profile> = agents::read(&path)?.unwrap_or_default();
+    if profiles.iter().any(|p| p.id == agent.id) {
+        return Err(format!("An agent with ID '{}' already exists.", agent.id));
+    }
+    profiles.push(agent.clone());
+    agents::write(&path, &profiles)?;
+    Ok(agent)
 }
 
 pub fn load(
@@ -247,6 +344,8 @@ pub fn load(
     let mut change = match change {
         Some(Change::SaveAgent { mut agent }) => {
             agent.validate(&catalog, &ultrafast_models)?;
+            let _guard = PROFILES_LOCK.lock().map_err(|e| e.to_string())?;
+            profiles = agents::read(&profiles_path)?.unwrap_or_default();
             let id = agent.id.clone();
             if let Some(slot) = profiles.iter_mut().find(|p| p.id == id) {
                 *slot = agent;
@@ -257,6 +356,8 @@ pub fn load(
             None
         }
         Some(Change::DeleteAgent { id }) => {
+            let _guard = PROFILES_LOCK.lock().map_err(|e| e.to_string())?;
+            profiles = agents::read(&profiles_path)?.unwrap_or_default();
             profiles.retain(|p| p.id != id);
             agents::write(&profiles_path, &profiles)?;
             None
@@ -429,21 +530,7 @@ pub fn load(
         models: catalog
             .models
             .into_iter()
-            .map(|model| {
-                let speeds = supported_speeds(&model, &ultrafast_models);
-                let efforts = supported_efforts(&model);
-                let context_limit =
-                    limits.get(&model.key.provider, &model.key.id, model.context_window);
-                Choice {
-                    key: model.key,
-                    name: model.name,
-                    speeds,
-                    efforts,
-                    context_window: model.context_window,
-                    minimum_context_window: context_limits::minimum(model.context_window),
-                    context_limit,
-                }
-            })
+            .map(|model| model.choice(&limits, &ultrafast_models))
             .collect(),
         supports_images: state
             .model

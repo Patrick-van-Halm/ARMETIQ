@@ -42,8 +42,12 @@ export type ModelSettings = {
     contextWindow: number;
     minimumContextWindow: number;
     contextLimit: number | null;
+    supportsImages?: boolean;
+    cost?: { input: number; output: number };
   }[];
   active: { provider: string; id: string } | null;
+  choiceExplanation?: string;
+  fallbackWarning?: string;
   activeContextWindow: number | null;
   supportsImages: boolean;
   efforts: string[];
@@ -86,6 +90,7 @@ export type ProviderEntry = {
   id: string;
   name: string;
   canConnect: boolean;
+  origin?: "managed" | "pi" | "external";
   /** When the sign-in expires (ISO 8601), for providers that report it. */
   loginExpiresAt?: string;
 };
@@ -124,6 +129,7 @@ export type SessionView = {
     id: string;
     processId: string;
     connected: boolean;
+    idleDisconnect?: boolean;
     ready: boolean;
     setup: boolean;
     resumed: boolean;
@@ -145,6 +151,7 @@ export type SessionView = {
   /** When the user last edited the draft; orders the session list's Drafts group. */
   draftedAt: number;
   queue: QueuedPrompt[];
+  recoveredQueue: QueuedPrompt[];
   /** Queued item being edited; `held` records a skipped auto-send. */
   queueEdit: { id: string; held: boolean } | null;
   steeringId: string | null;
@@ -173,7 +180,7 @@ export type SessionView = {
     loop?: boolean;
   } | null;
   dialogs: PiDialog[];
-  /** Subagents that are working, or reported during the current run. */
+  /** Live subagents and reconciled repository task outcomes. */
   subagents: LiveSubagent[];
 };
 
@@ -225,6 +232,7 @@ export const emptySession: SessionView = {
   draftImages: [],
   draftedAt: 0,
   queue: [],
+  recoveredQueue: [],
   queueEdit: null,
   steeringId: null,
   steered: [],

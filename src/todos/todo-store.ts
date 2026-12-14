@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import { desktopPreferences } from "../settings/desktop-preferences";
 import {
   type IssueLink,
@@ -7,6 +8,18 @@ import {
   issueWorkPrompt,
   type RemoteIssue,
 } from "./issue-tracker";
+import {
+  type IssueValidation,
+  isIssueValidation,
+  isValidationSession,
+  type ValidationSession,
+} from "./issue-validation";
+import {
+  isTodoScope,
+  type TodoScope,
+  type TodoSelectionSource,
+} from "./todo-capture";
+import { isTodoSessionLink, type TodoSessionLink } from "./todo-sessions";
 
 const todosKey = "armetiq:todos:v1";
 const expandedKey = "armetiq:todos:expanded";
@@ -16,8 +29,25 @@ export type Todo = {
   title: string;
   description: string;
   done: boolean;
+  pinned?: boolean;
+  source?: TodoSelectionSource;
+  session?: TodoSessionLink;
   issue?: IssueLink;
+  scope?: TodoScope;
+  validationSession?: ValidationSession;
+  validation?: IssueValidation;
 };
+
+function isSelectionSource(value: unknown): value is TodoSelectionSource {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "sessionId" in value &&
+    typeof value.sessionId === "string" &&
+    "itemId" in value &&
+    typeof value.itemId === "string"
+  );
+}
 
 function isTodo(value: unknown): value is Todo {
   return (
@@ -31,23 +61,80 @@ function isTodo(value: unknown): value is Todo {
     typeof value.description === "string" &&
     "done" in value &&
     typeof value.done === "boolean" &&
-    (!("issue" in value) || isIssueLink(value.issue))
+    (!("pinned" in value) || typeof value.pinned === "boolean") &&
+    (!("source" in value) || isSelectionSource(value.source)) &&
+    (!("session" in value) || isTodoSessionLink(value.session)) &&
+    (!("issue" in value) || isIssueLink(value.issue)) &&
+    (!("scope" in value) || isTodoScope(value.scope)) &&
+    (!("validationSession" in value) ||
+      isValidationSession(value.validationSession)) &&
+    (!("validation" in value) || isIssueValidation(value.validation))
   );
 }
 
-export function readTodos(): Todo[] {
+// Older issue keys included the display name. Keep the checkout identity across renames.
+function stableIssue(todo: Todo): Todo {
+  if (!todo.issue) return todo;
+  const { workspace, source, number } = todo.issue;
+  let parts: unknown;
   try {
-    const value: unknown = JSON.parse(
-      desktopPreferences.read(todosKey) ?? "[]",
-    );
-    return Array.isArray(value) ? value.filter(isTodo) : [];
+    parts = JSON.parse(workspace);
   } catch {
-    return [];
+    return todo;
   }
+  if (
+    !Array.isArray(parts) ||
+    typeof parts[0] !== "string" ||
+    typeof parts[1] !== "string"
+  )
+    return todo;
+  const key = JSON.stringify([parts[0], null]);
+  return {
+    ...todo,
+    id: JSON.stringify([key, source.provider, source.repository, number]),
+    issue: { ...todo.issue, workspace: key },
+  };
 }
 
-export function writeTodos(todos: Todo[]) {
-  desktopPreferences.write(todosKey, JSON.stringify(todos));
+const listeners = new Set<() => void>();
+let cachedRaw: string | undefined;
+let cachedTodos: Todo[] = [];
+
+function readTodos(): Todo[] {
+  const raw = desktopPreferences.read(todosKey);
+  if (raw === cachedRaw) return cachedTodos;
+  cachedRaw = raw;
+  try {
+    const value: unknown = JSON.parse(raw ?? "[]");
+    cachedTodos = Array.isArray(value)
+      ? value.filter(isTodo).map(stableIssue)
+      : [];
+  } catch {
+    cachedTodos = [];
+  }
+  return cachedTodos;
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function useTodos() {
+  return useSyncExternalStore(subscribe, readTodos);
+}
+
+// Undo toasts and sync requests can outlive a pane; always apply against the latest list.
+export function updateTodos(change: (current: Todo[]) => Todo[]) {
+  const current = readTodos();
+  const next = change(current);
+  if (next === current) return;
+  cachedRaw = JSON.stringify(next);
+  cachedTodos = next;
+  desktopPreferences.write(todosKey, cachedRaw);
+  for (const listener of listeners) listener();
 }
 
 export function readTodosExpanded() {
@@ -80,6 +167,7 @@ export function mergeIssues(
     ]);
     const previous = byId.get(id);
     byId.set(id, {
+      ...previous,
       id,
       title,
       description,
@@ -90,14 +178,21 @@ export function mergeIssues(
   return [...byId.values()];
 }
 
-export function todoPrompt(todo: Todo, validate = false) {
+export function todoPrompt(todo: Todo, validationRoot?: string) {
   if (todo.issue)
-    return (validate ? issueValidationPrompt : issueWorkPrompt)(
-      todo.issue,
-      todo.title,
-      todo.description,
-    );
+    return validationRoot
+      ? issueValidationPrompt(
+          todo.issue,
+          todo.title,
+          todo.description,
+          validationRoot,
+        )
+      : issueWorkPrompt(todo.issue, todo.title, todo.description);
+  const scope = todo.scope ? `\n\nSource checkout: ${todo.scope.root}` : "";
+  const conversation = todo.source
+    ? `\n\nSource conversation: session ${todo.source.sessionId}, message ${todo.source.itemId}`
+    : "";
   return todo.description
-    ? `# ${todo.title}\n\n${todo.description}`
-    : todo.title;
+    ? `# ${todo.title}\n\n${todo.description}${scope}${conversation}`
+    : todo.title + scope + conversation;
 }

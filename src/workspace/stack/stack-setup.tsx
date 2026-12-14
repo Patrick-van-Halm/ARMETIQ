@@ -11,6 +11,7 @@ import { errorText } from "../../engine/pi-events";
 import { favoriteFolders, recentFolders } from "../recent-folders";
 import { connectionId } from "../remote/ssh-connections";
 import { displayPath, folderName } from "../workspace-sidebar";
+import { StackCatalog } from "./stack-catalog";
 import {
   memberKey,
   type Stack,
@@ -72,6 +73,9 @@ export function StackSetup({
     null,
   );
   const [created, setCreated] = useState<Stack | null>(null);
+  const [catalog, setCatalog] = useState(false);
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const [copied, setCopied] = useState<string>();
   const [error, setError] = useState<string | null>(null);
   const chosen = repos.filter((repo) => selected.has(memberKey(repo)));
   const full = chosen.length >= maxRepos;
@@ -186,142 +190,182 @@ export function StackSetup({
 
   return (
     <Modal
-      title="New stack"
+      title={catalog ? "Manage saved stacks" : "New stack"}
       open
       onClose={onClose}
-      closeDisabled={pending !== null}
+      closeDisabled={pending !== null || catalogBusy}
       initialFocus='[data-stack-repo][data-state="unchecked"], [data-stack-browse]'
       className="max-h-[min(40rem,calc(100dvh-2rem))] w-[min(32rem,calc(100vw-2rem))]"
     >
-      {/* aislop-ignore-next-line jsx-a11y/no-noninteractive-element-interactions -- Ctrl+Enter submits from any field in the form */}
-      <form
-        className="flex min-h-0 flex-col"
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
-            event.preventDefault();
-            void submit();
-          }
-        }}
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submit();
-        }}
-      >
-        <div className="min-h-0 flex-1 overflow-auto p-4 sm:p-6">
-          <fieldset
-            disabled={pending !== null || created !== null}
-            className="min-w-0 space-y-4"
-          >
-            <div className="space-y-2">
-              <h3 className="text-sm font-medium">
-                Choose at least 2 repositories
-              </h3>
-              <StackRepoList
-                repos={repos}
-                selected={selected}
-                full={full}
-                onToggle={toggle}
-              />
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  data-stack-browse=""
-                  variant="outline"
-                  size="sm"
-                  onClick={(event) => void browse(event.currentTarget)}
-                >
-                  <FolderPlus aria-hidden="true" /> Add folders…
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-expanded={remoteOpen}
-                  onClick={() => setRemoteOpen((open) => !open)}
-                >
-                  <Globe aria-hidden="true" /> Add remote
-                </Button>
-              </div>
-            </div>
-
-            {remoteOpen &&
-              (distros && remotes.length ? (
-                <StackRemoteBrowser
-                  key={preferredRemote}
-                  remotes={remotes}
-                  initialChoice={preferredRemote}
-                  onAdd={(member) => addRepos([member])}
-                  onNewSsh={() => setSshDialog(true)}
-                />
-              ) : distros ? (
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-sm text-muted-foreground">
-                    No WSL or saved SSH connections yet.
-                  </p>
-                  <Button
-                    data-stack-new-ssh=""
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setSshDialog(true)}
-                  >
-                    <Plus aria-hidden="true" /> Connect SSH server…
-                  </Button>
-                </div>
-              ) : (
-                <p role="status" className="text-sm text-muted-foreground">
-                  Looking for WSL…
-                </p>
-              ))}
-
-            <div className="block space-y-1">
-              <Label htmlFor="stack-stack-name">Stack name</Label>
-              <Input
-                id="stack-stack-name"
-                value={name}
-                maxLength={80}
-                placeholder={
-                  automaticName(chosen) || "Named after its repositories"
-                }
-                autoComplete="off"
-                onChange={(event) => {
-                  setError(null);
-                  setName(event.target.value);
-                }}
-              />
-            </div>
-          </fieldset>
-        </div>
-        <div className="shrink-0 space-y-2 border-t border-border p-3 sm:px-6">
-          {error && <InlineError compact message={error} />}
-          <span role="status" className="sr-only">
-            {pending === "save"
-              ? "Creating stack…"
-              : pending === "open"
-                ? "Opening stack…"
-                : ""}
-          </span>
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-xs text-muted-foreground">
-              {chosen.length} selected
-            </span>
+      {catalog ? (
+        <>
+          <StackCatalog
+            onBusy={setCatalogBusy}
+            onCopy={(stack) => {
+              const keys = new Set(stack.members.map(memberKey));
+              setRepos([
+                ...stack.members,
+                ...repos.filter((repo) => !keys.has(memberKey(repo))),
+              ]);
+              setSelected(keys);
+              setError(null);
+              setName(`${stack.name.slice(0, 73)} (copy)`);
+              setCopied(stack.name);
+              setCatalog(false);
+            }}
+          />
+          <div className="shrink-0 border-t border-border p-3 sm:px-6">
             <Button
-              ref={submitButton}
-              type="submit"
-              aria-keyshortcuts="Control+Enter"
-              disabled={pending !== null || (!created && chosen.length < 2)}
+              variant="outline"
+              disabled={catalogBusy}
+              onClick={() => setCatalog(false)}
             >
-              {pending === "save"
-                ? "Creating…"
-                : pending === "open"
-                  ? "Opening…"
-                  : created
-                    ? "Try opening again"
-                    : "Create stack"}
-              <Kbd className="border-primary-foreground/20 bg-primary-foreground/10 text-current/70">
-                Ctrl+Enter
-              </Kbd>
+              Back to new stack
             </Button>
           </div>
-        </div>
-      </form>
+        </>
+      ) : (
+        // aislop-ignore-next-line jsx-a11y/no-noninteractive-element-interactions -- Ctrl+Enter submits from any field in the form
+        <form
+          className="flex min-h-0 flex-col"
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+              event.preventDefault();
+              void submit();
+            }
+          }}
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
+          <div className="min-h-0 flex-1 overflow-auto p-4 sm:p-6">
+            {copied && (
+              <p className="mb-3 text-sm text-muted-foreground">
+                Copied repositories from {copied}. Creating this stack won’t
+                change the original worktrees or conversations.
+              </p>
+            )}
+            <fieldset
+              disabled={pending !== null || created !== null}
+              className="min-w-0 space-y-4"
+            >
+              <div className="space-y-2">
+                <h3 className="text-sm font-medium">
+                  Choose at least 2 repositories
+                </h3>
+                <StackRepoList
+                  repos={repos}
+                  selected={selected}
+                  full={full}
+                  onToggle={toggle}
+                />
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    data-stack-browse=""
+                    variant="outline"
+                    size="sm"
+                    onClick={(event) => void browse(event.currentTarget)}
+                  >
+                    <FolderPlus aria-hidden="true" /> Add folders…
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-expanded={remoteOpen}
+                    onClick={() => setRemoteOpen((open) => !open)}
+                  >
+                    <Globe aria-hidden="true" /> Add remote
+                  </Button>
+                </div>
+              </div>
+
+              {remoteOpen &&
+                (distros && remotes.length ? (
+                  <StackRemoteBrowser
+                    key={preferredRemote}
+                    remotes={remotes}
+                    initialChoice={preferredRemote}
+                    onAdd={(member) => addRepos([member])}
+                    onNewSsh={() => setSshDialog(true)}
+                  />
+                ) : distros ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm text-muted-foreground">
+                      No WSL or saved SSH connections yet.
+                    </p>
+                    <Button
+                      data-stack-new-ssh=""
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setSshDialog(true)}
+                    >
+                      <Plus aria-hidden="true" /> Connect SSH server…
+                    </Button>
+                  </div>
+                ) : (
+                  <p role="status" className="text-sm text-muted-foreground">
+                    Looking for WSL…
+                  </p>
+                ))}
+
+              <div className="block space-y-1">
+                <Label htmlFor="stack-stack-name">Stack name</Label>
+                <Input
+                  id="stack-stack-name"
+                  value={name}
+                  maxLength={80}
+                  placeholder={
+                    automaticName(chosen) || "Named after its repositories"
+                  }
+                  autoComplete="off"
+                  onChange={(event) => {
+                    setError(null);
+                    setName(event.target.value);
+                  }}
+                />
+              </div>
+            </fieldset>
+          </div>
+          <div className="shrink-0 space-y-2 border-t border-border p-3 sm:px-6">
+            {error && <InlineError compact message={error} />}
+            <span role="status" className="sr-only">
+              {pending === "save"
+                ? "Creating stack…"
+                : pending === "open"
+                  ? "Opening stack…"
+                  : ""}
+            </span>
+            <div className="flex items-center justify-between gap-3">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={pending !== null || !!created}
+                onClick={() => setCatalog(true)}
+              >
+                Manage saved stacks
+              </Button>
+              <Button
+                ref={submitButton}
+                type="submit"
+                aria-keyshortcuts="Control+Enter"
+                disabled={pending !== null || (!created && chosen.length < 2)}
+              >
+                {pending === "save"
+                  ? "Creating…"
+                  : pending === "open"
+                    ? "Opening…"
+                    : created
+                      ? "Try opening again"
+                      : "Create stack"}
+                <Kbd className="border-primary-foreground/20 bg-primary-foreground/10 text-current/70">
+                  Ctrl+Enter
+                </Kbd>
+              </Button>
+            </div>
+          </div>
+        </form>
+      )}
       {sshDialog && (
         <StackSshDialog
           onClose={() => setSshDialog(false)}
