@@ -106,6 +106,45 @@ test("checkout discovery prunes nested members and verification logs recover thr
   assert.doesNotMatch(notes, /Global note/);
 });
 
+test("stack file mentions edit shared guidance, not a checkout or private stack data", { skip: !install }, async (t) => {
+  await runFixture(t, async (root) => {
+    await mkdir(join(root, "groups", "feature"), { recursive: true });
+    const members = ["client", "api"].map((path) => ({ path, target: { kind: "local" } }));
+    await writeFile(join(root, "groups", "feature", "group.json"), JSON.stringify({ members }));
+    await mkdir(join(root, "notes"));
+    await writeFile(join(root, "notes", "guide.md"), "first\nsecond");
+    await symlink(join(root, "groups"), join(root, "alias"), "junction");
+    await writeFile(join(root, "AGENTS.md"), "Check viewer core");
+    await writeFile(join(root, "stack.json"), "private");
+    await writeFile(join(root, ".env.local"), "secret");
+  }, `
+import workspace from ${source("stack-workspace")};
+import { resolve } from "node:path";
+export default async function () {
+  process.env.ARMETIQ_STACK_MANIFEST = resolve("groups/feature/group.json");
+  const tools = new Map(), events = new Map();
+  workspace({ registerTool: tool => tools.set(tool.name, tool), on: (name, fn) => events.set(name, [...(events.get(name) ?? []), fn]), getActiveTools: () => [] });
+  for (const input of events.get("input")) await input({ text: "@AGENTS.md" }, { ui: { notify: assert.fail } });
+  const call = (name, args) => tools.get(name).execute("fixture", args);
+  const result = await call("read", { path: "@AGENTS.md", more: ["notes/guide.md:2-2"] });
+  const text = result.content.map(block => block.text).join(" ");
+  assert.match(text, /Check viewer core/);
+  assert.match(text, /2: second/);
+  await call("write", { path: "notes/guide.md", content: "updated" });
+  assert.equal(await readFile("notes/guide.md", "utf8"), "updated");
+  const change = { oldText: "viewer core", newText: "all dependants" };
+  for (const path of ["stack.json", ".env.local", "groups/feature/group.json", "alias/feature/group.json", "notes/../stack.json", "../AGENTS.md"]) {
+    assert.equal((await call("read", { path })).isError, true);
+  }
+  assert.equal((await call("edit", { path: "AGENTS.md", edits: [change, { ...change, path: "stack.json" }] })).isError, true);
+  assert.equal(await readFile("AGENTS.md", "utf8"), "Check viewer core");
+  await call("edit", { path: "AGENTS.md", edits: [change] });
+  assert.equal(await readFile("AGENTS.md", "utf8"), "Check all dependants");
+  console.log("FILE_RECOVERY_OK");
+}
+`);
+});
+
 test("edit retries skip only a verified postimage and mismatches show bounded target context", { skip: !install }, async (t) => {
   await runFixture(t, (root) => writeFile(join(root, "first.txt"), "counter = 0\r\n"), `
 import { registerFileTools } from ${source("file-tools")};

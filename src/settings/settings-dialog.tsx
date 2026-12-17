@@ -253,7 +253,7 @@ export function SettingsDialog({
                   A worktree gives you a separate checkout and branch, so you
                   can switch tasks without moving changes in your main folder.
                 </p>
-                <WorktreeSettings />
+                <WorktreeSettings workspace={pi.state.workspace} />
               </div>
             ) : id === "todos" ? (
               <TodoSettings />

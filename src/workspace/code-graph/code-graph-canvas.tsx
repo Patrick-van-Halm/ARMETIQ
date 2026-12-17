@@ -27,7 +27,9 @@ import { HoverCard } from "@/components/ui/hover-card";
 import { openWebLink } from "../../browser/web-links";
 import { BoundaryChip } from "./boundary-chip";
 import {
+  CARD_WIDTH,
   COLUMN_WIDTH,
+  cardLines,
   ROW_HEIGHT,
   traceGraph,
   type VisibleGraph,
@@ -57,16 +59,18 @@ const fitOptions = {
 const DENSE_EDGES = 40;
 const hiddenHandle = { opacity: 0, pointerEvents: "none" } as const;
 const handles = (["source", "target"] as const).flatMap((type) =>
-  ([Position.Left, Position.Right] as const).map((position) => (
-    <Handle
-      key={`${type}:${position}`}
-      id={position}
-      type={type}
-      position={position}
-      isConnectable={false}
-      style={hiddenHandle}
-    />
-  )),
+  ([Position.Left, Position.Right, Position.Top, Position.Bottom] as const).map(
+    (position) => (
+      <Handle
+        key={`${type}:${position}`}
+        id={position}
+        type={type}
+        position={position}
+        isConnectable={false}
+        style={hiddenHandle}
+      />
+    ),
+  ),
 );
 
 function FileNode({
@@ -116,7 +120,8 @@ function FileNode({
             ? (event) => onMentionDrag(event, mention, node.label)
             : undefined
         }
-        className={`w-40 rounded-lg border bg-card px-3 py-2 ${mention ? "cursor-grab active:cursor-grabbing " : ""}${selected ? "border-primary ring-2 ring-primary/30" : node.kind === "repository" ? "border-primary/45" : "border-border"}`}
+        style={{ width: CARD_WIDTH }}
+        className={`rounded-lg border bg-card px-3 py-2 ${mention ? "cursor-grab active:cursor-grabbing " : ""}${selected ? "border-primary ring-2 ring-primary/30" : node.kind === "repository" ? "border-primary/45" : "border-border"}`}
       >
         {handles}
         <div className="flex items-center gap-2">
@@ -215,14 +220,17 @@ export function CodeGraphCanvas({
     ReadonlyMap<string, { width: number; height: number }>
   >(() => new Map());
   const graphNodes = new Map(graph.nodes.map((node) => [node.id, node]));
-  const dense = graph.edges.length > (focusedProject ? DENSE_EDGES : 16);
+  const links = graph.edges.filter(({ kind }) => kind !== "contains");
+  const dense = links.length > (focusedProject ? DENSE_EDGES : 16);
   const active = new Set([...selected].filter((id) => graphNodes.has(id)));
   if (hovered && graphNodes.has(hovered)) active.add(hovered);
   const trace = traceGraph(graph.edges, active);
-  const isContextLink = ({ source, target }: VisibleGraph["edges"][number]) => {
+  const isContextLink = (edge: VisibleGraph["edges"][number]) => {
+    const { source, target } = edge;
     const from = graphNodes.get(source)?.kind;
     const to = graphNodes.get(target)?.kind;
     return (
+      edge.kind === "contains" ||
       (from === "repository" && to === "repository") ||
       from === "boundary" ||
       to === "boundary"
@@ -262,7 +270,33 @@ export function CodeGraphCanvas({
           : `${node.label}, ${node.kind === "repository" ? "project" : node.kind}${node.subtitle ? `, ${node.subtitle}` : ""}${onOpen ? ". Enter to open." : ""}${mention ? ". M to mention." : ""}`,
     };
   });
-  const edges: Edge[] = shownEdges.map((edge) => {
+  const edges: Edge[] = cardLines(shownEdges).map((edge) => {
+    if (edge.kind === "contains") {
+      const from = graphNodes.get(edge.source);
+      const to = graphNodes.get(edge.target);
+      const fromBottom =
+        (from?.row ?? 0) * ROW_HEIGHT +
+        (measured.get(edge.source)?.height ?? 56);
+      const gap = Math.max(1, (to?.row ?? 0) * ROW_HEIGHT - fromBottom);
+      return {
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        sourceHandle: Position.Bottom,
+        targetHandle: Position.Top,
+        type: "smoothstep",
+        // Branch just below the parent, so the lines read as one tree.
+        pathOptions: { stepPosition: Math.min(1, 14 / gap), borderRadius: 6 },
+        ariaLabel: edge.description,
+        selectable: false,
+        style: {
+          stroke: "var(--muted-foreground)",
+          strokeDasharray: "3 4",
+          strokeWidth: 1,
+          opacity: tracing ? 0.12 : 0.35,
+        },
+      };
+    }
     const source = graphNodes.get(edge.source)?.column ?? 0;
     const target = graphNodes.get(edge.target)?.column ?? 0;
     const highlighted = trace.links.has(edge.id);

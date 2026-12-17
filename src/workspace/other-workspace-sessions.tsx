@@ -16,6 +16,7 @@ import {
   getConfirmOneOffClose,
   setConfirmOneOffClose,
 } from "../settings/desktop-preferences";
+import { worktreeLabel } from "../worktree/worktree-settings";
 import { RemoteFolderIcon } from "./remote/remote-folder-icon";
 import { SessionRow } from "./session-row";
 
@@ -27,14 +28,6 @@ function WorkspaceIcon({ workspace }: { workspace: Workspace }) {
   const remote = remoteFolder(workspace.mainRoot);
   if (remote) return <RemoteFolderIcon kind={remote.kind} />;
   return <Folder aria-hidden="true" className="size-4 shrink-0 text-primary" />;
-}
-
-function workspaceLabel(workspace: Workspace): string {
-  const name =
-    workspace.stackName ?? folderName(displayPath(workspace.mainRoot));
-  return workspace.linked
-    ? `${name} · ${workspace.branch ?? folderName(displayPath(workspace.root))}`
-    : name;
 }
 
 /** One-off sessions and sessions that need attention in other workspaces. */
@@ -88,11 +81,11 @@ export function OtherWorkspaceSessions({
     const failure = await pi.openWorkspace(
       workspace.stackName
         ? { stackId: folderName(workspace.mainRoot) }
-        : { folder: workspace.root },
+        : { folder: workspace.mainRoot },
     );
     if (failure)
       toast.show({
-        id: `open-workspace:${workspace.root}`,
+        id: `open-workspace:${workspace.mainRoot}`,
         tone: "error",
         message: failure,
       });
@@ -132,7 +125,7 @@ export function OtherWorkspaceSessions({
                 label={title}
                 timestamp={view.lastMessageAt}
                 today={today}
-                waiting={view.dialogs.length > 0}
+                dialog={view.dialogs[0]}
                 busy={Boolean(view.run)}
                 unread={view.unread}
                 disabled={!canSwitch}
@@ -170,10 +163,10 @@ export function OtherWorkspaceSessions({
           );
         })}
         {groups.map(({ workspace, sessions }) => {
-          const label = workspaceLabel(workspace);
+          const path = displayPath(workspace.mainRoot);
           return (
-            <li key={workspace.root}>
-              <HoverCard content={`Open ${displayPath(workspace.root)}`}>
+            <li key={workspace.mainRoot}>
+              <HoverCard content={`Open ${path}`}>
                 <button
                   type="button"
                   disabled={!canSwitch}
@@ -181,26 +174,38 @@ export function OtherWorkspaceSessions({
                   className="flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md pr-2 pl-1.75 text-left text-sm font-medium transition-colors hover:bg-accent/60 focus-visible:-outline-offset-2 disabled:cursor-default disabled:opacity-60"
                 >
                   <WorkspaceIcon workspace={workspace} />
-                  <span className="truncate">{label}</span>
+                  <span className="truncate">
+                    {workspace.stackName ?? folderName(path)}
+                  </span>
                 </button>
               </HoverCard>
               <ul className="mt-0.5 ml-[0.9rem] space-y-0.5 border-l border-border pl-1.5">
-                {sessions.map(({ id, processId, title, view }) => (
-                  <li key={processId}>
-                    <SessionRow
-                      active={false}
-                      label={title}
-                      timestamp={view.lastMessageAt}
-                      today={today}
-                      waiting={view.dialogs.length > 0}
-                      busy={Boolean(view.run)}
-                      unread={view.unread}
-                      disabled={!canSwitch}
-                      transcript={{ checkout: workspace.root, id }}
-                      onClick={() => void open(workspace, id, processId)}
-                    />
-                  </li>
-                ))}
+                {sessions.map(
+                  ({ id, processId, title, view, workspace: checkout }) => (
+                    <li key={processId}>
+                      <SessionRow
+                        active={false}
+                        worktree={
+                          checkout.root === checkout.mainRoot
+                            ? "main"
+                            : worktreeLabel(
+                                checkout.root,
+                                folderName(displayPath(checkout.root)),
+                              )
+                        }
+                        label={title}
+                        timestamp={view.lastMessageAt}
+                        today={today}
+                        dialog={view.dialogs[0]}
+                        busy={Boolean(view.run)}
+                        unread={view.unread}
+                        disabled={!canSwitch}
+                        transcript={{ checkout: checkout.root, id }}
+                        onClick={() => void open(checkout, id, processId)}
+                      />
+                    </li>
+                  ),
+                )}
               </ul>
             </li>
           );

@@ -248,6 +248,7 @@ pub async fn find_workspace_paths(
             return Ok(matches);
         };
         Ok(find_stack_paths(
+            &workspace.main_root,
             crate::stack::file_repos(&workspace)?,
             &query,
         ))
@@ -265,8 +266,48 @@ pub struct SkillCommand {
 }
 
 #[derive(Clone, Deserialize)]
-struct SkillSource {
-    path: String,
+#[serde(untagged)]
+enum SkillSource {
+    File {
+        path: String,
+    },
+    #[serde(skip)]
+    Stack,
+}
+
+// The coordinator has discovery disabled. Use the same session snapshot as the
+// checkout tools, without opening repository-local or remote files here.
+pub fn stack_skills(snapshot: &Path) -> Result<Vec<SkillCommand>, String> {
+    #[derive(Deserialize)]
+    struct Entry {
+        name: String,
+    }
+    let bytes = fs::read(snapshot).map_err(|e| format!("Could not load stack skills: {e}"))?;
+    let members: Vec<Vec<Entry>> =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Could not parse stack skills: {e}"))?;
+    let member_count = members.len();
+    let mut repos = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for (index, skills) in members.into_iter().enumerate() {
+        let number = (index + 1).to_string();
+        for skill in skills {
+            let enabled = repos.entry(skill.name).or_default();
+            if enabled.last() != Some(&number) {
+                enabled.push(number.clone());
+            }
+        }
+    }
+    Ok(repos
+        .into_iter()
+        .map(|(name, numbers)| SkillCommand {
+            name: format!("skill:{name}"),
+            description: if numbers.len() == member_count {
+                "Enabled in all repositories".into()
+            } else {
+                format!("Enabled in repositories: {}", numbers.join(", "))
+            },
+            source_info: SkillSource::Stack,
+        })
+        .collect())
 }
 
 pub fn load_skills(session: &SettingsSession) -> Result<Vec<SkillCommand>, String> {
@@ -294,12 +335,22 @@ pub fn expand_inline_skills(
         return Ok(None);
     };
     // Pi already expands a single leading skill command.
-    if message.starts_with(&format!("/{} ", first.name)) && matched.clone().next().is_none() {
+    if matches!(first.source_info, SkillSource::File { .. })
+        && message.starts_with(&format!("/{} ", first.name))
+        && matched.clone().next().is_none()
+    {
         return Ok(None);
     }
     let mut expanded = String::new();
     for skill in std::iter::once(first).chain(matched) {
-        let path = &skill.source_info.path;
+        let name = skill.name.strip_prefix("skill:").unwrap_or(&skill.name);
+        let SkillSource::File { path } = &skill.source_info else {
+            expanded.push_str(&format!(
+                "Use read_skill with id {name:?} in the relevant checkout or ask its worker to do so. {}.\n\n",
+                skill.description
+            ));
+            continue;
+        };
         let content = fs::read_to_string(path)
             .map_err(|error| format!("Could not load /{}: {error}", skill.name))?;
         let content = content.trim_start_matches('\u{feff}');
@@ -312,7 +363,6 @@ pub fn expand_inline_skills(
             })
             .map_or(content, |(_, body)| body);
         let base = Path::new(path).parent().unwrap_or_else(|| Path::new(path));
-        let name = skill.name.strip_prefix("skill:").unwrap_or(&skill.name);
         expanded.push_str(&format!(
             "<skill name=\"{name}\" location=\"{path}\">\nReferences are relative to {}.\n\n{}\n</skill>\n\n",
             base.display(),
@@ -321,4 +371,22 @@ pub fn expand_inline_skills(
     }
     expanded.push_str(message);
     Ok(Some(expanded))
+}
+
+#[test]
+fn stack_skill_mentions_use_only_enabled_checkouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().join(crate::tool_settings::STACK_SKILLS);
+    fs::write(
+        &snapshot,
+        r#"[[{"name":"design"}],[],[{"name":"design"},{"name":"review"}]]"#,
+    )
+    .unwrap();
+    let skills = stack_skills(&snapshot).unwrap();
+    assert_eq!(skills.len(), 2);
+    for (message, repos) in [("Use /skill:design", "1, 3"), ("/skill:review this", "3")] {
+        let prompt = expand_inline_skills(message, &skills).unwrap().unwrap();
+        assert!(prompt.contains(&format!("repositories: {repos}.")));
+        assert!(prompt.ends_with(message));
+    }
 }

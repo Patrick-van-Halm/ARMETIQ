@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +16,7 @@ const fakeWorker = moduleUrl(`
   export async function invokeHelper() { return { text: "" }; }
   export function delegate({ repo }, prompt, _model, _level, signal, run) {
     const { onReady } = run;
-    const { promise, resolve } = Promise.withResolvers();
+    const { promise, resolve, reject } = Promise.withResolvers();
     const messages = [];
     function acceptPrompt(error) {
       onReady?.(async (message) => {
@@ -25,7 +25,7 @@ const fakeWorker = moduleUrl(`
         return { disposition: "queued" };
       });
     }
-    workers.set(prompt === "Finish the fixture task" ? repo : prompt, { resolve, signal, messages, acceptPrompt, run });
+    workers.set(prompt === "Finish the fixture task" ? repo : prompt, { resolve, reject, signal, messages, acceptPrompt, run });
     return promise.then((answer) => {
       signal.throwIfAborted();
       return answer;
@@ -47,7 +47,7 @@ const [{ default: registerCoordinator }, { workers }] = await Promise.all([
 
 const repos = ["1:alpha", "2:beta"];
 
-async function fixture(t, model = { name: "Fixture" }) {
+async function fixture(t, model = { name: "Fixture" }, workspace) {
   const root = await mkdtemp(join(tmpdir(), "armetiq-stack-steer-"));
   t.after(() => rm(root, { force: true, recursive: true }));
   const manifest = join(root, "stack.json");
@@ -84,7 +84,7 @@ async function fixture(t, model = { name: "Fixture" }) {
     getThinkingLevel: () => "off",
     appendEntry: (customType, data) => branch.push({ type: "custom", customType, data }),
     sendMessage: (message) => sent.push(message),
-  });
+  }, workspace);
   t.after(async () => {
     await emit("session_shutdown");
     workers.clear();
@@ -100,6 +100,7 @@ async function fixture(t, model = { name: "Fixture" }) {
     return tools.get("repo_work").execute(input.prompt, input, new AbortController().signal, undefined, ctx);
   }
   return {
+    root,
     emit,
     sent,
     branch,
@@ -113,15 +114,67 @@ async function fixture(t, model = { name: "Fixture" }) {
   };
 }
 
+test("a mentioned project skill streams only to the missing checkout for this request", async (t) => {
+  let fail = false;
+  const run = await fixture(t, undefined, {
+    load: () => undefined, register: () => undefined, pending: () => undefined,
+    async readSkill(repo, { id, startChar }) {
+      assert.equal(repo, repos[0]);
+      assert.equal(id, 1);
+      if (fail && startChar) return { isError: true, content: [{ text: "Disconnected" }] };
+      const page = startChar === 0 ? "Use " : "spacing.";
+      return { content: [{ text: `design — SKILL.md\n\n${page}` }], details: { nextStartChar: startChar ? null : 4 } };
+    },
+  });
+  process.env.ARMETIQ_STACK_SKILLS = join(run.root, "skills.json");
+  await writeFile(process.env.ARMETIQ_STACK_SKILLS, JSON.stringify([[{ name: "design", share_with: [1] }], []]));
+  const [input] = await run.emit("input", { text: "Use /skill:design", source: "rpc" });
+  assert.match(input.text, /2:beta:\nUse spacing\.$/);
+  await run.execute(repos[0]);
+  await run.execute(repos[1]);
+  await setImmediate();
+  assert.ok(workers.has(repos[0]));
+  assert.ok(workers.has(`Finish the fixture task\n\n${input.text.split("\n\n")[1]}`));
+  for (const worker of workers.values()) worker.resolve("done");
+  await setImmediate();
+  await run.emit("input", { text: "Unrelated task", source: "rpc" });
+  await run.execute(repos[1]);
+  await setImmediate();
+  assert.ok(workers.has(repos[1]));
+  workers.get(repos[1]).resolve("done");
+  fail = true;
+  const [blocked] = await run.emit("input", { text: "Use /skill:design", source: "rpc" });
+  assert.equal(blocked.action, "handled");
+});
+
+test("stack guidance follows linked checkouts and refreshes on each new request", async (t) => {
+  const { root, emit } = await fixture(t);
+  const guidance = join(root, "AGENTS.md");
+  async function prompt() {
+    assert.equal((await emit("input"))[0].action, "continue");
+    return (await emit("before_agent_start"))[0].systemPrompt;
+  }
+  await writeFile(guidance, "Repin beta after alpha changes.");
+  assert.match(await prompt(), /Repin beta/);
+
+  const group = join(root, "groups", "feature");
+  await mkdir(group, { recursive: true });
+  process.env.ARMETIQ_STACK_MANIFEST = join(group, "group.json");
+  await copyFile(join(root, "stack.json"), process.env.ARMETIQ_STACK_MANIFEST);
+  assert.match(await prompt(), /Repin beta/);
+  await rm(guidance);
+  assert.doesNotMatch(await prompt(), /Repin beta/);
+});
+
 const pending = Symbol("pending tool call");
 const observe = (call) => Promise.race([call, setImmediate(pending)]);
 
 async function assertReleased(call) {
   const result = await observe(call);
-  assert.notEqual(result, pending, "steer should release repo_work before its worker finishes");
+  assert.notEqual(result, pending, "repo_work should return before its worker finishes");
   assert.equal(result.isError, false);
   assert.equal(result.details.action, "started");
-  assert.equal(result.details.reason, "caller-interrupted");
+  assert.equal(result.details.reason, "background");
   return result.details.subagent.id;
 }
 
@@ -140,16 +193,24 @@ async function assertReport({ emit }, repo, id) {
   assert.ok(report.content.endsWith(answer));
 }
 
-test("stack completion keeps nested worker transcripts redacted in tool results and recovery checkpoints", async (t) => {
-  const { execute, branch } = await fixture(t);
-  const call = execute(repos[0]);
+async function nextReport(run) {
+  const [delivery] = await run.emit("turn_end", { entries: [], toolResults: [] });
+  assert.equal(delivery.continue, true);
+  assert.equal(delivery.entries.length, 1);
+  return delivery.entries[0];
+}
+
+test("stack completion keeps nested worker transcripts redacted in reports and recovery checkpoints", async (t) => {
+  const run = await fixture(t);
+  const { branch } = run;
+  await run.execute(repos[0]);
   await setImmediate();
   const worker = workers.get(repos[0]);
   worker.run.transcript.push({ role: "tool", text: "subagent {}", subagent: {
     id: "1", model: "Fixture", transcript: [{ role: "assistant", text: "Authorization: Bearer private-fixture-token" }],
   } });
   worker.resolve("Verified result");
-  const result = await call;
+  const result = await nextReport(run);
   const { subagent } = result.details;
   assert.equal(subagent.repo, "alpha");
   assert.equal(subagent.transcript[0].subagent.transcript[0].text, "Authorization: REDACTED");
@@ -163,16 +224,14 @@ async function assertNoRepeat({ emit, sent }) {
   assert.deepEqual(sent, []);
 }
 
-test("steer releases all waiting repo calls, unlike an ordinary follow-up, and each worker reports once", { timeout: 5000 }, async (t) => {
+test("repo calls return immediately and each worker reports once across follow-up and steer", { timeout: 5000 }, async (t) => {
   const run = await fixture(t);
   const calls = repos.map(run.execute);
   await setImmediate();
   assert.deepEqual([...workers.keys()], repos);
   await run.emit("input", { streamingBehavior: "followUp" });
-  assert.deepEqual(await Promise.all(calls.map(observe)), [pending, pending], "follow-up must not release waiting repo calls");
-
-  await run.emit("input", { streamingBehavior: "steer" });
   const ids = await Promise.all(calls.map(assertReleased));
+  await run.emit("input", { streamingBehavior: "steer" });
   for (const [index, repo] of repos.entries()) await assertReport(run, repo, ids[index]);
   await assertNoRepeat(run);
 });
@@ -186,6 +245,22 @@ test("Haiku can dispatch sequential MCP calls before either checkout reports", {
   await setImmediate();
   await assertReport(run, repos[1], second.details.subagent.id);
   await assertReport(run, repos[0], first.details.subagent.id);
+  await assertNoRepeat(run);
+});
+
+test("Claude receives completion and timeout reports without keeping MCP calls open", { timeout: 5000 }, async (t) => {
+  const run = await fixture(t, { provider: "claude-code", id: "claude-sonnet-5-5" });
+  const calls = await Promise.all(repos.map((repo) => observe(run.execute(repo))));
+  for (const call of calls) assert.notEqual(call, pending);
+  await assertReport(run, repos[0], calls[0].details.subagent.id);
+  const waiting = run.emit("turn_end", { entries: [], toolResults: [] });
+  workers.get(repos[1]).reject(new Error("The Pi worker timed out."));
+  const [delivery] = await waiting;
+  assert.equal(delivery.continue, true);
+  const [report] = delivery.entries;
+  assert.equal(report.details.subagent.id, calls[1].details.subagent.id);
+  assert.equal(report.details.report.status, "failed");
+  assert.match(report.content, /timed out/);
   await assertNoRepeat(run);
 });
 
@@ -239,23 +314,24 @@ test("a missed report survives restart without redoing work or leaking across re
   await setImmediate();
   const worker = workers.get(repo);
   worker.resolve("Pushed revision abc123");
-  const original = await call;
-  const id = original.details.subagent.id;
+  const id = await assertReleased(call);
+  const original = await nextReport(run);
+  assert.match(original.content, /Pushed revision abc123/);
   const retry = await run.execute(repo);
   assert.equal(retry.details.action, "replayed");
-  assert.deepEqual(retry.content, original.content);
+  assert.deepEqual(retry.content[0].text, original.content);
   assert.equal(workers.get(repo), worker);
 
   await run.emit("session_start");
   await run.emit("input");
   await run.emit("before_agent_start");
   assert.equal((await run.steer(other, undefined, id)).isError, true);
-  assert.deepEqual((await run.steer(repo, undefined, id)).content, original.content);
-  const fresh = run.execute(repo);
+  assert.deepEqual((await run.steer(repo, undefined, id)).content[0].text, original.content);
+  await run.execute(repo);
   await setImmediate();
   assert.notEqual(workers.get(repo), worker);
   workers.get(repo).resolve("New result");
-  assert.match((await fresh).content[0].text, /New result/);
+  assert.match((await nextReport(run)).content, /New result/);
 });
 
 test("repo_steer reports an RPC rejection without ending the active worker", { timeout: 5000 }, async (t) => {
@@ -271,12 +347,20 @@ test("repo_steer reports an RPC rejection without ending the active worker", { t
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /Fixture RPC refused the steer/);
   assert.deepEqual(lead.messages, [message]);
-  assert.equal(await observe(call), pending);
+  await assertReleased(call);
   lead.resolve("Worker finished independently");
-  const completed = await call;
-  assert.equal(completed.isError, false);
-  assert.match(completed.content[0].text, /Worker finished independently/);
+  const completed = await nextReport(run);
+  assert.equal(completed.details.report.status, "finished");
+  assert.match(completed.content, /Worker finished independently/);
   await assertNoRepeat(run);
+});
+
+test("pending assignments preserve case and whitespace in literals", async (t) => {
+  const run = await fixture(t);
+  const [repo] = repos;
+  const prompts = ['Find "a b"', 'Find "A b"', 'Find "a  b"'];
+  const ids = await Promise.all(prompts.map((prompt) => assertReleased(run.start({ repo, prompt, parallel: true }))));
+  for (const [index, prompt] of prompts.entries()) await assertReport(run, prompt, ids[index]);
 });
 
 test("independent leads overlap without letting later work bypass an exclusive task", { timeout: 5000 }, async (t) => {
@@ -297,7 +381,7 @@ test("independent leads overlap without letting later work bypass an exclusive t
   assert.match((await run.steer(repo, "Priority changed")).content[0].text, /Multiple leads/);
   backendLead.acceptPrompt();
   assert.equal((await run.steer(repo, "Prioritize API compatibility", backend)).isError, false);
-  const repeat = await run.start({ repo, prompt: " review the  BACKEND", parallel: true });
+  const repeat = await run.start({ repo, prompt: "Review the backend", parallel: true });
   assert.equal(repeat.isError, true);
   assert.match(repeat.content[0].text, new RegExp(`${backend}\\) is already running.*do not start it again`));
   assert.equal(workers.size, 2, "a repeated pending assignment must not start another worker");

@@ -11,7 +11,11 @@ pub(crate) fn setup_desktop(app: &mut tauri::App) -> Result<(), Box<dyn std::err
     remote_server::connecting::watch(&handle);
     let webview_data = data.join("webview").join("main");
     let cleanup = data.clone();
-    std::thread::spawn(move || installer::remove_old_engines(&cleanup));
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        crate::browser::retry_pending(&cleanup);
+        installer::remove_old_engines(&cleanup);
+    });
     app.manage(api_map_watch::ApiMapWatch::default());
     app.manage(branch_watch::BranchWatch::default());
     app.manage(updates::Updates::new(

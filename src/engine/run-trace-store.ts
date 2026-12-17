@@ -85,7 +85,57 @@ export function usage(value: unknown): TraceUsage | undefined {
   return Object.keys(counts).length ? counts : undefined;
 }
 
+/**
+ * ACP replies carry the agent's per-turn counts in armetiqTurnUsage (null on intermediate replies or
+ * when the agent reported none); their top-level counts are context occupancy, so ignore those.
+ */
+export function modelUsage(value: unknown): TraceUsage | undefined {
+  const source = record(value);
+  if (!source || !Object.hasOwn(source, "armetiqTurnUsage"))
+    return usage(value);
+  const turn = record(source.armetiqTurnUsage);
+  // Subscription agents report zero cost; keep a real charge if one exists.
+  const cost = number(record(source.cost)?.total ?? source.cost) || undefined;
+  return usage(
+    turn || cost
+      ? {
+          input: turn?.input,
+          output: turn?.output,
+          cacheRead: turn?.cacheRead,
+          cacheWrite: turn?.cacheWrite,
+          cost,
+        }
+      : undefined,
+  );
+}
+
+/** Trace meta for an ACP reply: whether it was intermediate and how its session continued. */
+export function acpMeta(value: unknown) {
+  const source = record(value);
+  return {
+    intermediate: source?.armetiqIntermediate,
+    continuation: source?.armetiqContinuation,
+  };
+}
+
 const textMeta: Readonly<Record<string, readonly string[]>> = {
+  continuation: [
+    "initial",
+    "continued",
+    "session-closed",
+    "connection-closed",
+    "agent-stale",
+    "request-changed",
+    "no-new-messages",
+    "transcript-changed",
+    "incompatible-messages",
+    "tool-results-mismatch",
+    "turn-in-progress",
+    "busy",
+    "cache-disabled",
+    "continuation-disabled",
+    "not-attempted",
+  ],
   source: ["draft", "queue", "continue", "loop", "loopCheck", "steer"],
   reason: ["threshold", "overflow"],
   stopReason: ["stop", "length", "toolUse", "error", "aborted"],
@@ -143,7 +193,12 @@ const numericMeta = new Set([
   "workerQueueMs",
   "workerLastProgressMs",
 ]);
-const booleanMeta = new Set(["stoppedByUser", "durationMeasured", "willRetry"]);
+const booleanMeta = new Set([
+  "stoppedByUser",
+  "durationMeasured",
+  "willRetry",
+  "intermediate",
+]);
 
 export function meta(value: unknown): TraceMeta | undefined {
   const source = record(value);

@@ -1,4 +1,12 @@
-import { FileSearch, RefreshCw, SaveAll, Search, X } from "lucide-react";
+import {
+  ChevronRight,
+  FileSearch,
+  GitBranch,
+  RefreshCw,
+  SaveAll,
+  Search,
+  X,
+} from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { HoverCard } from "@/components/ui/hover-card";
@@ -70,10 +78,7 @@ export function FilesPane({
     if (openQuick > 0) onQuickOpenHandled?.();
   }, [openQuick, onQuickOpenHandled]);
   return (
-    <aside
-      aria-label="Files"
-      className="flex min-h-0 w-[min(18rem,40%)] shrink-0 flex-col border-l border-border"
-    >
+    <aside aria-label="Files" className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex h-12 shrink-0 items-center gap-1 border-b border-border pr-2 pl-4">
         <h2 className="mr-auto text-sm font-semibold">Files</h2>
         {dirty.length > 0 && (
@@ -158,10 +163,28 @@ export function FilesPane({
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {changes.omitted.length > 0 && (
-          <p className="break-words px-4 py-2 text-xs text-muted-foreground">
-            Git changes not checked for {changes.omitted.join(", ")}. Select a
-            repository to check its changes.
-          </p>
+          <details className="group mx-1.5 mt-1.5 text-xs text-muted-foreground">
+            <summary className="flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-md px-1.5 hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
+              <ChevronRight
+                aria-hidden="true"
+                className="size-3.5 shrink-0 transition-transform group-open:rotate-90"
+              />
+              <GitBranch aria-hidden="true" className="size-4 shrink-0" />
+              {changes.omitted.length}{" "}
+              {changes.omitted.length === 1 ? "repo" : "repos"} not checked for
+              changes
+            </summary>
+            <div className="py-1 pr-2 pl-7">
+              <p>Select a repository to check its changes.</p>
+              <ul className="mt-1 max-h-32 overflow-y-auto">
+                {changes.omitted.map((name) => (
+                  <li key={name} className="wrap-anywhere py-0.5">
+                    {name}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </details>
         )}
         {changes.failures.length > 0 && (
           <div className="px-4 py-2">

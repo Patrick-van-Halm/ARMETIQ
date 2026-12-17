@@ -36,6 +36,7 @@ export function useAppHotkeys({
   toggleBrowser,
   toggleApiMap,
   toggleFiles,
+  toggleFileExpand,
   toggleConsole,
   toggleSettings,
   toggleFolderMenu,
@@ -52,6 +53,8 @@ export function useAppHotkeys({
   toggleBrowser: () => void;
   toggleApiMap: () => void;
   toggleFiles: () => void;
+  /** Missing while no file is open. */
+  toggleFileExpand: (() => void) | undefined;
   toggleConsole: (() => void) | undefined;
   toggleSettings: () => void;
   toggleFolderMenu: () => void;
@@ -139,6 +142,26 @@ export function useAppHotkeys({
       disabled: !hasSession,
     },
     {
+      label: "Show prompts in conversation",
+      run: chat("show-prompts"),
+      disabled: !hasSession,
+    },
+    {
+      label: "Show bookmarked messages",
+      run: chat("show-bookmarks"),
+      disabled: !hasSession,
+    },
+    {
+      label: "Collapse tool activity",
+      run: chat("collapse-tools"),
+      disabled: !hasSession,
+    },
+    {
+      label: "Show or hide message timestamps",
+      run: chat("toggle-timestamps"),
+      disabled: !hasSession,
+    },
+    {
       label: "Quick open file",
       shortcut: "Ctrl+P",
       run: quickOpen,
@@ -149,6 +172,12 @@ export function useAppHotkeys({
       shortcut: "Ctrl+E",
       run: toggleFiles,
       disabled: !hasWorkspace,
+    },
+    {
+      label: "Expand file preview over the chat",
+      shortcut: "Ctrl+Shift+E",
+      run: () => toggleFileExpand?.(),
+      disabled: !toggleFileExpand,
     },
     {
       label: "Code Graph",

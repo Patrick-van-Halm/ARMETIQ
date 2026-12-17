@@ -3,7 +3,7 @@ import type {
   TimelineItem,
   ToolActivity,
 } from "../engine/pi-events";
-import { repoLabel } from "../engine/stack-execution";
+import { isStackReportPending, repoLabel } from "../engine/stack-execution";
 
 function explicitRepo(item: ToolActivity): string | undefined {
   const { repo, path } = item.args ?? {};
@@ -24,18 +24,21 @@ function lastPrompt(items: TimelineItem[]): number {
   return 0;
 }
 
-/** The latest direct operation per member, plus any earlier calls still running. */
+/** Current-turn assignments and direct calls, plus workers still in flight. */
 export function stackToolExecution(
   items: TimelineItem[],
   first: number | undefined,
   workers: LiveSubagent[],
 ): ExecutionRow[] {
   const start = first ?? lastPrompt(items);
+  const calls = new Set<string>();
+  const reports = new Set<string>();
   const assigned = new Set(workers.map(({ callId }) => callId));
   const recent = new Map<string, ExecutionRow>();
   const running: ExecutionRow[] = [];
   function read(item: ToolActivity) {
     item.children?.forEach(read);
+    if (item.name === "repo_work" && !item.replayedTaskId) calls.add(item.id);
     if (
       item.replayedTaskId ||
       assigned.has(item.id) ||
@@ -72,9 +75,19 @@ export function stackToolExecution(
   for (let i = start; i < items.length; i++) {
     const item = items[i];
     if (item?.kind === "tool") read(item);
+    if (item?.kind === "subagent-report") reports.add(item.run.id);
   }
   const busy = new Set(running.map(({ repoAddress }) => repoAddress));
   return [
+    ...workers.filter(
+      (worker) =>
+        !worker.repo ||
+        worker.status === "Running" ||
+        worker.status === "Queued" ||
+        worker.status === "Waiting" ||
+        isStackReportPending(worker) ||
+        (worker.callId ? calls.has(worker.callId) : reports.has(worker.id)),
+    ),
     ...running,
     ...[...recent.values()].filter(({ repoAddress }) => !busy.has(repoAddress)),
   ];

@@ -48,7 +48,6 @@ export function TranscriptMessage({
   id,
   kind,
   text,
-  searchTarget,
   showTimestamps,
   bookmarked,
   toggleBookmark,
@@ -59,7 +58,6 @@ export function TranscriptMessage({
   id: string;
   kind: "user" | "assistant" | "compaction";
   text: string;
-  searchTarget?: boolean;
   showTimestamps: boolean;
   bookmarked: boolean;
   toggleBookmark: () => void;
@@ -68,9 +66,6 @@ export function TranscriptMessage({
   running: boolean;
 }) {
   const content = useRef<HTMLDivElement>(null);
-  const [expanded, setExpanded] = useState<boolean>();
-  const long = text.length > 3000 && !running;
-  const collapsed = long && !(expanded ?? searchTarget);
   const plainText = () => {
     const paragraphs =
       content.current?.querySelectorAll<HTMLElement>("[data-reply-copy]");
@@ -102,28 +97,11 @@ export function TranscriptMessage({
       }
       className={`group/message min-w-0 scroll-mt-24 rounded-sm focus-visible:outline-2 focus-visible:outline-ring ${showTimestamps ? "" : "sm:[&_time]:opacity-0 sm:hover:[&_time]:opacity-100 sm:focus-within:[&_time]:opacity-100"}`}
     >
-      {collapsed ? (
-        <p className="whitespace-pre-wrap break-words text-sm">
-          {text.slice(0, 340)}…
-        </p>
-      ) : (
-        <div ref={content}>{children}</div>
-      )}
+      <div ref={content}>{children}</div>
       {kind !== "compaction" && (
         <div
-          className={`mt-1 flex flex-wrap items-center gap-1 text-muted-foreground ${bookmarked || long ? "" : "sm:opacity-0 sm:group-hover/message:opacity-100 sm:group-focus-within/message:opacity-100"}`}
+          className={`mt-1 flex flex-wrap items-center gap-1 text-muted-foreground ${bookmarked ? "" : "sm:opacity-0 sm:group-hover/message:opacity-100 sm:group-focus-within/message:opacity-100"}`}
         >
-          {long && (
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              aria-expanded={!collapsed}
-              onClick={() => setExpanded(collapsed)}
-            >
-              {collapsed ? "Show full message" : "Collapse message"}
-            </Button>
-          )}
           <HoverCard
             content={bookmarked ? "Remove bookmark" : "Bookmark message"}
             side="top"
@@ -149,12 +127,10 @@ export function TranscriptMessage({
                 label="Copy Markdown"
                 iconOnly
               />
-              {!collapsed && (
-                <CopyConversationText
-                  text={plainText}
-                  label="Copy reply as plain text"
-                />
-              )}
+              <CopyConversationText
+                text={plainText}
+                label="Copy reply as plain text"
+              />
             </>
           )}
           {kind === "user" && text && onDraft && (

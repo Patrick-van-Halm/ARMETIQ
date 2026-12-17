@@ -1,3 +1,4 @@
+use crate::worktree_lifecycle::{Lifecycle, Projects};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env;
@@ -24,28 +25,13 @@ pub struct Workspace {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StackMember {
-    label: String,
-    root: PathBuf,
-    path: String,
-    environment: String,
-}
-
-impl Workspace {
-    pub(crate) fn load_stack_members(&mut self) -> Result<(), String> {
-        self.stack_members = crate::stack::file_repos(self)?
-            .into_iter()
-            .map(|(label, target, path)| {
-                Ok(StackMember {
-                    root: crate::stack::virtual_member_root(&target, &path)?,
-                    label,
-                    path,
-                    environment: crate::stack::target_label(&target),
-                })
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(())
-    }
+    pub(crate) label: String,
+    pub(crate) root: PathBuf,
+    pub(crate) main_root: PathBuf,
+    pub(crate) path: String,
+    pub(crate) environment: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -110,6 +96,7 @@ pub fn create_worktree(
     name: &str,
     branch: &str,
     prefix: &str,
+    projects: &Projects,
 ) -> Result<PathBuf, String> {
     let name = name.trim();
     let name = if name.is_empty() {
@@ -172,11 +159,20 @@ pub fn create_worktree(
             &["worktree", "add", "--orphan", "-b", &branch, "--", path],
         )?,
     };
-    if remote {
-        Ok(root)
+    let root = if remote {
+        root
     } else {
-        canonical_directory(&root)
-    }
+        canonical_directory(&root)?
+    };
+    Lifecycle::new(projects, &workspace.main_root, None)
+        .after_create(&root)
+        .map_err(|error| {
+            format!(
+                "Worktree created and kept at {}. Setup failed: {error}",
+                root.display()
+            )
+        })?;
+    Ok(root)
 }
 
 fn ssh(root: &Path) -> bool {
@@ -279,34 +275,46 @@ pub fn remove_worktree(
     root: &Path,
     action: WorktreeAction,
     force: bool,
+    projects: &Projects,
 ) -> Result<WorktreeRemoval, String> {
     if root == workspace.root {
         return Err("Switch to Main or another checkout before deleting this worktree.".into());
     }
     let main = open_checkout(&workspace.main_root, &workspace.main_root)?;
-    let registered = list_checkouts(&main, directory)?
-        .into_iter()
-        .find(|checkout| checkout.root == root && checkout.worktree_action == Some(action))
-        .ok_or("This worktree's folder status changed. Refresh the worktree list and try again.")?;
-    if registered.locked {
-        return Err("This worktree is locked in Git. Unlock it before removing it.".into());
-    }
-    // A detached checkout is safe to remove only when its commit is kept by a branch or tag.
-    let unreachable = || -> Result<bool, String> {
-        let refs = [
-            "for-each-ref",
-            "--contains",
-            "HEAD",
-            "--count=1",
-            "--format=%(refname)",
-        ];
-        Ok(checked_git(root, &refs)?.stdout.is_empty())
+    let validate = || -> Result<(), String> {
+        let registered = list_checkouts(&main, directory)?
+            .into_iter()
+            .find(|checkout| checkout.root == root && checkout.worktree_action == Some(action))
+            .ok_or(
+                "This worktree's folder status changed. Refresh the worktree list and try again.",
+            )?;
+        if registered.locked {
+            return Err("This worktree is locked in Git. Unlock it before removing it.".into());
+        }
+        // A detached checkout is safe to remove only when its commit is kept by a branch or tag.
+        if registered.branch.is_none()
+            && (action == WorktreeAction::Cleanup
+                || checked_git(
+                    root,
+                    &[
+                        "for-each-ref",
+                        "--contains",
+                        "HEAD",
+                        "--count=1",
+                        "--format=%(refname)",
+                    ],
+                )?
+                .stdout
+                .is_empty())
+        {
+            return Err("ARMETIQ cannot remove this detached worktree because its commit is not on any branch or tag. Create a branch for it first.".into());
+        }
+        if action == WorktreeAction::Delete && !open_checkout(root, &workspace.main_root)?.linked {
+            return Err("Only linked worktrees can be deleted.".into());
+        }
+        Ok(())
     };
-    if registered.branch.is_none() && (action == WorktreeAction::Cleanup || unreachable()?) {
-        return Err(
-            "ARMETIQ cannot remove this detached worktree because its commit is not on any branch or tag. Create a branch for it first.".into(),
-        );
-    }
+    validate()?;
     let path = if ssh(root) {
         crate::remote_server::ssh_worktrees::linux_path(root)?
     } else {
@@ -320,9 +328,9 @@ pub fn remove_worktree(
         remove()?;
         return Ok(WorktreeRemoval::Removed);
     }
-    let checkout = open_checkout(root, &workspace.main_root)?;
-    if !checkout.linked {
-        return Err("Only linked worktrees can be deleted.".into());
+    // A force retry confirms the normal attempt, which already ran the configured cleanup.
+    if !force && Lifecycle::new(projects, &workspace.main_root, None).before_remove(root)? {
+        validate()?;
     }
     // Git's non-forced removal still deletes ignored files, so check those too.
     let status = checked_git(
@@ -631,6 +639,19 @@ fn main_worktree(root: &Path, common_dir: &Path) -> Result<PathBuf, String> {
     Ok(main_root)
 }
 
+// Run file operations in the checkout's OS: Windows Git changes file modes on
+// switch and walks the WSL network share for every untracked-file search.
+pub(crate) fn checkout_git(root: &Path, args: &[&str]) -> Result<Output, String> {
+    let Some((distro, path)) = crate::remote_server::wsl_location(root) else {
+        return git(root, args);
+    };
+    crate::remote_folders::wsl_command(&distro)?
+        .args(["git", "-C", &path])
+        .args(args)
+        .output()
+        .map_err(|error| format!("Could not run Git in WSL: {error}"))
+}
+
 pub(crate) fn git(path: &Path, args: &[&str]) -> Result<Output, String> {
     if crate::remote_server::ssh_location(path).is_some() {
         return crate::remote_server::ssh_git(path, args);
@@ -674,20 +695,35 @@ pub(crate) fn git(path: &Path, args: &[&str]) -> Result<Output, String> {
         })
 }
 
+pub(crate) fn path_rank(path: &str, query: &str) -> Option<u8> {
+    let lower = path.to_lowercase();
+    let name = lower.trim_end_matches('/').rsplit('/').next()?;
+    if name.starts_with(query) {
+        Some(0)
+    } else if lower.starts_with(query) {
+        Some(1)
+    } else if lower.contains(query) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 pub fn find_paths(root: &Path, query: &str) -> Result<Vec<String>, String> {
     if query.len() > 1024 {
         return Ok(Vec::new());
     }
-    let output = checked_git(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-    )?;
+    let args = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    let output = checkout_git(root, &args)?;
+    if !output.status.success() {
+        return Err(git_error(&args, &output));
+    }
     let query = query.replace('\\', "/").to_lowercase();
     let files = output
         .stdout
@@ -704,24 +740,7 @@ pub fn find_paths(root: &Path, query: &str) -> Result<Vec<String>, String> {
     }
     let mut matches: Vec<_> = files
         .chain(folders)
-        .filter_map(|path| {
-            let lower = path.to_lowercase();
-            let name = lower
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or(&lower);
-            let rank = if name.starts_with(&query) {
-                0
-            } else if lower.starts_with(&query) {
-                1
-            } else if lower.contains(&query) {
-                2
-            } else {
-                return None;
-            };
-            Some((rank, path))
-        })
+        .filter_map(|path| path_rank(path, &query).map(|rank| (rank, path)))
         .collect();
     matches.sort_unstable();
     matches.dedup();
@@ -833,9 +852,13 @@ mod tests {
         )
         .unwrap();
 
-        create_worktree(&workspace, &directory, "login", "fix/auth", "team/").unwrap();
-        create_worktree(&workspace, &directory, "docs", "", "team/").unwrap();
-        create_worktree(&workspace, &directory, "", "", "team/").unwrap();
+        let projects = Projects::new();
+        create_worktree(
+            &workspace, &directory, "login", "fix/auth", "team/", &projects,
+        )
+        .unwrap();
+        create_worktree(&workspace, &directory, "docs", "", "team/", &projects).unwrap();
+        create_worktree(&workspace, &directory, "", "", "team/", &projects).unwrap();
 
         let branch_at = |folder: &str| open(&directory.join(folder), true).unwrap().branch.unwrap();
         assert_eq!(branch_at("login"), "team/fix/auth");
@@ -846,7 +869,12 @@ mod tests {
             .find(|folder| folder.starts_with("armetiq-"))
             .unwrap();
         assert_eq!(branch_at(&generated), format!("team/{generated}"));
-        assert!(create_worktree(&workspace, &directory, "other", "fix/auth", "team/").is_err());
+        assert!(
+            create_worktree(
+                &workspace, &directory, "other", "fix/auth", "team/", &projects
+            )
+            .is_err()
+        );
         assert!(!directory.join("other").exists());
         let login = canonical_directory(&directory.join("login")).unwrap();
         rename_worktree(&workspace, &login, "team/fix/auth", "team/fix/Auth").unwrap();
@@ -951,7 +979,14 @@ mod tests {
         );
         let remove = |name: &str| {
             let root = canonical_directory(&fixture.path().join(name)).unwrap();
-            remove_worktree(&workspace, &managed, &root, WorktreeAction::Delete, false)
+            remove_worktree(
+                &workspace,
+                &managed,
+                &root,
+                WorktreeAction::Delete,
+                false,
+                &Projects::new(),
+            )
         };
         assert!(remove("lost").is_err());
         assert!(matches!(remove("kept"), Ok(WorktreeRemoval::Removed)));

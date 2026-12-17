@@ -47,7 +47,8 @@ pub(super) fn search(
             &mut names,
         )?;
     } else if let Some(label) = member {
-        let (root, _) = super::locate(workspace, label)?;
+        let (root, _) = super::stack_member(workspace, label)?
+            .ok_or("This project is no longer in the stack.")?;
         search_root(
             &root,
             &format!("{label}/"),

@@ -1,10 +1,12 @@
 import type { SubagentReport, ToolActivity } from "../engine/pi-events";
+import { flowReportText, type Reviews } from "./agent-flow-view";
 import { Markdown } from "./lazy-markdown";
 import { formatDuration } from "./reply-stats";
 import {
   SubagentRowView,
   subagentDetails,
   subagentLabel,
+  workerLabel,
 } from "./subagent-row";
 import { SubagentTranscript } from "./subagent-transcript";
 
@@ -40,8 +42,11 @@ export function DelegationRow({ item }: { item: ToolActivity }) {
       : undefined;
   return (
     <SubagentRowView
-      label={subagent?.repo ?? subagentLabel(id, name)}
-      details={subagentDetails(subagent)}
+      label={
+        subagent?.repo ??
+        (subagent?.caseName ? workerLabel(subagent) : subagentLabel(id, name))
+      }
+      details={subagentDetails(subagent, task)}
       summary={task}
       status={
         failed
@@ -65,14 +70,24 @@ export function DelegationRow({ item }: { item: ToolActivity }) {
 }
 
 /** A subagent reporting back: its answer, its question, or why it stopped. */
-export function ReportRow({ item }: { item: SubagentReport }) {
-  const { run, status, text, durationMs } = item;
+export function ReportRow({
+  item,
+  reviews,
+}: {
+  item: SubagentReport;
+  /** What a flow validator reviews; the provider detail shows when expanded. */
+  reviews?: Reviews | undefined;
+}) {
+  const { run, status, durationMs } = item;
+  const text = flowReportText(run, item.text);
   const failed =
     status === "Failed" || status === "Stopped" || status === "Timed out";
   return (
     <SubagentRowView
-      label={run.repo ?? subagentLabel(run.id, run.name)}
-      details={subagentDetails(run)}
+      label={workerLabel(run)}
+      details={[reviews?.summary, subagentDetails(run)]
+        .filter(Boolean)
+        .join(" · ")}
       summary={firstLine(text)}
       status={outcomes[status]}
       tone={failed ? "error" : status === "Waiting" ? "active" : "muted"}
@@ -85,6 +100,9 @@ export function ReportRow({ item }: { item: SubagentReport }) {
         )
       }
     >
+      {reviews && (
+        <p className="wrap-anywhere text-muted-foreground">{reviews.detail}</p>
+      )}
       {/* Repository reports can add verified PR evidence not present in the transcript. */}
       {run.repo || !run.transcript.length ? (
         failed ? (

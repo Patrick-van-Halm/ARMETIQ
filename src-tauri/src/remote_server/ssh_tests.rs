@@ -27,10 +27,12 @@ export default function () {
   const skill = join(dirname(process.env.ARMETIQ_PROBE_SKILL), "notes.txt");
   const found = [helper, read(process.env.ARMETIQ_PROBE_SETTING), read(skill), read(join(dir, "history.txt"))];
   writeFileSync(join(dir, "probe.txt"), found.join("|"));
-  let seen;
+  let seen, seenLimits;
   setInterval(() => {
     const speed = read(process.env.ARMETIQ_SPEED_FILE);
     if (speed !== seen) writeFileSync(join(dir, "speed-seen.txt"), (seen = speed));
+    const limits = read(process.env.ARMETIQ_CONTEXT_LIMITS);
+    if (limits !== seenLimits) writeFileSync(join(dir, "limits-seen.txt"), (seenLimits = limits));
   }, 100);
 }
 "#;
@@ -50,6 +52,25 @@ fn wait_for(path: &Path, expected: &str) {
 
 fn setting(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}; see the module comment"))
+}
+
+fn check_context_updates(data: &Path, session: &Path) {
+    let seen = session.join("limits-seen.txt");
+    wait_for(&seen, "[]");
+    let mut limits = crate::context_limits::Limits::load(data).unwrap();
+    limits
+        .set("test".into(), "fixture".into(), Some(64_000), 128_000)
+        .unwrap();
+    limits.sync().unwrap();
+    wait_for(
+        &seen,
+        r#"[{"provider":"test","id":"fixture","tokens":64000}]"#,
+    );
+    limits
+        .set("test".into(), "fixture".into(), None, 128_000)
+        .unwrap();
+    limits.sync().unwrap();
+    wait_for(&seen, "[]");
 }
 
 #[test]
@@ -123,6 +144,10 @@ fn runs_an_ssh_session_with_copied_files_and_a_mirrored_session_folder() {
         .arg(skill.join("SKILL.md"))
         .env("ARMETIQ_SESSION_DIR", &session)
         .env("ARMETIQ_SPEED_FILE", &speed)
+        .env(
+            "ARMETIQ_CONTEXT_LIMITS",
+            crate::context_limits::path(data.path()),
+        )
         .env("ARMETIQ_PROBE_SETTING", &probe_setting)
         .env("ARMETIQ_PROBE_SKILL", skill.join("SKILL.md"));
     let (mut child, stdin, mut stdout) = spawn_remote(
@@ -146,6 +171,8 @@ fn runs_an_ssh_session_with_copied_files_and_a_mirrored_session_folder() {
     fs::remove_file(&speed).unwrap();
     crate::remote_server::sync_session_file(&speed).unwrap();
     wait_for(&session.join("speed-seen.txt"), "missing");
+
+    check_context_updates(data.path(), &session);
 
     drop(stdin);
     child.stop();

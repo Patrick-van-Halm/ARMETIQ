@@ -1,7 +1,9 @@
 use std::{
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     io::Read,
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 use serde::Serialize;
@@ -14,6 +16,7 @@ pub mod media;
 mod mutations;
 mod search;
 mod shell_actions;
+mod stack_files;
 mod stack_status;
 mod state;
 
@@ -41,6 +44,9 @@ pub struct FilePreview {
     /// The MIME type of an image, audio, video or PDF the webview can show.
     #[serde(skip_serializing_if = "Option::is_none")]
     media: Option<&'static str>,
+    /// A change token when the displayed text doesn't represent the full file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
 }
 
 /// Resolves a workspace-relative path and refuses anything outside the root.
@@ -79,12 +85,16 @@ fn list(root: &Path, relative: &str) -> Result<Vec<Entry>, String> {
     } else {
         local_entries(&resolve(root, relative)?)?
     };
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+fn sort_entries(entries: &mut [Entry]) {
     entries.sort_by(|a, b| {
         b.dir
             .cmp(&a.dir)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    Ok(entries)
 }
 
 fn local_entries(dir: &Path) -> Result<Vec<Entry>, String> {
@@ -105,36 +115,60 @@ fn local_entries(dir: &Path) -> Result<Vec<Entry>, String> {
 }
 
 fn preview(root: &Path, relative: &str) -> Result<FilePreview, String> {
-    let (bytes, size) = read_prefix(root, relative, PREVIEW_LIMIT)?;
-    if let Some(mime) = media::mime(&bytes).filter(|_| size <= media::LIMIT) {
+    let (bytes, size, modified) = read_prefix_with_modified(root, relative, PREVIEW_LIMIT)?;
+    let mime = media::mime(&bytes).filter(|_| size <= media::LIMIT);
+    let revision = (mime.is_some()
+        || size > PREVIEW_LIMIT
+        || is_binary(&bytes)
+        || std::str::from_utf8(&bytes).is_err())
+    .then(|| {
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        if size > PREVIEW_LIMIT {
+            modified.hash(&mut hasher);
+        }
+        format!("{:016x}", hasher.finish())
+    });
+    if let Some(mime) = mime {
         return Ok(FilePreview {
             text: None,
             size,
             truncated: false,
             editable: false,
             media: Some(mime),
+            revision,
         });
     }
     let mut preview = text_preview(bytes, size);
+    preview.revision = revision;
     preview.editable = preview.editable && mutations::save_target(root, relative).is_ok();
     Ok(preview)
 }
 
 fn read_prefix(root: &Path, relative: &str, limit: u64) -> Result<(Vec<u8>, u64), String> {
+    read_prefix_with_modified(root, relative, limit).map(|(bytes, size, _)| (bytes, size))
+}
+
+fn read_prefix_with_modified(
+    root: &Path,
+    relative: &str,
+    limit: u64,
+) -> Result<(Vec<u8>, u64, Option<SystemTime>), String> {
     if crate::remote_server::ssh_location(root).is_some() {
         return crate::remote_server::ssh_read_file(root, relative, limit)?
+            .map(|(bytes, size)| (bytes, size, None))
             .ok_or_else(|| "This file no longer exists.".into());
     }
     let path = resolve(root, relative)?;
-    let (file, size) = open_regular_file(&path)?;
+    let (file, metadata) = open_regular_file(&path)?;
     let mut bytes = Vec::new();
     file.take(limit)
         .read_to_end(&mut bytes)
         .map_err(|err| format!("Could not read this file: {err}"))?;
-    Ok((bytes, size))
+    Ok((bytes, metadata.len(), metadata.modified().ok()))
 }
 
-fn open_regular_file(path: &Path) -> Result<(fs::File, u64), String> {
+fn open_regular_file(path: &Path) -> Result<(fs::File, fs::Metadata), String> {
     let metadata_error = |err| format!("Could not read this file: {err}");
     let not_file = "Only regular files can be opened.";
     if !fs::metadata(path).map_err(metadata_error)?.is_file() {
@@ -154,7 +188,7 @@ fn open_regular_file(path: &Path) -> Result<(fs::File, u64), String> {
     if !metadata.is_file() {
         return Err(not_file.into());
     }
-    Ok((file, metadata.len()))
+    Ok((file, metadata))
 }
 
 fn is_binary(bytes: &[u8]) -> bool {
@@ -170,6 +204,7 @@ fn text_preview(bytes: Vec<u8>, size: u64) -> FilePreview {
         size,
         truncated,
         media: None,
+        revision: None,
     }
 }
 
@@ -186,26 +221,62 @@ fn stack_path(path: &str) -> (&str, &str) {
     path.split_once('/').unwrap_or((path, ""))
 }
 
-/// The folder holding a workspace-relative path and the path inside it.
-/// A stack shows each repository as a top-level folder named by its label.
+fn stack_member(workspace: &Workspace, path: &str) -> Result<Option<(PathBuf, String)>, String> {
+    let (name, rest) = stack_path(path);
+    let Some((_, target, path)) = crate::stack::file_repos(workspace)?
+        .into_iter()
+        .find(|(label, _, _)| label == name)
+    else {
+        return Ok(None);
+    };
+    let root = match target {
+        Target::Ssh { .. } => crate::remote_server::ssh_member_root(target, &path)?,
+        _ => crate::stack::virtual_member_root(&target, &path)?,
+    };
+    Ok(Some((root, rest.to_owned())))
+}
+
 fn locate(workspace: &Workspace, path: &str) -> Result<(PathBuf, String), String> {
     if workspace.stack_name.is_none() {
         return Ok((workspace.root.clone(), path.to_owned()));
     }
-    if path.is_empty() {
-        return Err("Choose a project in the stack first.".into());
+    if let Some(location) = stack_member(workspace, path)? {
+        return Ok(location);
     }
-    let (name, rest) = stack_path(path);
-    crate::stack::member_roots(workspace)?
-        .into_iter()
-        .find(|(label, _)| label == name)
-        .map(|(_, root)| (root, rest.to_owned()))
-        .ok_or_else(|| "This project is no longer in the stack.".into())
+    stack_files::location(&workspace.main_root, path)
+}
+
+pub(crate) fn shared_stack_paths(
+    root: &Path,
+    members: &[(String, Target, String)],
+    query: &str,
+) -> Result<Vec<(u8, String)>, String> {
+    let mut pending = vec![String::new()];
+    let mut matches = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for entry in stack_files::list(root, dir.trim_end_matches('/'))? {
+            if dir.is_empty() && members.iter().any(|(label, _, _)| *label == entry.name) {
+                continue;
+            }
+            let mut path = format!("{dir}{}", entry.name);
+            if entry.dir {
+                pending.push(format!("{path}/"));
+                path.push('/');
+            }
+            if let Some(rank) = crate::workspace::path_rank(&path, query) {
+                matches.push((rank, path));
+            }
+        }
+    }
+    Ok(matches)
 }
 
 fn list_in(workspace: &Workspace, path: &str) -> Result<Vec<Entry>, String> {
-    if workspace.stack_name.is_some() && path.is_empty() {
-        return Ok(crate::stack::file_repos(workspace)?
+    if workspace.stack_name.is_none() {
+        return list(&workspace.root, path);
+    }
+    if path.is_empty() {
+        let mut projects: Vec<_> = crate::stack::file_repos(workspace)?
             .into_iter()
             .map(|(name, target, _)| Entry {
                 name,
@@ -213,10 +284,16 @@ fn list_in(workspace: &Workspace, path: &str) -> Result<Vec<Entry>, String> {
                 project: true,
                 read_only: matches!(target, Target::Ssh { .. }),
             })
-            .collect());
+            .collect();
+        let mut ordinary = stack_files::list(&workspace.main_root, "")?;
+        ordinary.retain(|entry| !projects.iter().any(|project| project.name == entry.name));
+        projects.extend(ordinary);
+        return Ok(projects);
     }
-    let (root, rest) = locate(workspace, path)?;
-    list(&root, &rest)
+    if let Some((root, rest)) = stack_member(workspace, path)? {
+        return list(&root, &rest);
+    }
+    stack_files::list(&workspace.main_root, path)
 }
 
 #[derive(Default, Serialize)]
@@ -232,17 +309,18 @@ struct MemberFailure {
     detail: String,
 }
 
-fn changes_in(workspace: &Workspace, stack_member: Option<&str>) -> Result<GitChanges, String> {
+fn changes_in(workspace: &Workspace, member: Option<&str>) -> Result<GitChanges, String> {
     let mut result = GitChanges::default();
     if workspace.stack_name.is_none() {
         result.files = git_changes::changes(&workspace.root)?;
         return Ok(result);
     }
-    if let Some(label) = stack_member {
+    if let Some(label) = member {
         if label.contains('/') {
             return Err("Choose a project in the stack first.".into());
         }
-        let (root, _) = locate(workspace, label)?;
+        let (root, _) =
+            stack_member(workspace, label)?.ok_or("This project is no longer in the stack.")?;
         match member_changes(label, &root) {
             Ok(files) => result.files = files,
             Err(detail) => result.failures.push(MemberFailure {
@@ -283,10 +361,16 @@ fn writable_location(
         return locate(workspace, path);
     }
     let (label, rest) = stack_path(path);
-    Ok((
-        crate::stack::validated_file_root(workspace, label, trust)?,
-        rest.to_owned(),
-    ))
+    if crate::stack::file_repos(workspace)?
+        .iter()
+        .any(|(name, _, _)| name == label)
+    {
+        return Ok((
+            crate::stack::validated_file_root(workspace, label, trust)?,
+            rest.to_owned(),
+        ));
+    }
+    stack_files::location(&workspace.main_root, path)
 }
 
 fn mutate_in(
@@ -307,8 +391,16 @@ fn mutate_in(
         }
         (_, _, other) => other,
     };
-    let (root, rest) = writable_location(workspace, path, trust)?;
-    mutations::mutate(&root, &rest, action, destination)
+    let (root, rest) = if workspace.stack_name.is_some() {
+        let (label, rest) = stack_path(path);
+        (
+            crate::stack::validated_file_root(workspace, label, trust)?,
+            rest,
+        )
+    } else {
+        (workspace.root.clone(), path)
+    };
+    mutations::mutate(&root, rest, action, destination)
 }
 
 #[tauri::command]
@@ -492,10 +584,26 @@ pub async fn write_workspace_file(
     let host = host.inner().clone();
     let trust = crate::app_data(&app)?.join("ssh");
     run_blocking(move || {
-        let (root, rest) = writable_location(&selected(&host, &workspace_root)?, &path, &trust)?;
-        mutations::write_file(&root, &rest, &text, base.as_deref())
+        write_in(
+            &selected(&host, &workspace_root)?,
+            &trust,
+            &path,
+            &text,
+            base.as_deref(),
+        )
     })
     .await
+}
+
+fn write_in(
+    workspace: &Workspace,
+    trust: &Path,
+    path: &str,
+    text: &str,
+    base: Option<&str>,
+) -> Result<(), String> {
+    let (root, rest) = writable_location(workspace, path, trust)?;
+    mutations::write_file(&root, &rest, text, base)
 }
 
 #[test]

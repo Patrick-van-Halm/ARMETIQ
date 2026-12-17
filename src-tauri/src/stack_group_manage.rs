@@ -1,12 +1,38 @@
 use super::{
     GROUP, Group, Member, Runner, Stack, Target, Workspace, error, group_destination, is_stack,
-    member_indices, same_host, same_path, snapshot, stack_git,
+    member_indices, member_project_root, named_file_members, same_host, same_path, snapshot,
+    stack_git, target_label, virtual_member_root,
 };
-use crate::remote_server::{ssh_location, wsl_location};
+use crate::{
+    remote_server::{ssh_location, wsl_location},
+    workspace::StackMember,
+    worktree_lifecycle::{Lifecycle, Projects},
+};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+pub(super) fn workspace_members(
+    stack: &Stack,
+    members: &[Member],
+) -> Result<Vec<StackMember>, String> {
+    let indices = member_indices(stack, members)?;
+    named_file_members(members.to_vec())
+        .into_iter()
+        .zip(indices)
+        .map(|((label, member), index)| {
+            let source = &stack.members[index];
+            Ok(StackMember {
+                label,
+                root: virtual_member_root(&member.target, &member.path)?,
+                main_root: member_project_root(source)?,
+                environment: target_label(&member.target),
+                path: member.path,
+            })
+        })
+        .collect()
+}
 
 pub(crate) struct GroupManagement {
     root: PathBuf,
@@ -176,9 +202,22 @@ impl GroupManagement {
         Ok(new.into())
     }
 
-    pub(crate) fn remove(&self, data: &Path) -> Result<(), String> {
+    pub(crate) fn remove(&self, data: &Path, projects: &Projects) -> Result<(), String> {
+        let trust = data.join("ssh");
         self.manage(data, |members| {
-            stack_git::remove_group(members, &self.group.branch)
+            stack_git::remove_group(members, &self.group.branch, |index| {
+                let member = &self.group.members[index];
+                let source = &self.stack.members[self.indices[index]];
+                let main = member_project_root(source)?;
+                let root = virtual_member_root(&member.target, &member.path)?;
+                let runner = Runner {
+                    target: &member.target,
+                    trust_dir: &trust,
+                };
+                Lifecycle::new(projects, &main, Some(&runner))
+                    .before_remove(&root)
+                    .map(drop)
+            })
         })?;
         fs::remove_file(self.root.join(GROUP)).map_err(|e| {
             error(

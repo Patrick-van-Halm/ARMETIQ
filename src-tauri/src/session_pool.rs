@@ -42,6 +42,10 @@ impl Spare {
     pub(crate) fn root(&self) -> &Path {
         &self.session.root
     }
+
+    pub(crate) fn main_root(&self) -> &Path {
+        &self.session.main_root
+    }
 }
 
 /// Starts the Pi engine for a checkout session. A muted engine stays silent until it is replayed.

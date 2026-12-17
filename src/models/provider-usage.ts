@@ -1,12 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { record } from "../engine/pi-events";
+import { afterModelRefresh, queueProviderRead } from "./model-refresh";
 
 export type UsageWindow = {
   label: string;
   usedPercent: number;
   resetsAt: number | null;
+  periodSeconds: number | null;
+  scope: { kind: "model" | "resource"; id: string } | null;
 };
 export type UsageReset = {
   id: string;
@@ -33,11 +36,18 @@ function readWindow(value: unknown): UsageWindow[] {
   const label = text(item?.label);
   const usedPercent = number(item?.usedPercent);
   if (!label || usedPercent === null) return [];
+  const scope = record(item?.scope);
+  const id = text(scope?.id);
+  const kind = scope?.kind;
+  const period = number(item?.periodSeconds);
   return [
     {
       label,
       usedPercent: Math.max(0, Math.min(100, usedPercent)),
       resetsAt: number(item?.resetsAt) || null,
+      periodSeconds: period !== null && period > 0 ? period : null,
+      scope:
+        id && (kind === "model" || kind === "resource") ? { kind, id } : null,
     },
   ];
 }
@@ -72,58 +82,193 @@ function readUsage(value: unknown): ProviderUsage | null {
   };
 }
 
-// One store for the app: every engine reports the same accounts.
-let usage: Record<string, ProviderUsage> = {};
-const subscribers = new Set<() => void>();
-let started = false;
+type UsageStatus = {
+  refreshing: boolean;
+  failed: boolean;
+  hoverRefreshMs: number | null;
+};
+const empty: {
+  readings: Record<string, ProviderUsage>;
+  statuses: Record<string, UsageStatus>;
+} = { readings: {}, statuses: {} };
+type UsageSnapshot = typeof empty & {
+  sourceId: string;
+  versions: Record<string, number>;
+};
+const sessions = new Map<string, UsageSnapshot>();
+export type UsageAccount = {
+  sourceId: string;
+  provider: string;
+  revision: string | null;
+};
+const invalidations = new Map<
+  string,
+  { publishedAt: number; revision: string | null }
+>();
+const accountListeners = new Set<(account: UsageAccount) => void>();
 
-function merge(entries: unknown[]) {
-  const next = { ...usage };
-  for (const entry of entries) {
-    const reading = readUsage(entry);
-    if (
-      reading &&
-      reading.updatedAt >= (next[reading.provider]?.updatedAt ?? 0)
-    )
-      next[reading.provider] = reading;
-  }
-  usage = next;
+export function isCurrentUsageAccount(account: UsageAccount) {
+  const latest = invalidations.get(`${account.sourceId}:${account.provider}`);
+  return !latest || latest.revision === account.revision;
+}
+
+export function watchUsageAccounts(listener: (account: UsageAccount) => void) {
+  accountListeners.add(listener);
+  start().catch(() => undefined);
+  return () => {
+    accountListeners.delete(listener);
+  };
+}
+const loading = new Set<string>();
+const subscribers = new Set<() => void>();
+let listener: Promise<() => void> | undefined;
+
+function notifySubscribers() {
   for (const notify of subscribers) notify();
 }
 
-function start() {
-  if (started) return;
-  started = true;
-  invoke<unknown>("provider_usage").then(
-    (saved) => merge(Object.values(record(saved) ?? {})),
-    () => {
-      // Readings still arrive from the engine.
-    },
-  );
-  void listen<unknown>("provider-usage", ({ payload }) => {
-    if (Array.isArray(payload)) merge(payload);
+function receiveUsage(payload: unknown, snapshot = false) {
+  const event = record(payload);
+  const processId = text(event?.processId);
+  const update = record(event?.update);
+  const provider = text(update?.provider);
+  const sourceId = text(update?.sourceId);
+  const publishedAt = number(update?.publishedAt);
+  if (!processId || !provider || !sourceId || publishedAt === null) return;
+  const session = sessions.get(processId);
+  const previous = session?.sourceId === sourceId ? session : undefined;
+  const key = `${sourceId}:${provider}`;
+  const revision = text(update?.revision);
+  const invalidation = invalidations.get(key);
+  const invalidated = update?.invalidated === true;
+  const version = previous?.versions[provider] ?? 0;
+  if (
+    (invalidation &&
+      (publishedAt < invalidation.publishedAt ||
+        (!invalidated && revision !== invalidation.revision))) ||
+    publishedAt < version ||
+    (snapshot && publishedAt === version)
+  )
+    return;
+  // A prior account's live event may arrive at or after the invalidation timestamp.
+  // Reconnecting clears cached views on the same host and revision, not on other hosts.
+  if (invalidated && (!invalidation || revision !== invalidation.revision)) {
+    invalidations.set(key, { publishedAt, revision });
+    for (const [id, view] of sessions) {
+      if (view.sourceId !== sourceId || id === processId) continue;
+      const { [provider]: _reading, ...readings } = view.readings;
+      const { [provider]: _status, ...statuses } = view.statuses;
+      sessions.set(id, {
+        ...view,
+        readings,
+        statuses,
+        versions: { ...view.versions, [provider]: publishedAt },
+      });
+    }
+    for (const listener of accountListeners)
+      listener({ sourceId, provider, revision });
+  }
+  const readings = { ...previous?.readings };
+  const statuses = { ...previous?.statuses };
+  const reading = readUsage(update?.reading);
+  if (reading?.provider === provider) readings[provider] = reading;
+  else delete readings[provider];
+  if (update?.connected === true) {
+    statuses[provider] = {
+      refreshing: update.refreshing === true,
+      failed: update.failed === true,
+      hoverRefreshMs: number(update.hoverRefreshMs),
+    };
+  } else {
+    delete statuses[provider];
+  }
+  sessions.set(processId, {
+    sourceId,
+    readings,
+    statuses,
+    versions: { ...previous?.versions, [provider]: publishedAt },
   });
+  notifySubscribers();
+}
+
+function start() {
+  listener ??= listen<unknown>("provider-usage", ({ payload }) =>
+    receiveUsage(payload),
+  ).catch((error: unknown) => {
+    listener = undefined;
+    throw error;
+  });
+  return listener;
 }
 
 function subscribe(notify: () => void) {
-  start();
   subscribers.add(notify);
+  start().catch(() => undefined);
   return () => subscribers.delete(notify);
 }
 
-/** The latest usage reading for each provider that reports one. */
-export function useProviderUsage() {
-  return useSyncExternalStore(subscribe, () => usage);
+/** Latest readings and refresh state for a single engine process. */
+export function useProviderUsage(processId: string | undefined) {
+  useEffect(() => {
+    if (!processId || loading.has(processId)) return;
+    loading.add(processId);
+    // Listen before loading to pick up the first usage event even during startup.
+    void start()
+      .then(() => invoke<unknown>("provider_usage", { processId }))
+      .then((updates) => {
+        if (!Array.isArray(updates)) return;
+        for (const update of updates) receiveUsage({ processId, update }, true);
+      })
+      .catch(() => undefined)
+      .finally(() => loading.delete(processId));
+  }, [processId]);
+  return useSyncExternalStore(
+    subscribe,
+    () => (processId ? sessions.get(processId) : undefined) ?? empty,
+  );
 }
 
-/** Asks the engine for fresh readings; they arrive through the store. */
-export function refreshProviderUsage() {
-  return invoke("refresh_provider_usage");
+/** Asks the active engine for the given providers, or all providers if omitted. */
+export async function refreshProviderUsage(
+  processId: string | undefined,
+  providers?: string[],
+) {
+  if (!processId || providers?.length === 0) return;
+  try {
+    await start();
+    await queueProviderRead(() =>
+      invoke("refresh_provider_usage", { processId, providers }),
+    );
+  } catch (error) {
+    const session = sessions.get(processId);
+    if (session && providers) {
+      const statuses = { ...session.statuses };
+      for (const provider of providers) {
+        if (statuses[provider] && !statuses[provider].refreshing) {
+          statuses[provider] = { ...statuses[provider], failed: true };
+        }
+      }
+      sessions.set(processId, { ...session, statuses });
+      notifySubscribers();
+    }
+    throw error;
+  }
 }
 
-export async function redeemUsageReset(provider: string, credit: string) {
+export async function redeemUsageReset(
+  processId: string | undefined,
+  provider: string,
+  credit: string,
+) {
+  if (!processId)
+    return { ok: false, message: "Open a session to use a reset." };
+  await afterModelRefresh();
   const result = record(
-    await invoke<unknown>("redeem_usage_reset", { provider, credit }),
+    await invoke<unknown>("redeem_usage_reset", {
+      processId,
+      provider,
+      credit,
+    }),
   );
   return {
     ok: result?.ok === true,

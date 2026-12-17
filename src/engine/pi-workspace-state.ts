@@ -1,18 +1,17 @@
 import type { ChatImage } from "./chat-image";
+import type { ChatQuota } from "./chat-quota";
 import {
   emptyLoopPlan,
   type LoopPlan,
   type LoopStep,
 } from "./iterative-prompt";
-import {
-  type AssistantAuthor,
-  type CheckoutSessions,
-  claudeLimitReply,
-  claudeLimitSummary,
-  type LiveSubagent,
-  type PiDialog,
-  type TimelineItem,
-  type Workspace,
+import type {
+  AssistantAuthor,
+  CheckoutSessions,
+  LiveSubagent,
+  PiDialog,
+  TimelineItem,
+  Workspace,
 } from "./pi-events";
 
 export type AgentTarget = {
@@ -21,12 +20,29 @@ export type AgentTarget = {
   effort: string;
   speed: string;
 };
-export type AgentCase = AgentTarget & { name: string; description: string };
+/** Leaf helpers an orchestrator or case may start; `max` counts new helpers per run, 0 means no limit. */
+export type AgentSubagent = Omit<AgentTarget, "speed"> & {
+  speed?: string;
+  max: number;
+};
+/** A target that may start subagents; absent `subagent` means off. */
+export type AgentRole = AgentTarget & { subagent?: AgentSubagent };
+export type AgentCase = AgentRole & {
+  name: string;
+  description: string;
+  /** A validator receives all earlier reports on its route unless filtered; [] sends none. */
+  dependsOn?: string[];
+  /** Flow cases only; absent means stop at a provider usage limit. */
+  onQuota?: { kind: "wait" } | { kind: "fallback"; target: AgentTarget };
+};
+/** One assignable agent and its ordered validator names. */
+export type AgentRoute = { agent: string; validators: string[] };
 export type AgentProfile = {
   id: string;
   name: string;
-  orchestrator: AgentTarget;
+  orchestrator: AgentRole;
   cases: AgentCase[];
+  flow?: { routes: AgentRoute[] };
 };
 
 export type ModelSettings = {
@@ -48,6 +64,7 @@ export type ModelSettings = {
   active: { provider: string; id: string } | null;
   choiceExplanation?: string;
   fallbackWarning?: string;
+  ultrafastUnverified?: boolean;
   activeContextWindow: number | null;
   supportsImages: boolean;
   efforts: string[];
@@ -162,16 +179,20 @@ export type SessionView = {
   /** The run is stopping so the pending steers can be sent as the next prompt. */
   sendNow: boolean;
   loopPlan: LoopPlan;
+  /** The model or agent of the last sent message; a cached chat returns to it. */
+  sentModel: Extract<ModelSettingsChange, { kind: "model" | "agent" }> | null;
   run: {
     prompt: string;
     images?: ChatImage[];
     firstItem: number;
     queuedId?: string;
     loop?: LoopStep;
+    continuingQuota?: boolean;
   } | null;
   agentStarted: boolean;
   stopping: boolean;
   replyError: string | null;
+  chatQuota: ChatQuota | null;
   error: string | null;
   notice: {
     message: string;
@@ -239,10 +260,12 @@ export const emptySession: SessionView = {
   recall: null,
   sendNow: false,
   loopPlan: emptyLoopPlan,
+  sentModel: null,
   run: null,
   agentStarted: false,
   stopping: false,
   replyError: null,
+  chatQuota: null,
   error: null,
   notice: null,
   dialogs: [],
@@ -348,14 +371,6 @@ export function canConnectProvider(state: Model): boolean {
   return Boolean(
     state.session?.connected && state.session.ready && canUseSession(state),
   );
-}
-
-/** Claude usage-limit text, shown only while a Claude model is active. */
-export function claudeLimit(state: SessionView): string | null {
-  if (state.modelSettings?.active?.provider !== "claude-code") return null;
-  return state.error
-    ? claudeLimitSummary(state.error)
-    : claudeLimitReply(state.items);
 }
 
 export function canCompose(state: Model): boolean {

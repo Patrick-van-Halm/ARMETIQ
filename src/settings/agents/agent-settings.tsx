@@ -81,7 +81,7 @@ export function AgentSettings({
             Agents
           </h2>
           <p className="mt-0.5 text-sm text-muted-foreground">
-            Save model combinations to pick in chat.
+            Create agent profiles and their workflows to use in chat.
           </p>
         </div>
         {!draft && defaultModel && (
@@ -180,8 +180,10 @@ export function AgentSettings({
                   </p>
                   <p className="wrap-anywhere text-xs text-muted-foreground">
                     {model?.name ?? profile.orchestrator.id} ·{" "}
-                    {profile.cases.length}{" "}
-                    {profile.cases.length === 1 ? "case" : "cases"}
+                    {profile.flow?.routes.length ?? profile.cases.length}{" "}
+                    {(profile.flow?.routes.length ?? profile.cases.length) === 1
+                      ? "agent"
+                      : "agents"}
                   </p>
                 </div>
                 <Button

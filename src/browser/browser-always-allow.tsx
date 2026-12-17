@@ -6,7 +6,7 @@ import { BrowserHomePageSetting } from "./browser-home-page";
 
 const key = "armetiq:browser-always-allow";
 const changed = "armetiq:browser-always-allow-changed";
-const read = () => desktopPreferences.read(key) === "true";
+const read = () => (desktopPreferences.read(key) ?? "true") === "true";
 export const browserAlwaysAllowed = read;
 
 function subscribe(onChange: () => void) {
@@ -39,9 +39,9 @@ export function BrowserAlwaysAllowSetting() {
             id="browser-always-allow-scope"
             className="mt-1 text-sm text-muted-foreground"
           >
-            Let agents open, read, screenshot, click and type in the Browser tab
-            without asking. Sign-ins, diagnostics, and device previews always
-            ask. Turn this off to approve each action.
+            Let agents use the Browser tab without asking, including diagnostics
+            and device previews. You handle sign-ins. Sites marked “Always ask”
+            still require approval.
           </p>
         </div>
         <Switch

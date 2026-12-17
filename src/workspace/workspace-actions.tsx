@@ -137,8 +137,8 @@ export function WorkspaceActions({
   return (
     <>
       <DropdownMenu onOpenChange={loadScripts}>
-        <DropdownMenuTrigger asChild>
-          <HoverCard content={"Actions"} align="end">
+        <HoverCard content="Actions" align="end">
+          <DropdownMenuTrigger asChild>
             <Button
               ref={trigger}
               size="sm"
@@ -150,8 +150,8 @@ export function WorkspaceActions({
               <span className="hidden @sm:inline">Actions</span>
               <ChevronDown aria-hidden="true" className="size-3" />
             </Button>
-          </HoverCard>
-        </DropdownMenuTrigger>
+          </DropdownMenuTrigger>
+        </HoverCard>
         <DropdownMenuContent
           align="end"
           collisionPadding={8}

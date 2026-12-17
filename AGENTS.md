@@ -4,6 +4,16 @@
 
 ARMETIQ is its own product, built on Pi. Use **ARMETIQ** as the product name in user-facing copy. Refer to the **Pi engine** only when explaining engine-specific status or troubleshooting, such as “Starting Pi engine…”. Keep upstream names accurate in technical references.
 
+## Shared paths
+
+When workflows make the same decisions and have the same effects, route them through one implementation. Before adding a parallel path, trace the existing callers and check whether they can share the same validation, state transitions and error handling. Keep genuinely different behavior at the boundary and explain why it differs. Similar names or shapes alone are not a reason to couple unrelated workflows.
+
+## Provider behavior
+
+Use one execution, recovery, settings and reporting path for all providers and models. Express differences as capabilities or normalized events at the provider boundary. Keep authentication, protocol translation, billing and quota detection with the adapter that understands them.
+
+Before adding a provider or model exception, identify the protocol requirement or reproducible failure that makes the shared behavior unsuitable. Keep the exception narrow and record the reason beside it. Require comparative benchmark evidence for model-specific prompt or routing optimizations.
+
 ## Validation
 
 Verify assumptions about the project, environment, and behavior before relying on them. Reuse a routine check only if you verified the same thing in the current conversation no more than five messages back and nothing relevant has changed. Run the required completion checks on the final changes regardless.

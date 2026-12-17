@@ -64,7 +64,12 @@ fn settings_patch(app: &AppHandle, args: &Value) -> Result<Value, String> {
 }
 
 fn read_profiles(app: &AppHandle) -> Result<Vec<Profile>, String> {
-    Ok(model_settings::agents::read(&app_data(app)?.join(PROFILES_FILE))?.unwrap_or_default())
+    let profiles: Vec<Profile> =
+        model_settings::agents::read(&app_data(app)?.join(PROFILES_FILE))?.unwrap_or_default();
+    Ok(profiles
+        .into_iter()
+        .map(Profile::without_flow_options)
+        .collect())
 }
 
 fn agents_create(data: &std::path::Path, args: Value, catalog: &Value) -> Result<Value, String> {
@@ -89,7 +94,7 @@ fn agents_create(data: &std::path::Path, args: Value, catalog: &Value) -> Result
     }
     let profile: Profile =
         serde_json::from_value(agent).map_err(|e| format!("Invalid agent: {e}"))?;
-    let created = model_settings::create_agent(data, profile, catalog)?;
+    let created = model_settings::create_agent(data, profile.without_flow_options(), catalog)?;
     Ok(json!({"created": created}))
 }
 

@@ -74,6 +74,7 @@ test("stack work distinguishes delivery from execution and reconciles saved outc
     checkpoint(lookup.id, "2:portal", "working"),
     checkpoint(pending.id, "2:portal", "queued"),
     checkpoint(lookup.id, "2:portal", "failed", {
+      task: "Fix the portal login",
       result: "Retry login at https://example.com/?token=private-value",
       pullRequests: [{ url: pr, source: "lookup" }],
       subagent: { ...lookup, transcript: [{ role: "assistant", text: "Authorization: Bearer private-fixture-token" }] },
@@ -85,9 +86,26 @@ test("stack work distinguishes delivery from execution and reconciles saved outc
   ]);
   const failure = replayed.subagents.find(({ id }) => id === lookup.id);
   assert.match(failure.result, /token=REDACTED/);
+  assert.equal(failure.task, "Fix the portal login");
   assert.deepEqual(failure.pullRequests, [{ url: pr, created: false }]);
   assert.deepEqual(failure.transcript, [{ role: "assistant", text: "Authorization: REDACTED" }]);
   assert.equal(isStackReportPending(failure), false);
+});
+
+test("repository history resets on a new prompt, not a steer or late report", () => {
+  const prompt = { kind: "message", role: "user" };
+  const old = { ...run("old", "portal"), callId: "first", status: "Finished", reported: true };
+  const current = { ...old, id: "current", callId: "second" };
+  const items = [
+    prompt,
+    { kind: "tool", name: "repo_work", id: old.callId },
+    prompt,
+    { kind: "tool", name: "repo_work", id: current.callId },
+    { ...prompt, steered: true },
+    { kind: "subagent-report", run: old },
+  ];
+  assert.deepEqual(stackToolExecution(items, undefined, [old, current]), [current]);
+  assert.deepEqual(stackToolExecution(items, items.length, [old, current]), []);
 });
 
 test("an explicitly scoped direct call is not a background worker awaiting a report", () => {

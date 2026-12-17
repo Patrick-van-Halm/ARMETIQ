@@ -1,16 +1,14 @@
-import { useState } from "react";
 import {
   formatPlan,
   formatWhen,
+  type ProviderUsage,
   refreshProviderUsage,
   type UsageWindow,
   useProviderUsage,
 } from "./provider-usage";
-import { meterWindows } from "./usage-windows";
+import { type UsageTarget, usageRows } from "./usage-windows";
 
-// Claude reads usage by starting its agent, so hovering asks at most this often.
-const hoverRefreshMs = 30_000;
-let lastHoverRefresh = 0;
+const lastHoverRefresh = new Map<string, number>();
 
 const leftOf = (window: UsageWindow) => 100 - Math.round(window.usedPercent);
 
@@ -52,57 +50,116 @@ function Ring({
 }
 
 /**
- * Plan usage of the active provider as rings: the outer ring is the 5-hour limit, the
- * inner ring the weekly limit for the active model. The details card grows out of it on
- * hover or focus.
+ * Plan usage as rings: the outer ring is the 5-hour limit, the inner ring the weekly
+ * limit for the model. With an agent, the rings show the lowest limit across its
+ * providers and a badge counts them. The details card grows out of it on hover or focus.
  */
 export function UsageMeter({
+  processId,
   provider,
-  providerName,
   modelId,
+  targets,
+  nameOf,
 }: {
+  processId: string | undefined;
   provider: string | undefined;
-  providerName: string;
   modelId: string | undefined;
+  /** The active agent's providers; without it the meter shows the model's provider. */
+  targets?: UsageTarget[] | undefined;
+  nameOf: (provider: string) => string;
 }) {
-  const readings = useProviderUsage();
-  const reading = provider ? readings[provider] : undefined;
-  const { session, weekly } = meterWindows(reading, modelId);
-  const [checkingSince, setCheckingSince] = useState<number>();
-  if (!reading || !(session || weekly)) return null;
-  const checking =
-    checkingSince !== undefined && reading.updatedAt < checkingSince;
+  const { readings, statuses } = useProviderUsage(processId);
+  const shown =
+    targets ??
+    (provider ? [{ provider, modelIds: modelId ? [modelId] : [] }] : []);
+  const { rows, sessions, weeklies, session, weekly } = usageRows(
+    readings,
+    shown,
+  );
+  const agent = targets !== undefined;
+  // A single model shows nothing until its provider reports usage; an agent lists every provider.
+  if (agent ? !rows.length : !rows[0]?.reading || !(session || weekly))
+    return null;
+  const checking = rows.some(({ provider }) => statuses[provider]?.refreshing);
   function refreshOnHover() {
-    if (provider !== "claude-code") return;
+    if (!processId) return;
     const now = Date.now();
-    if (now - lastHoverRefresh < hoverRefreshMs) return;
-    lastHoverRefresh = now;
-    setCheckingSince(now);
-    // The engine gives up after 90 seconds and keeps the last reading.
-    window.setTimeout(() => setCheckingSince(undefined), 90_000);
-    refreshProviderUsage().catch(() => setCheckingSince(undefined));
+    const providers = rows.flatMap(({ provider }) => {
+      const status = statuses[provider];
+      if (!status?.hoverRefreshMs || status.refreshing) return [];
+      if (now - (lastHoverRefresh.get(provider) ?? 0) < status.hoverRefreshMs)
+        return [];
+      lastHoverRefresh.set(provider, now);
+      return [provider];
+    });
+    if (providers.length)
+      refreshProviderUsage(processId, providers).catch(() => undefined);
   }
-  const summary = [
-    session && `${leftOf(session)}% of 5-hour limit left`,
-    weekly &&
-      `${leftOf(weekly)}% ${session ? "weekly" : `of ${weekly.label.toLowerCase()} left`}`,
-  ]
+  const limits = [session, weekly]
+    .map(
+      (window) =>
+        window && `${leftOf(window)}% of ${window.label.toLowerCase()} left`,
+    )
     .filter(Boolean)
     .join(" · ");
-  const title = `${providerName} usage${reading.plan ? ` · ${formatPlan(reading.plan)}` : ""}`;
+  const summary = !agent
+    ? limits
+    : limits
+      ? `Lowest: ${limits}`
+      : "No usage reported yet";
+  const plan = (reading: ProviderUsage | undefined) =>
+    reading?.plan ? ` · ${formatPlan(reading.plan)}` : "";
+  const single = rows[0];
+  const title = agent
+    ? `Agent usage · ${rows.length} ${rows.length === 1 ? "provider" : "providers"}`
+    : `${nameOf(single?.provider ?? "")} usage${plan(single?.reading)}`;
+  const windowText = (window: UsageWindow) =>
+    `${window.label}: ${leftOf(window)}% left${window.resetsAt ? `, resets ${formatWhen(window.resetsAt)}` : ""}`;
   const details = [
     summary,
-    ...reading.windows.map(
-      (window) =>
-        `${window.label}: ${leftOf(window)}% left${window.resetsAt ? `, resets ${formatWhen(window.resetsAt)}` : ""}`,
-    ),
+    ...rows.flatMap(({ provider, reading }) => {
+      if (!reading) return [`${nameOf(provider)}: usage unavailable`];
+      const lines = [
+        ...reading.windows.map(windowText),
+        ...(reading.balance ? [reading.balance] : []),
+      ];
+      return agent
+        ? [`${nameOf(provider)}${plan(reading)}: ${lines.join(", ")}`]
+        : lines;
+    }),
   ].join(". ");
+  const relevant = (window: UsageWindow) =>
+    sessions.has(window) || weeklies.has(window);
   const dot = (window: UsageWindow) =>
-    window === session
+    sessions.has(window)
       ? "bg-secondary-accent"
-      : window === weekly
+      : weeklies.has(window)
         ? "bg-primary"
         : "bg-transparent";
+  const windowsOf = (reading: ProviderUsage) => (
+    <span className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-1 text-muted-foreground">
+      {reading.windows.map((window) => (
+        <span key={window.label} className="contents">
+          <span className={`size-1.5 rounded-full ${dot(window)}`} />
+          <span
+            className={`min-w-0 truncate ${relevant(window) ? "text-foreground" : ""}`}
+          >
+            {window.label}
+          </span>
+          <span className="text-right text-foreground tabular-nums">
+            {leftOf(window)}% left
+            {window.resetsAt && (
+              <span className="text-muted-foreground">
+                {" "}
+                · {formatWhen(window.resetsAt)}
+              </span>
+            )}
+          </span>
+        </span>
+      ))}
+      {reading.balance && <span className="col-span-3">{reading.balance}</span>}
+    </span>
+  );
   return (
     // A button so keyboard users can focus it to reveal the details card.
     <button
@@ -118,31 +175,30 @@ export function UsageMeter({
         className="pointer-events-none absolute bottom-0 left-0 z-20 w-72 rounded-lg border border-border bg-popover pt-3 pr-3 text-left text-xs text-popover-foreground opacity-0 shadow-md transition-[clip-path,opacity] duration-150 ease-out [clip-path:inset(calc(100%_-_1.75rem)_calc(100%_-_1.75rem)_0_0_round_0.5rem)] group-hover/usage:opacity-100 group-hover/usage:[clip-path:inset(0_round_0.5rem)] group-focus-visible/usage:opacity-100 group-focus-visible/usage:[clip-path:inset(0_round_0.5rem)] motion-reduce:transition-none"
       >
         <span className="block pb-2 pl-3 font-medium">{title}</span>
-        <span className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-1 pl-3 text-muted-foreground">
-          {reading.windows.map((window) => (
-            <span key={window.label} className="contents">
-              <span className={`size-1.5 rounded-full ${dot(window)}`} />
-              <span
-                className={`min-w-0 truncate ${window === session || window === weekly ? "text-foreground" : ""}`}
-              >
-                {window.label}
-              </span>
-              <span className="text-right text-foreground tabular-nums">
-                {leftOf(window)}% left
-                {window.resetsAt && (
-                  <span className="text-muted-foreground">
-                    {" "}
-                    · {formatWhen(window.resetsAt)}
+        {agent ? (
+          <span className="block space-y-2 pl-3">
+            {rows.map(({ provider, reading }) => (
+              <span key={provider} className="block">
+                <span className="block truncate pb-1 text-foreground">
+                  {nameOf(provider)}
+                  <span className="text-muted-foreground">{plan(reading)}</span>
+                </span>
+                {reading ? (
+                  windowsOf(reading)
+                ) : (
+                  <span className="block text-muted-foreground">
+                    Usage unavailable
                   </span>
                 )}
               </span>
-            </span>
-          ))}
-          {reading.balance && (
-            <span className="col-span-3">{reading.balance}</span>
-          )}
-        </span>
-        <span className="flex h-7 items-center pl-8 text-muted-foreground tabular-nums">
+            ))}
+          </span>
+        ) : (
+          single?.reading && (
+            <span className="block pl-3">{windowsOf(single.reading)}</span>
+          )
+        )}
+        <span className="flex min-h-7 items-center py-1 pl-8 text-muted-foreground tabular-nums">
           {checking ? "Checking latest usage…" : summary}
         </span>
       </span>
@@ -165,7 +221,16 @@ export function UsageMeter({
             tone="stroke-primary"
           />
         )}
+        {!(session || weekly) && <Ring radius={8.75} left={0} tone="" />}
       </svg>
+      {rows.length > 1 && (
+        <span
+          aria-hidden="true"
+          className="absolute -top-0.5 -right-0.5 z-30 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-muted px-0.5 text-[0.6rem] leading-none font-medium text-foreground tabular-nums transition-opacity group-hover/usage:opacity-0 group-focus-visible/usage:opacity-0 motion-reduce:transition-none"
+        >
+          {rows.length}
+        </span>
+      )}
     </button>
   );
 }

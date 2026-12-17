@@ -17,7 +17,6 @@ type View = {
   path: string | null;
   tabs: string[];
   recent: string[];
-  alongside: boolean;
 };
 type State = View & { history: Stop[]; index: number; visit: number };
 
@@ -25,7 +24,6 @@ const empty: State = {
   path: null,
   tabs: [],
   recent: [],
-  alongside: false,
   history: [],
   index: -1,
   visit: 0,
@@ -65,8 +63,8 @@ function update(root: string | undefined, reduce: (state: State) => State) {
   const next = reduce(state);
   if (state === next) return;
   stores.set(root, next);
-  const { path, tabs, recent, alongside } = next;
-  void writeFileStorage(key(root), { path, tabs, recent, alongside });
+  const { path, tabs, recent } = next;
+  void writeFileStorage(key(root), { path, tabs, recent });
   for (const listener of listeners) listener();
 }
 
@@ -113,7 +111,7 @@ function remapFiles(state: State, change: FileChange): State {
     state.history
       .slice(0, state.index + 1)
       .filter((stop) => remap(stop.path) !== null).length - 1;
-  const path = (state.path && remap(state.path)) || tabs.at(-1) || null;
+  const path = state.path ? (remap(state.path) ?? tabs.at(-1) ?? null) : null;
   return {
     ...state,
     path,
@@ -134,6 +132,9 @@ export function useWorkspaceFiles(root: string | undefined) {
     () => ({
       open(path: string, location?: FileLocation) {
         update(root, (state) => openIn(state, path, location));
+      },
+      hidePreview() {
+        update(root, (state) => ({ ...state, path: null }));
       },
       close(path?: string) {
         update(root, (state) => {
@@ -169,9 +170,6 @@ export function useWorkspaceFiles(root: string | undefined) {
           };
         });
       },
-      setAlongside(alongside: boolean) {
-        update(root, (state) => ({ ...state, alongside }));
-      },
       change(change: FileChange) {
         update(root, (state) => remapFiles(state, change));
       },
@@ -184,7 +182,6 @@ export function useWorkspaceFiles(root: string | undefined) {
     path: state.path,
     tabs: state.tabs,
     recent: state.recent,
-    alongside: state.alongside,
     canBack: state.index > 0,
     canForward: state.index < state.history.length - 1,
     target:

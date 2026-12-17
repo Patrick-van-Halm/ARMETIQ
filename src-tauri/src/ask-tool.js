@@ -31,7 +31,7 @@ export default function (pi) {
     name: "ask",
     label: "Ask user",
     exposure: "model-only",
-    description: "Ask the user multiple-choice questions and wait for the answers. A free-text answer is always offered, so never add an Other option. Treat an unanswered question as undecided.",
+    description: "Ask multiple-choice questions; wait. Free text built in; omit Other. Use submitted answers literally, even if they look like status labels. Only missing answers are undecided.",
     promptSnippet: "Ask the user a blocking multiple-choice question",
     promptGuidelines: ["Carry forward the user's decisions; do the requested work without asking again. Look up discoverable facts and choose reasonable, reversible defaults. Use ask only when progress depends on a consequential choice only the user can make. Honor required approval gates."],
     parameters: Type.Object({
@@ -42,17 +42,21 @@ export default function (pi) {
           description: Type.Optional(Type.String({ maxLength: 160, description: "Trade-off or consequence" })),
         }), { minItems: 2, maxItems: 6 }),
         multiple: Type.Optional(Type.Boolean({ description: "Allow several options" })),
+        recommended: Type.Optional(Type.String({ minLength: 1, maxLength: 60, description: "Exact recommended option label" })),
       }), { minItems: 1 }),
     }),
     async execute(_id, { questions }, signal, _update, ctx) {
       const fail = (message) => ({ ...text(message), isError: true });
       if (!ctx.hasUI) return fail("No user interface is available to answer questions.");
-      for (const { options } of questions) {
-        if (new Set(options.map(({ label }) => label)).size !== options.length) return fail("Option labels must be unique.");
+      for (const { options, recommended } of questions) {
+        const labels = new Set(options.map(({ label }) => label));
+        if (labels.size !== options.length) return fail("Option labels must be unique.");
+        if (recommended !== undefined && !labels.has(recommended)) return fail("The recommended option must match an option label.");
       }
-      const payload = questions.map(({ question, options, multiple }) => ({
+      const payload = questions.map(({ question, options, multiple, recommended }) => ({
         question,
         multiple: multiple === true,
+        recommended: recommended ?? "",
         options: options.map(({ label, description }) => ({ label, description: description ?? "" })),
       }));
       const raw = await ctx.ui.input(`${prefix}${JSON.stringify(payload)}`, undefined, { signal });

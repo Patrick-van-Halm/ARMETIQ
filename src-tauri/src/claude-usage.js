@@ -1,5 +1,8 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { AcpConnection } from "./acp-connection.js";
+import { text, usageScope, usageWindow } from "./usage-sources.js";
 
 // Claude Code answers a prompt of exactly "/usage" locally, without the model, and
 // claude-agent-acp renders the result as Markdown lines such as
@@ -33,17 +36,39 @@ export function parseClaudeUsage(markdown, now = Date.now()) {
   for (const line of markdown.split(/\r?\n/)) {
     const match = line.trim().match(limitLine);
     if (!match) continue;
-    const [, label, percent, reset] = match;
-    windows.push({ label: label.replace(/\\(.)/g, "$1"), usedPercent: Number(percent), resetsAt: resetTime(reset, now) });
+    const [, rawLabel, percent, reset] = match;
+    const label = rawLabel.replace(/\\(.)/g, "$1");
+    const [period, model] = label.split(" · ");
+    const hours = period.match(/^(\d+)-hour\b/i);
+    const seconds = hours ? Number(hours[1]) * 3_600 : /^weekly\b/i.test(period) ? 604_800 : null;
+    windows.push(usageWindow(label, Number(percent), resetTime(reset, now), seconds, usageScope("model", model)));
   }
   if (!windows.length) return null;
   const plan = markdown.match(/^> Claude (.+) subscription usage$/m)?.[1]?.replace(/\\(.)/g, "$1") ?? null;
   return { plan, windows };
 }
 
+// A forwarded Windows access token and a local CLI account are separate identities.
+// Local Claude only exposes its account through the CLI; never inspect its stored credentials.
+export function claudeUsageAuth(launch, signal) {
+  const { command, args, env } = launch;
+  if (env.CLAUDE_CODE_OAUTH_TOKEN) return { launch, identity: ["forwarded", env.CLAUDE_CODE_OAUTH_TOKEN] };
+  return new Promise((resolve) => {
+    execFile(command, [...args, "--cli", "auth", "status"], { env, signal, timeout: 15_000, windowsHide: true }, (_error, stdout) => {
+      try {
+        const status = JSON.parse(stdout);
+        if (status.loggedIn !== true) return resolve(null);
+        // If this CLI does not identify the account, do not restore another session's reading.
+        resolve({ launch, identity: ["cli", text(status.email) ?? randomUUID(), text(status.orgId) ?? text(status.orgName)] });
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
 // Runs "/usage" in a short-lived session of its own, so it never enters a conversation.
-export async function fetchClaudeUsage(launch, signal) {
-  const { command, args, env } = await launch(signal);
+export async function fetchClaudeUsage({ launch: { command, args, env } }, signal) {
   signal.throwIfAborted();
   // A neutral folder keeps these sessions out of the workspace's Claude Code history.
   const cwd = tmpdir();

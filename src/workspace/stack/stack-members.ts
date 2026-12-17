@@ -84,7 +84,12 @@ export function targetLabel(target: Target) {
 export function memberKey({ path, target }: StackMember) {
   // Git identity (including symlinks and linked checkouts) belongs to the backend.
   const { kind } = target;
-  if (kind === "local") return JSON.stringify([kind, path]);
+  if (kind === "local") {
+    // Git uses forward slashes even when the Windows folder picker doesn't.
+    const windows = /^[a-z]:[\\/]|^\\\\/i.test(path);
+    const local = windows ? path.replaceAll("\\", "/").toLowerCase() : path;
+    return JSON.stringify([kind, local.replace(/\/+$/, "")]);
+  }
   const normalized = path.replace(/\/+$/, "") || "/";
   if (kind === "wsl") return JSON.stringify([kind, target.distro, normalized]);
   const { host, port, user } = target;

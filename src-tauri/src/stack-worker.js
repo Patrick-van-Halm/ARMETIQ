@@ -4,15 +4,15 @@ import { existsSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { modelUsage, usageNumbers } from "./name-session.js";
+import { generateTitle, modelUsage, usageNumbers } from "./name-session.js";
 import { outputStyle } from "./output-style.js";
-import { runPiWorker } from "./pi-rpc-worker.js";
+import { runPiWorker, workerCommand } from "./pi-rpc-worker.js";
 import { registerSkillReader } from "./skill-reading.js";
 import { checkoutRouter, checkoutScopeBlock, installCheckoutGuard } from "./stack-checkout.js";
 import { serverProfiles } from "./lsp-servers.js";
 import { workerPullRequestEvidence } from "./stack-task-state.js";
 import { registerTranscriptRedaction } from "./transcript-redaction.js";
-import { nameSubagent, onWorkerRecord, settleName } from "./subagent-runtime.js";
+import { finishWorkerUsage, onWorkerRecord, workerTaskLabel } from "./subagent-runtime.js";
 
 export const outputLimit = 12_000;
 export const instructionsLimit = 64_000;
@@ -68,7 +68,7 @@ export function traceRun(id, name, model, effort, onUpdate) {
 const workerExtensions = [
   // tool-exposure.js runs before stack-worker.js so the worker prompt can list deferred tools.
   "model-speed.js", "provider-auth.js", "claude-agent.js", "tool-exposure.js", "stack-worker.js",
-  "model-context.js", "token-tools.js", "web-tools.js", "mcp-output.js", "memory.js", "external-mcp.js", "ask-tool.js",
+  "model-context.js", "overload-retry.js", "token-tools.js", "web-tools.js", "mcp-output.js", "memory.js", "external-mcp.js", "ask-tool.js",
 ];
 // Added to Pi's defaults, as in a normal session. `+`/`-` entries keep deferred tools (git, memory,
 // browser_use, web_search and others) callable from codemode and loadable with tool_search.
@@ -160,7 +160,7 @@ export function createCheckoutRouter(options) {
       .sort((a, b) => b.path.length - a.path.length);
     const args = [...commonArgs, "--tools", checkoutTools.join(","),
       "-e", "builtin:mcp", "-e", "builtin:tool-search", "-e", "builtin:codemode",
-      ...extensionArgs(scratch, ["stack-checkout-runtime.js", "token-tools.js", "external-mcp.js"])];
+      ...extensionArgs(scratch, ["stack-checkout-runtime.js", "overload-retry.js", "token-tools.js", "external-mcp.js"])];
     const executable = local ? process.env.ARMETIQ_STACK_PI : helperExecutable();
     if (!executable) throw new Error("The stack checkout launcher is unavailable.");
     const scope = { nested, skills: local ? skills : skills.map(({ name }) => ({ name })) };
@@ -184,10 +184,7 @@ export async function delegate({ members, ...assignment }, prompt, model, level,
   const readEvidence = workerPullRequestEvidence();
   const publish = run.onUsage;
   const workerId = assignment.lead ? "lead" : `lead/${assignment.subagent}`;
-  let started = 0;
-  let ended = 0;
-  let settled = false;
-  let outOfBandUsage = false;
+  const observeAssistant = publish && ((usage) => publish({ workerId, phase: "assistant", ...usage }));
   publish?.({ workerId, phase: "started" });
   try {
     if (assignment.lead && members?.length > 1) {
@@ -201,23 +198,12 @@ export async function delegate({ members, ...assignment }, prompt, model, level,
       ...await workerProcess(assignment, signal),
       // Lets the worker's browser and research requests reach the caller's UI (`run.ui`).
       onStart: (worker) => Object.assign(run, { worker, signal }),
-      steps: [
-        {
-          command: { type: "prompt", message: `/armetiq-stack-init ${JSON.stringify({
-            ...assignment, ...(publish && assignment.lead && { observeUsage: true }),
-          })}` },
-          check: (data) => data?.disposition === "handled" ? undefined : "The Pi worker rejected prompt.",
-        },
-        { command: { type: "set_model", provider: model.provider, modelId: model.id } },
-        { command: { type: "set_thinking_level", level } },
-        {
-          command: { type: "get_state" },
-          check: (data) => data?.thinkingLevel !== level || data?.model?.provider !== model.provider || data?.model?.id !== model.id
-            ? "The Pi worker could not match the selected model and effort."
-            : undefined,
-        },
-        { command: { type: "prompt", message: `Repository task:\n${prompt}` } },
-      ],
+      model,
+      effort: level,
+      prepare: (worker) => workerCommand(worker, `/armetiq-stack-init ${JSON.stringify({
+        ...assignment, ...(publish && assignment.lead && { observeUsage: true }),
+      })}`, "The Pi worker rejected its checkout scope."),
+      message: `Repository task:\n${prompt}`,
       signal,
       onReady: run.onReady,
       onRecord: (record) => {
@@ -226,21 +212,14 @@ export async function delegate({ members, ...assignment }, prompt, model, level,
           if (publish && assignment.lead) relayUsage(record.message, publish);
           return;
         }
-        if (publish) {
-          if (record?.type === "message_start" && record.message?.role === "assistant") started++;
-          else if (record?.type === "message_end" && record.message?.role === "assistant") {
-            ended++;
-            publish({ workerId, phase: "assistant", ...modelUsage(record.message) });
-          } else if (record?.type === "agent_settled") settled = record.aborted !== true;
-          else if (record?.type === "compaction_start" || record?.type === "auto_retry_start") outOfBandUsage = true;
-        }
-        onWorkerRecord(run, record);
+        onWorkerRecord(run, record, observeAssistant);
         const evidence = readEvidence(record);
         if (evidence) run.onPullRequest?.(evidence);
       },
     });
   } finally {
-    publish?.({ workerId, phase: "ended", complete: settled && ended > 0 && started === ended && !signal.aborted && !outOfBandUsage });
+    const complete = finishWorkerUsage(run);
+    publish?.({ workerId, phase: "ended", complete: complete && !signal.aborted });
   }
 }
 
@@ -315,7 +294,8 @@ export default function (pi) {
   pi.on("before_agent_start", (event) => {
     event.systemPromptOptions.sections ??= {};
     event.systemPromptOptions.sections.armetiq_worker = `ARMETIQ ${assignment.lead ? "lead worker" : `subagent ${assignment.subagent} of the lead worker`} for ${JSON.stringify(assignment.repo)}. ` +
-      "Work only in the assigned checkout (already the working directory). Run authorized programs once. Use bash for named checkout utilities and exact output; check for test suites, builds and lint. " +
+      "Work only in the assigned checkout. Each bash and check call starts at its root. Run commands directly with repo-relative paths; do not cd to the repo root. Use cd only for a required subdirectory. " +
+      "Use the checkout instructions below without rereading them. Run named, authorized programs once without searching first: bash for checkout utilities and exact output; check for test suites, builds and lint. Stop dependent work on a failed prerequisite. " +
       "No credential file access. Use ask only for a decision only the user can make. " +
       (assignment.nestedMembers?.length
         ? `Nested paths ${JSON.stringify(assignment.nestedMembers.map(({ path, address }) => ({ path, address })))} belong to the listed addresses; use HANDOFF TO instead of reading or editing them. `
@@ -326,7 +306,7 @@ export default function (pi) {
           "Delegate substantial independent parts to subagents; start independent ones together, give each the files it owns, never edit files a running subagent owns, and verify their reports. Do small or tightly coupled work yourself. "
         : "If blocked, including on another repo, stop and report what you need to the lead. ") +
       "For issue and PR work, verify the repo, head and base, look for an existing PR before creating one, and verify remote state after an ambiguous failure before retrying. Run PR creation separately. For a live GitHub lookup, use a standalone gh pr list --repo OWNER/REPO --head BRANCH --base BASE --state open --json url,headRefName,baseRefName,state,isCrossRepository so an exact same-repo match can survive interruption. Do not copy credentials or assume a failed lookup invalidates a confirmed result. " +
-      "Reuse conclusive results unless inputs changed or a repeat is required. If approval or permission was refused, report denied even on a nonzero exit. Never retry a denial. Summarize findings, changes and checks, not transcripts.\n\n" +
+      "Reuse conclusive results unless inputs changed or a repeat is required. If approval or permission was refused, report denied even on a nonzero exit. Never retry a denial. Include requested file values already available, not just paths. Summarize findings, changes and checks, not transcripts.\n\n" +
       `${outputStyle}\n\n` +
       `Repository instructions for this checkout only:\n${assignment.instructions || "(none)"}` +
       (assignment.skills?.length ? `\n\nOutline applicable skills with read_skill, then read relevant sections and prerequisites. Batch independent skill calls with codemode. Enabled skills: ${JSON.stringify(assignment.skills.map(({ name }, index) => ({ id: index + 1, name })))}` : "");
@@ -353,26 +333,36 @@ export default function (pi) {
       if (!ctx.model) return toolResult("No model is selected.", true);
       const id = String(nextId++);
       const level = pi.getThinkingLevel();
-      const run = traceRun(id, undefined, ctx.model, level, onUpdate);
+      const run = traceRun(id, workerTaskLabel(task), ctx.model, level, onUpdate);
       run.ui = ctx.ui;
       // Checkpoint evidence as it arrives, even if this subagent never returns.
       run.onPullRequest = (evidence) => onUpdate?.({ ...toolResult(""), details: { pullRequestEvidence: evidence } });
-      // Named like an orchestrator's subagent: first line now, a model title when ready.
+      // Repository workers retain their independent title and spend reporting.
       if (assignment.observeUsage === true) {
         run.onUsage = (notice) => ctx.ui.notify(`${stackUsagePrefix}${JSON.stringify(notice)}`);
       }
-      nameSubagent(run, task, ctx, ctx.model, run.onUsage && (() => {
+      const naming = generateTitle(task, ctx, ctx.model, run.onUsage && (() => {
         const workerId = `lead/${id}/title`;
         run.onUsage({ workerId, phase: "started" });
         return (message) => {
           if (message) run.onUsage({ workerId, phase: "assistant", ...modelUsage(message) });
           run.onUsage({ workerId, phase: "ended", complete: Boolean(message) });
         };
-      }));
+      })).catch(() => "").then((name) => {
+        if (name) {
+          run.name = name;
+          run.update();
+        }
+      });
       try {
         const active = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
         const answer = await delegate({ ...assignment, lead: false, subagent: id }, task, ctx.model, level, active, run);
-        await settleName(run);
+        let timer;
+        try {
+          await Promise.race([naming, new Promise((resolve) => { timer = setTimeout(resolve, 5_000); })]);
+        } finally {
+          clearTimeout(timer);
+        }
         return run.finish(`Subagent ${id}:\n${answer}`);
       } catch (error) {
         return run.finish(`Subagent ${id}: ${problem(error)}`, true);

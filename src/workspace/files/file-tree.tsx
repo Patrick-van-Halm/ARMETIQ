@@ -30,7 +30,7 @@ import { dropMention, mentionToken } from "./mention-drag";
 type Listing = { entries?: Entry[]; error?: string };
 const rootRow = { path: "", name: "Workspace root", dir: true, depth: 0 };
 // Nothing can be created or pasted beside a stack's projects.
-const stackRootRow = { ...rootRow, name: "Stack projects", dir: false };
+const stackRootRow = { ...rootRow, name: "Projects and files", dir: false };
 
 const join = (parent: string, name: string) =>
   parent ? `${parent}/${name}` : name;
@@ -199,13 +199,16 @@ export function FileTree({
     parent: string,
     depth: number,
     inheritedReadOnly: boolean,
+    insideStackFiles = false,
   ) => {
     for (const entry of listings[parent]?.entries ?? []) {
       const path = join(parent, entry.name);
       const rowReadOnly = inheritedReadOnly || Boolean(entry.readOnly);
-      rows.push({ ...entry, path, depth, readOnly: rowReadOnly });
+      const stackFile =
+        insideStackFiles || (stack && !parent && !entry.project);
+      rows.push({ ...entry, path, depth, readOnly: rowReadOnly, stackFile });
       if (entry.dir && expanded.has(path))
-        collect(path, depth + 1, rowReadOnly);
+        collect(path, depth + 1, rowReadOnly, stackFile);
     }
   };
   collect(base, 0, rootReadOnly);

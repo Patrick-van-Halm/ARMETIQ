@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { codexAccount } from "./usage-sources.js";
 
 function readJson(path) {
   try {
@@ -28,9 +29,9 @@ async function accountUltrafast(token, accountId) {
     redirect: "error",
     signal: AbortSignal.timeout(3000),
   });
-  if (!response.ok) return [];
+  if (!response.ok) return null;
   const catalog = await response.json();
-  if (!Array.isArray(catalog?.models)) return [];
+  if (!Array.isArray(catalog?.models)) return null;
   return catalog.models.filter((model) => typeof model?.slug === "string" && model.visibility === "list" &&
     Array.isArray(model.service_tiers) && model.service_tiers.some((tier) => tier?.id === "ultrafast"))
     .map((model) => model.slug);
@@ -55,29 +56,34 @@ async function ultrafastModels(model, auth) {
       !ultrafastRule.models.includes(model.id) || !matchesEndpoint(model.baseUrl, ultrafastRule) ||
       !auth?.ok || !matchesEndpoint(auth.baseUrl ?? model.baseUrl, ultrafastRule)) return [];
     const token = auth.apiKey;
-    if (typeof token !== "string" || token.startsWith("sk-") || token.split(".").length !== 3) return [];
-    if (cached?.token === token && cached.expires > Date.now()) return cached.models;
-    const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
-    const account = claims?.["https://api.openai.com/auth"]?.chatgpt_account_id;
-    if (typeof account !== "string" || !/^[a-z0-9-]{1,128}$/i.test(account)) return [];
-    const models = (await accountUltrafast(token, account).catch(() => []))
-      .filter((id) => ultrafastRule.models.includes(id));
+    if (cached && cached.token === token && cached.expires > Date.now()) return cached.models;
+    const account = codexAccount(token);
+    if (account === undefined) return null;
+    if (!account) return [];
+    const catalog = await accountUltrafast(token, account.id);
+    if (!catalog) return null;
+    const models = catalog.filter((id) => ultrafastRule.models.includes(id));
     cached = { token, models, expires: Date.now() + (models.length ? 60_000 : 15_000) };
     return models;
   } catch {
-    return [];
+    return null;
   }
 }
 
-export async function availableUltrafast(registry, models) {
+// An unverified account must not look like a verified empty list in Settings.
+async function probeUltrafast(registry, models) {
   try {
     const model = (models ?? registry.getAvailable()).find((item) => ultrafastRule && item.provider === ultrafastRule.provider &&
       item.api === ultrafastRule.api && ultrafastRule.models.includes(item.id) && matchesEndpoint(item.baseUrl, ultrafastRule));
     if (model) return await ultrafastModels(model, await registry.getApiKeyAndHeaders(model));
   } catch {
-    // Keep other speed options usable when eligibility is unknown.
+    return null;
   }
   return [];
+}
+
+export async function availableUltrafast(registry, models) {
+  return (await probeUltrafast(registry, models)) ?? [];
 }
 
 export default function (pi) {
@@ -89,7 +95,7 @@ export default function (pi) {
     handler: async (args, ctx) => {
       const id = args?.trim();
       if (!/^armetiq-settings-[0-9a-f-]{36}$/.test(id ?? "")) return;
-      const models = await availableUltrafast(ctx.modelRegistry);
+      const models = await probeUltrafast(ctx.modelRegistry);
       ctx.ui.notify(`armetiq-ultrafast:${id}:${JSON.stringify(models)}`);
     },
   });
@@ -132,9 +138,13 @@ export default function (pi) {
     if (typeof key !== "string" || !key ||
       (codex ? key.startsWith("sk-") : openai ? !key.startsWith("sk-") : key.includes("sk-ant-oat"))) return;
 
-    if (speed === "ultrafast" && !(await ultrafastModels(model, auth)).includes(id)) {
-      if (!speeds.includes("fast")) return;
-      speed = "fast";
+    if (speed === "ultrafast") {
+      const eligible = await ultrafastModels(model, auth);
+      if (!eligible) return;
+      if (!eligible.includes(id)) {
+        if (!speeds.includes("fast")) return;
+        speed = "fast";
+      }
     }
 
     // Codex calls the Fast service tier "priority" on the wire.

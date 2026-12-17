@@ -20,10 +20,12 @@ const dateTime = new Intl.DateTimeFormat(undefined, {
 });
 
 function ResetRow({
+  processId,
   provider,
   reset,
   disabled,
 }: {
+  processId: string | undefined;
   provider: string;
   reset: UsageReset;
   disabled: boolean;
@@ -67,7 +69,7 @@ function ResetRow({
     setBusy(true);
     setError(null);
     try {
-      const result = await redeemUsageReset(provider, reset.id);
+      const result = await redeemUsageReset(processId, provider, reset.id);
       if (result.ok)
         toast.show({
           id: "usage-reset",
@@ -143,23 +145,19 @@ function ResetRow({
 
 /** A provider's plan usage, with its limit windows and any banked resets. */
 export function ProviderUsageSection({
+  processId,
   provider,
   canRefresh,
 }: {
+  processId: string | undefined;
   provider: string;
   canRefresh: boolean;
 }) {
-  const reading = useProviderUsage()[provider];
-  // The reading a refresh started from; a newer reading, or 30 seconds, ends it.
-  const [refreshedFrom, setRefreshedFrom] = useState<number | null>(null);
-  const refreshing =
-    refreshedFrom !== null && reading?.updatedAt === refreshedFrom;
-  useEffect(() => {
-    if (!refreshing) return;
-    const timer = setTimeout(() => setRefreshedFrom(null), 30_000);
-    return () => clearTimeout(timer);
-  }, [refreshing]);
-  if (!reading) return null;
+  const { readings, statuses } = useProviderUsage(processId);
+  const reading = readings[provider];
+  const status = statuses[provider];
+  const refreshing = status?.refreshing ?? false;
+  if (!reading && !status) return null;
 
   return (
     <section
@@ -169,7 +167,7 @@ export function ProviderUsageSection({
       <div className="flex min-w-0 items-center justify-between gap-2">
         <h4 className="text-xs font-medium">
           Usage
-          {reading.plan && (
+          {reading?.plan && (
             <span className="font-normal text-muted-foreground">
               {" "}
               · {formatPlan(reading.plan)} plan
@@ -179,12 +177,12 @@ export function ProviderUsageSection({
         <Button
           variant="ghost"
           size="xs"
-          disabled={!canRefresh || refreshing}
+          disabled={!processId || !canRefresh || refreshing}
           aria-label="Refresh usage"
-          onClick={() => {
-            setRefreshedFrom(reading.updatedAt);
-            refreshProviderUsage().catch(() => setRefreshedFrom(null));
-          }}
+          aria-busy={refreshing}
+          onClick={() =>
+            refreshProviderUsage(processId, [provider]).catch(() => undefined)
+          }
         >
           <RefreshCw
             aria-hidden="true"
@@ -193,47 +191,63 @@ export function ProviderUsageSection({
             }
           />
           <span className="text-muted-foreground tabular-nums">
-            Updated {dateTime.format(reading.updatedAt)}
+            {refreshing
+              ? "Checking…"
+              : reading
+                ? `Updated ${dateTime.format(reading.updatedAt)}`
+                : "Refresh"}
           </span>
         </Button>
       </div>
-      <ul className="mt-2 grid gap-x-6 gap-y-3 sm:grid-cols-2">
-        {reading.windows.map((window) => {
-          const percent = Math.round(window.usedPercent);
-          return (
-            <li key={window.label} className="min-w-0">
-              <div className="flex items-baseline justify-between gap-2 text-xs">
-                <span className="min-w-0 truncate">{window.label}</span>
-                <span className="text-muted-foreground tabular-nums">
-                  {percent}% used
-                </span>
-              </div>
-              <div
-                role="progressbar"
-                aria-label={window.label}
-                aria-valuenow={percent}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                className="mt-1 h-1.5 overflow-hidden rounded-full bg-foreground/15"
-              >
+      {status?.failed && (
+        <p role="status" className="mt-2 text-xs text-muted-foreground">
+          Could not refresh usage. Try again.
+        </p>
+      )}
+      {!reading && !refreshing && !status?.failed && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          No usage reported yet.
+        </p>
+      )}
+      {reading && (
+        <ul className="mt-2 grid gap-x-6 gap-y-3 sm:grid-cols-2">
+          {reading.windows.map((window) => {
+            const percent = Math.round(window.usedPercent);
+            return (
+              <li key={window.label} className="min-w-0">
+                <div className="flex items-baseline justify-between gap-2 text-xs">
+                  <span className="min-w-0 truncate">{window.label}</span>
+                  <span className="text-muted-foreground tabular-nums">
+                    {percent}% used
+                  </span>
+                </div>
                 <div
-                  className="h-full rounded-full bg-primary"
-                  style={{ width: `${percent}%` }}
-                />
-              </div>
-              {window.resetsAt && (
-                <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-                  Resets {formatWhen(window.resetsAt)}
-                </p>
-              )}
-            </li>
-          );
-        })}
-      </ul>
-      {reading.balance && (
+                  role="progressbar"
+                  aria-label={window.label}
+                  aria-valuenow={percent}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  className="mt-1 h-1.5 overflow-hidden rounded-full bg-foreground/15"
+                >
+                  <div
+                    className="h-full rounded-full bg-primary"
+                    style={{ width: `${percent}%` }}
+                  />
+                </div>
+                {window.resetsAt && (
+                  <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+                    Resets {formatWhen(window.resetsAt)}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {reading?.balance && (
         <p className="mt-2 text-xs text-muted-foreground">{reading.balance}</p>
       )}
-      {reading.resets.length > 0 && (
+      {reading && reading.resets.length > 0 && (
         <div className="mt-3">
           <h4 className="text-xs font-medium">
             Usage resets{" "}
@@ -244,7 +258,8 @@ export function ProviderUsageSection({
           <ul className="divide-y divide-border">
             {reading.resets.map((reset) => (
               <ResetRow
-                key={reset.id}
+                key={`${processId}:${reset.id}`}
+                processId={processId}
                 provider={provider}
                 reset={reset}
                 disabled={!canRefresh}

@@ -13,7 +13,15 @@ import {
   type Trace,
   withMeta,
 } from "./run-trace-rows";
-import { label, meta, number, usage, uuid } from "./run-trace-store";
+import {
+  acpMeta,
+  label,
+  meta,
+  modelUsage,
+  number,
+  usage,
+  uuid,
+} from "./run-trace-store";
 import { interruptWorkers, recordWorker } from "./run-trace-workers";
 
 function interruptEngine(
@@ -138,9 +146,10 @@ function recordMessage(
     name: model ?? attempt.name,
     model,
     provider: label(message.provider) ?? attempt.provider,
-    usage: usage(message.usage),
+    usage: modelUsage(message.usage),
   });
   withMeta(trace, row, {
+    ...acpMeta(message.usage),
     stopReason: message.stopReason,
     responseModel: message.responseModel,
     thinkingLevel: message.thinkingLevel,

@@ -11,6 +11,21 @@ export const time = (value) => {
 };
 const percent = (value) => Math.max(0, Math.min(100, value));
 
+export function codexAccount(token) {
+  if (typeof token !== "string" || token.startsWith("sk-") || token.split(".").length !== 3) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+    const auth = claims?.["https://api.openai.com/auth"];
+    const id = auth?.chatgpt_account_id;
+    return typeof id === "string" && /^[a-z0-9-]{1,128}$/i.test(id)
+      ? { id, identity: [id, auth.chatgpt_user_id ?? auth.user_id ?? claims.sub ?? token] }
+      : null;
+  } catch {
+    // Unreadable claims are not a verified absence of account capabilities.
+    return undefined;
+  }
+}
+
 export async function request(url, { headers, signal, body, timeout = 15_000 }) {
   const response = await fetch(url, {
     method: body ? "POST" : "GET",
@@ -25,9 +40,8 @@ export async function request(url, { headers, signal, body, timeout = 15_000 }) 
 
 // The provider's resolved credential, used only when its models are served from `origin`,
 // so a custom endpoint's key never reaches the provider's account API.
-export async function providerKey(registry, provider, origin) {
-  const model = registry.getAvailable().find((item) => item.provider === provider);
-  if (!model) return null;
+export async function providerKey(registry, provider, origin, model = registry.getAvailable().find((item) => item.provider === provider)) {
+  if (model?.provider !== provider) return null;
   const auth = await registry.getApiKeyAndHeaders(model);
   if (!auth?.ok || typeof auth.apiKey !== "string" || !auth.apiKey) return null;
   try {
@@ -39,6 +53,14 @@ export async function providerKey(registry, provider, origin) {
 
 const units = { minute: 60, hour: 3_600, day: 86_400, week: 604_800, month: 2_592_000 };
 
+export const usageWindow = (label, usedPercent, resetsAt, periodSeconds = null, scope = null) =>
+  ({ label, usedPercent, resetsAt, periodSeconds, scope });
+
+export const usageScope = (kind, name) => {
+  const id = name?.toLowerCase().match(/[a-z0-9]+/g)?.join(" ");
+  return id && id !== "all models" ? { kind, id } : null;
+};
+
 export function windowLabel(seconds) {
   if (seconds === 18_000) return "5-hour limit";
   if (seconds === units.week) return "Weekly limit";
@@ -49,7 +71,7 @@ export function windowLabel(seconds) {
 
 // GitHub Copilot reports its quotas against the GitHub sign-in, which Pi keeps as the refresh
 // token; the short-lived Copilot token it uses for chat is not accepted there.
-async function copilot(registry, signal) {
+async function copilotAuth(registry, signal) {
   const store = registry.runtime?.credentials?.store;
   const credential = await store?.read?.("github-copilot", { signal });
   const token = credential?.type === "oauth" ? credential.refresh : null;
@@ -57,6 +79,10 @@ async function copilot(registry, signal) {
   const domain = text(credential.enterpriseUrl)?.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
   if (domain && !/^[a-z0-9.-]+$/i.test(domain)) return null;
   const host = domain ? `api.${domain}` : "api.github.com";
+  return { host, token, identity: [host, token] };
+}
+
+async function copilot({ host, token }, signal) {
   const user = await request(`https://${host}/copilot_internal/user`, {
     headers: {
       Authorization: `token ${token}`,
@@ -71,50 +97,50 @@ async function copilot(registry, signal) {
   const windows = Object.entries(labels).flatMap(([key, label]) => {
     const quota = user?.quota_snapshots?.[key];
     const left = finite(quota?.percent_remaining);
-    return quota && !quota.unlimited && left !== null ? [{ label, usedPercent: percent(100 - left), resetsAt }] : [];
+    return quota && !quota.unlimited && left !== null
+      ? [usageWindow(label, percent(100 - left), resetsAt, units.month, usageScope("resource", key))]
+      : [];
   });
   return windows.length ? { plan: text(user?.copilot_plan), windows } : null;
 }
 
-function kimiWindow(detail, label) {
+function kimiWindow(detail, label, seconds = null) {
   const limit = Number(detail?.limit);
   const used = detail?.used !== undefined ? Number(detail.used) : limit - Number(detail?.remaining);
   if (!(limit > 0) || !Number.isFinite(used)) return [];
   const reset = detail.resetTime ?? detail.reset_time ?? detail.resetAt ?? detail.reset_at;
-  return [{ label, usedPercent: percent((used / limit) * 100), resetsAt: time(reset) }];
+  return [usageWindow(label, percent((used / limit) * 100), time(reset), seconds)];
 }
 
 // aislop-ignore-next-line ai-slop/hardcoded-url -- Kimi Code serves its models and usage from this host
 const KIMI = "https://api.kimi.com";
 
-async function kimi(registry, signal) {
-  const key = await providerKey(registry, "kimi-coding", KIMI);
-  if (!key) return null;
+async function kimi({ key }, signal) {
   const usage = await request(`${KIMI}/coding/v1/usages`, { headers: { Authorization: `Bearer ${key}` }, signal });
   const windows = (Array.isArray(usage?.limits) ? usage.limits : []).flatMap((limit) => {
     const unit = String(limit?.window?.timeUnit ?? "").replace(/^TIME_UNIT_/, "").toLowerCase();
     const seconds = Number(limit?.window?.duration) * (units[unit] ?? NaN);
-    return kimiWindow(limit?.detail, Number.isFinite(seconds) ? windowLabel(seconds) : "Usage limit");
+    const period = finite(seconds);
+    return kimiWindow(limit?.detail, period === null ? "Usage limit" : windowLabel(period), period);
   });
-  windows.push(...kimiWindow(usage?.usage, "Weekly limit"));
+  windows.push(...kimiWindow(usage?.usage, "Weekly limit", units.week));
   return windows.length ? { windows } : null;
 }
 
 // Z.AI unit codes: 3 hours, 4 days, 5 weeks, 6 months.
 const zaiUnits = { 3: units.hour, 4: units.day, 5: units.week, 6: units.month };
 
-function zai(provider, origin) {
-  return async (registry, signal) => {
-    const key = await providerKey(registry, provider, origin);
-    if (!key) return null;
+function zai(origin) {
+  return async ({ key }, signal) => {
     const quota = await request(`${origin}/api/monitor/usage/quota/limit`, { headers: { Authorization: key }, signal });
     const windows = (Array.isArray(quota?.data?.limits) ? quota.data.limits : []).flatMap((limit) => {
       const used = finite(limit?.percentage);
       if (used === null) return [];
-      const seconds = (zaiUnits[limit.unit] ?? NaN) * Number(limit.number);
-      const span = Number.isFinite(seconds) ? windowLabel(seconds) : "Usage limit";
-      const label = limit.type === "TIME_LIMIT" ? `Tool calls · ${span}` : span;
-      return [{ label, usedPercent: percent(used), resetsAt: time(limit.nextResetTime) }];
+      const seconds = finite((zaiUnits[limit.unit] ?? NaN) * Number(limit.number));
+      const span = seconds === null ? "Usage limit" : windowLabel(seconds);
+      const tools = limit.type === "TIME_LIMIT";
+      return [usageWindow(tools ? `Tool calls · ${span}` : span, percent(used), time(limit.nextResetTime), seconds,
+        tools ? usageScope("resource", "Tool calls") : null)];
     });
     return windows.length ? { plan: text(quota?.data?.level), windows } : null;
   };
@@ -124,30 +150,39 @@ function zai(provider, origin) {
 const OPENROUTER = "https://openrouter.ai";
 
 // A capped OpenRouter key reports how much of its credit limit is left.
-async function openRouter(registry, signal) {
-  const key = await providerKey(registry, "openrouter", OPENROUTER);
-  if (!key) return null;
+async function openRouter({ key }, signal) {
   const { data } = await request(`${OPENROUTER}/api/v1/key`, { headers: { Authorization: `Bearer ${key}` }, signal });
   const limit = finite(data?.limit);
   const left = finite(data?.limit_remaining);
   if (!limit || left === null) return null;
-  const period = { daily: "Daily", weekly: "Weekly", monthly: "Monthly" }[data.limit_reset] ?? "Key";
+  const [period, seconds] = { daily: ["Daily", units.day], weekly: ["Weekly", units.week], monthly: ["Monthly", units.month] }[data.limit_reset] ?? ["Key", null];
   return {
-    windows: [{
-      label: `${period} credit limit`,
-      usedPercent: percent(((limit - left) / limit) * 100),
-      resetsAt: time(data.effective_budget?.resets_at),
-    }],
+    windows: [usageWindow(`${period} credit limit`, percent(((limit - left) / limit) * 100),
+      time(data.effective_budget?.resets_at), seconds,
+      usageScope("resource", "credits"))],
     balance: `$${left.toFixed(2)} of $${limit.toFixed(2)} left`,
   };
 }
 
+function keySource(provider, origin, fresh, read) {
+  return {
+    fresh,
+    read,
+    async auth(registry) {
+      const key = await providerKey(registry, provider, origin);
+      return key ? { key, identity: [origin, key] } : null;
+    },
+  };
+}
+
+// aislop-ignore-next-line ai-slop/hardcoded-url -- Z.AI global API host
+const ZAI = "https://api.z.ai";
+// aislop-ignore-next-line ai-slop/hardcoded-url -- Z.AI China API host
+const ZAI_CN = "https://open.bigmodel.cn";
 export const otherSources = {
-  "github-copilot": { fresh: 300_000, read: copilot },
-  "kimi-coding": { fresh: 120_000, read: kimi },
-  // aislop-ignore-next-line ai-slop/hardcoded-url -- Z.AI global API host
-  zai: { fresh: 120_000, read: zai("zai", "https://api.z.ai") },
-  // aislop-ignore-next-line ai-slop/hardcoded-url -- Z.AI China API host
-  "zai-coding-cn": { fresh: 120_000, read: zai("zai-coding-cn", "https://open.bigmodel.cn") },
-  openrouter: { fresh: 300_000, read: openRouter },
+  "github-copilot": { fresh: 300_000, auth: copilotAuth, read: copilot },
+  "kimi-coding": keySource("kimi-coding", KIMI, 120_000, kimi),
+  zai: keySource("zai", ZAI, 120_000, zai(ZAI)),
+  "zai-coding-cn": keySource("zai-coding-cn", ZAI_CN, 120_000, zai(ZAI_CN)),
+  openrouter: keySource("openrouter", OPENROUTER, 300_000, openRouter),
 };

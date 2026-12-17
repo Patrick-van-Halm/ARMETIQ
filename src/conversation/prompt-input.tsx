@@ -419,6 +419,22 @@ export function PromptInput({
             return;
           }
           onKeyDown?.(event);
+          if (event.defaultPrevented || !editable) return;
+          // The browser's own Enter and selection delete can leave a placeholder newline at the end.
+          const offsets = selectionOffsets(event.currentTarget);
+          const lineBreak =
+            event.key === "Enter" &&
+            !event.altKey &&
+            !event.ctrlKey &&
+            !event.metaKey;
+          const deleteSelection =
+            (event.key === "Backspace" || event.key === "Delete") &&
+            offsets !== undefined &&
+            offsets[0] !== offsets[1];
+          if (lineBreak || deleteSelection) {
+            event.preventDefault();
+            replaceSelection(lineBreak ? "\n" : "");
+          }
         }}
       />
       {chipHover.element}

@@ -10,9 +10,11 @@ import { type Stack, targetLabel } from "./stack-members";
 type Catalog = { active: Stack[]; archived: Stack[] };
 
 export function StackCatalog({
+  onEdit,
   onCopy,
   onBusy,
 }: {
+  onEdit: (stack: Stack) => void;
   onCopy: (stack: Stack) => void;
   onBusy: (busy: boolean) => void;
 }) {
@@ -222,6 +224,14 @@ export function StackCatalog({
                               }}
                             >
                               Rename
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={pending}
+                              onClick={() => onEdit(stack)}
+                            >
+                              Edit repositories
                             </Button>
                             <Button
                               variant="ghost"

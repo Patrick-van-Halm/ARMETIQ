@@ -83,6 +83,7 @@ async function saveWorktree(
     await refreshSessions(false);
     return { root };
   } catch (error) {
+    if (!edit) await refreshSessions(false);
     return { error: errorText(error, "Could not save the worktree.") };
   } finally {
     update((s) => ({ ...s, operation: null }));

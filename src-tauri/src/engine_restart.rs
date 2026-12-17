@@ -1,4 +1,4 @@
-//! Moves running sessions onto a newly installed Pi engine once each is idle.
+//! Refreshes running Pi sessions for engine or remote agent updates once each is idle.
 
 use std::{path::Path, time::Duration};
 
@@ -6,9 +6,19 @@ use tauri::{AppHandle, Manager};
 
 use crate::{Host, session_pool};
 
-/// Restarts idle sessions on `executable` and returns how many could not switch.
-pub(crate) fn restart_sessions(app: &AppHandle, executable: &Path) -> Result<usize, String> {
-    session_pool::reset(app);
+/// No provider filter means the Pi executable changed. Returns how many could not switch.
+pub(crate) fn restart_sessions(
+    app: &AppHandle,
+    executable: &Path,
+    providers: Option<&[&str]>,
+) -> Result<usize, String> {
+    if providers.is_none() {
+        session_pool::reset(app);
+    }
+    let affected = |session: &crate::RunningSession| {
+        !session.one_off
+            && providers.is_none_or(|providers| session.process.needs_agent_restart(providers))
+    };
     let host = app.state::<Host>();
     let (mut sessions, mut setup) = {
         let state = host.lock()?;
@@ -16,10 +26,14 @@ pub(crate) fn restart_sessions(app: &AppHandle, executable: &Path) -> Result<usi
             state
                 .sessions
                 .iter()
-                .filter(|(_, session)| !session.one_off)
+                .filter(|(_, session)| affected(session))
                 .map(|(id, session)| (id.clone(), session.process_id.clone()))
                 .collect::<Vec<_>>(),
-            state.provider_setup.as_ref().map(|(id, _)| id.clone()),
+            state
+                .provider_setup
+                .as_ref()
+                .filter(|_| providers.is_none())
+                .map(|(id, _)| id.clone()),
         )
     };
     let mut failures = 0;
@@ -30,7 +44,7 @@ pub(crate) fn restart_sessions(app: &AppHandle, executable: &Path) -> Result<usi
             let Some(session) = state
                 .sessions
                 .get_mut(id)
-                .filter(|session| &session.process_id == expected)
+                .filter(|session| &session.process_id == expected && affected(session))
             else {
                 sessions.swap_remove(index);
                 continue;

@@ -1,20 +1,27 @@
-import { Plus } from "lucide-react";
 import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { InlineError } from "@/components/ui/inline-error";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import type {
   AgentCase,
   AgentProfile,
+  AgentRole,
   AgentTarget,
   ModelSettings,
 } from "../../engine/pi-workspace-state";
 import { modelKey } from "../../models/favorite-models";
+import { draftWorkflow, removedCases, saveWorkflow } from "./agent-flow";
+import { AgentFlowCase } from "./agent-flow-case";
+import { AgentFlowEditor } from "./agent-flow-editor";
+import { quotaIssue, quotaNote } from "./agent-quota-fields";
+import {
+  AgentSubagentFields,
+  validSubagentMax,
+  withSubagent,
+} from "./agent-subagent-fields";
 import { AgentTargetFields, targetFor } from "./agent-target-fields";
-
-type CaseDraft = { key: string; value: AgentCase };
+import { ValidatorReports } from "./validator-reports";
 
 export function AgentProfileEditor({
   profile,
@@ -42,40 +49,141 @@ export function AgentProfileEditor({
   const id = useId();
   const [name, setName] = useState(profile.name);
   const [orchestrator, setOrchestrator] = useState(profile.orchestrator);
-  const [cases, setCases] = useState<CaseDraft[]>(() =>
-    profile.cases.map((value) => ({ key: crypto.randomUUID(), value })),
+  const [{ cases, routes }, setWorkflow] = useState(() =>
+    draftWorkflow(profile),
   );
+  const [selected, setSelected] = useState("");
   const [confirming, setConfirming] = useState(false);
-  const connected = (target: AgentTarget) =>
-    models.some((model) => modelKey(model) === modelKey(target));
+  const selectedCase = cases.find(({ key }) => key === selected);
+  const role = routes.some(({ agent }) => agent === selected)
+    ? "agent"
+    : "validator";
+
+  const modelFor = (target: AgentTarget) =>
+    models.find((model) => modelKey(model) === modelKey(target));
+  const modelLabel = (target: AgentTarget) =>
+    `${modelFor(target)?.name ?? target.id} · ${nameOf(target.provider)}`;
+  const roleValid = ({ subagent, ...target }: AgentRole) =>
+    Boolean(modelFor(target)) &&
+    (!subagent ||
+      (modelFor({ ...subagent, speed: subagent.speed ?? "default" }) &&
+        validSubagentMax(subagent.max)));
+  const nameCounts = new Map<string, number>();
+  for (const { value } of cases) {
+    const lower = value.name.trim().toLowerCase();
+    nameCounts.set(lower, (nameCounts.get(lower) ?? 0) + 1);
+  }
+  const duplicate = (value: string) =>
+    Boolean(value.trim()) &&
+    (nameCounts.get(value.trim().toLowerCase()) ?? 0) > 1;
+  const nodes = new Map(
+    cases.map(({ key, value }) => [
+      key,
+      {
+        name:
+          value.name.trim() ||
+          (routes.some(({ agent }) => agent === key)
+            ? "New agent"
+            : "New validator"),
+        model: modelLabel(value),
+        note: quotaNote(value, models),
+        invalid:
+          !value.name.trim() ||
+          duplicate(value.name) ||
+          !value.description.trim() ||
+          !roleValid(value) ||
+          Boolean(quotaIssue(value, models)),
+      },
+    ]),
+  );
+  const orchestratorValid = roleValid(orchestrator);
   const valid =
     name.trim() &&
-    connected(orchestrator) &&
-    cases.every(
-      ({ value }) =>
-        value.name.trim() && value.description.trim() && connected(value),
-    );
+    orchestratorValid &&
+    [...nodes.values()].every(({ invalid }) => !invalid);
+  const removal = selectedCase
+    ? removedCases(routes, selected)
+    : new Set<string>();
+  const addAgentId = `${id}-add-agent`;
 
-  function addCase() {
-    const model =
-      models.find((model) => modelKey(model) === modelKey(orchestrator)) ??
-      models[0];
+  function focus(field: string) {
+    requestAnimationFrame(() => document.getElementById(field)?.focus());
+  }
+
+  function changeValidators(
+    agent: string,
+    change: (validators: string[]) => string[],
+  ) {
+    setWorkflow((current) => ({
+      ...current,
+      routes: current.routes.map((route) =>
+        route.agent === agent
+          ? { ...route, validators: change(route.validators) }
+          : route,
+      ),
+    }));
+  }
+
+  function addCase(agent?: string) {
+    const model = modelFor(orchestrator) ?? models[0];
     if (!model) return;
-    const key = crypto.randomUUID();
-    setCases([
-      ...cases,
-      { key, value: { ...targetFor(model), name: "", description: "" } },
-    ]);
-    requestAnimationFrame(() =>
-      document.getElementById(`${id}-${key}-name`)?.focus(),
-    );
+    const key = `draft:${crypto.randomUUID()}`;
+    const value = { ...targetFor(model), name: "", description: "" };
+    setWorkflow((current) => ({
+      cases: [...current.cases, { key, value }],
+      routes: agent
+        ? current.routes.map((route) =>
+            route.agent === agent
+              ? { ...route, validators: [...route.validators, key] }
+              : route,
+          )
+        : [...current.routes, { agent: key, validators: [] }],
+    }));
+    setSelected(key);
+    focus(`${id}-case-role-name`);
+  }
+
+  function updateCase(value: AgentCase) {
+    setWorkflow((current) => ({
+      ...current,
+      cases: current.cases.map((item) =>
+        item.key === selected ? { ...item, value } : item,
+      ),
+    }));
+  }
+
+  function removeCase() {
+    setWorkflow((current) => ({
+      cases: current.cases.filter(({ key }) => !removal.has(key)),
+      routes: current.routes
+        .filter(({ agent }) => !removal.has(agent))
+        .map(({ agent, validators }) => ({
+          agent,
+          validators: validators.filter((key) => !removal.has(key)),
+        })),
+    }));
+    setSelected("");
+    focus(addAgentId);
+  }
+
+  function moveValidator(agent: string, index: number, direction: -1 | 1) {
+    changeValidators(agent, (validators) => {
+      const current = validators[index];
+      const next = validators[index + direction];
+      if (current === undefined || next === undefined) return validators;
+      return validators.map((key, position) =>
+        position === index
+          ? next
+          : position === index + direction
+            ? current
+            : key,
+      );
+    });
   }
 
   function confirmDelete(next: boolean) {
     setConfirming(next);
-    requestAnimationFrame(() =>
-      document.getElementById(`${id}-${next ? "keep" : "delete"}`)?.focus(),
-    );
+    focus(`${id}-${next ? "keep" : "delete"}`);
   }
 
   return (
@@ -89,19 +197,15 @@ export function AgentProfileEditor({
           id: profile.id,
           name: name.trim(),
           orchestrator,
-          cases: cases.map(({ value }) => ({
-            ...value,
-            name: value.name.trim(),
-            description: value.description.trim(),
-          })),
+          ...saveWorkflow({ cases, routes }),
         });
       }}
     >
       <h3 id={`${id}-title`} className="text-sm font-semibold">
-        {isNew ? "New agent" : "Edit agent"}
+        {isNew ? "New agent profile" : "Edit agent profile"}
       </h3>
       <div className="space-y-1">
-        <Label htmlFor={`${id}-name`}>Agent name</Label>
+        <Label htmlFor={`${id}-name`}>Profile name</Label>
         <Input
           id={`${id}-name`}
           ref={focusName}
@@ -112,127 +216,129 @@ export function AgentProfileEditor({
           onChange={(event) => setName(event.target.value)}
         />
       </div>
-      <fieldset className="min-w-0 border-t border-border pt-3">
-        <legend className="pr-2 text-sm font-medium">Orchestrator</legend>
-        <p className="mb-2 text-sm text-muted-foreground">
-          This model leads the conversation and can delegate to the cases below.
-        </p>
-        <AgentTargetFields
-          target={orchestrator}
-          models={models}
-          nameOf={nameOf}
-          disabled={blocked}
-          onChange={setOrchestrator}
-        />
-      </fieldset>
+      <AgentFlowEditor
+        routes={routes}
+        orchestrator={{
+          name: "Orchestrator",
+          model: modelLabel(orchestrator),
+          invalid: !orchestratorValid,
+        }}
+        nodes={nodes}
+        selected={selected}
+        disabled={saving}
+        editPanel={`${id}-role`}
+        addAgentId={addAgentId}
+        onSelect={(key) => {
+          setSelected(key);
+          focus(`${id}-role-heading`);
+        }}
+        onAddAgent={models.length ? () => addCase() : undefined}
+        onAddValidator={models.length ? addCase : undefined}
+        onLinkValidator={(agent, key) =>
+          changeValidators(agent, (validators) => [...validators, key])
+        }
+        onMoveValidator={moveValidator}
+        onUnlinkValidator={(agent, key) =>
+          changeValidators(agent, (validators) =>
+            validators.filter((validator) => validator !== key),
+          )
+        }
+      />
       <section
-        aria-labelledby={`${id}-cases`}
+        id={`${id}-role`}
+        aria-labelledby={`${id}-role-heading`}
         className="space-y-3 border-t border-border pt-3"
       >
-        <div>
-          <h4 id={`${id}-cases`} className="text-sm font-medium">
-            Cases
-          </h4>
-          <p className="mt-0.5 text-sm text-muted-foreground">
-            Optional. Describe when the orchestrator should delegate to each
-            model.
-          </p>
-        </div>
-        {cases.map(({ key, value }, index) => {
-          const field = `${id}-${key}`;
-          const update = (next: AgentCase) =>
-            setCases(
-              cases.map((item) =>
-                item.key === key ? { key, value: next } : item,
-              ),
-            );
-          return (
-            <fieldset
-              key={key}
-              className="min-w-0 space-y-3 border-t border-border pt-2"
-            >
-              <legend className="pr-2 text-xs font-medium text-muted-foreground">
-                Case {index + 1}
-              </legend>
-              <div className="space-y-1">
-                <Label htmlFor={`${field}-name`}>Case name</Label>
-                <Input
-                  id={`${field}-name`}
-                  value={value.name}
-                  placeholder="e.g. Review"
-                  required
-                  disabled={saving}
-                  onChange={(event) =>
-                    update({ ...value, name: event.target.value })
-                  }
-                />
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor={`${field}-description`}>When to use</Label>
-                <Textarea
-                  id={`${field}-description`}
-                  value={value.description}
-                  placeholder="e.g. Review a diff for bugs before merging."
-                  required
-                  disabled={saving}
-                  onChange={(event) =>
-                    update({ ...value, description: event.target.value })
-                  }
-                />
-              </div>
-              <AgentTargetFields
-                target={value}
-                models={models}
-                nameOf={nameOf}
-                disabled={blocked}
-                onChange={(target) => update({ ...value, ...target })}
-              />
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-label={`Remove case ${index + 1}`}
-                disabled={saving}
-                onClick={() => {
-                  setCases(cases.filter((item) => item.key !== key));
-                  document.getElementById(`${id}-add-case`)?.focus();
-                }}
-              >
-                Remove case
-              </Button>
-            </fieldset>
-          );
-        })}
-        <Button
-          id={`${id}-add-case`}
-          size="sm"
-          variant="outline"
-          disabled={saving || !models.length}
-          onClick={addCase}
+        <h4
+          id={`${id}-role-heading`}
+          tabIndex={-1}
+          className="wrap-anywhere text-sm font-medium"
         >
-          <Plus aria-hidden="true" />
-          Add case
-        </Button>
+          {selectedCase
+            ? `${role === "agent" ? "Agent" : "Validator"}: ${nodes.get(selected)?.name}`
+            : "Orchestrator"}
+        </h4>
+        {selectedCase && role === "validator" && (
+          <ValidatorReports
+            validator={selected}
+            routes={routes}
+            names={nodes}
+            selected={selectedCase.dependencyKeys}
+            disabled={blocked || saving}
+            onChange={(dependencyKeys) =>
+              setWorkflow((current) => ({
+                ...current,
+                cases: current.cases.map((item) =>
+                  item.key === selected ? { ...item, dependencyKeys } : item,
+                ),
+              }))
+            }
+          />
+        )}
+        {selectedCase &&
+          role === "validator" &&
+          routes.filter(({ validators }) => validators.includes(selected))
+            .length > 1 && (
+            <p className="text-sm text-muted-foreground">
+              Editing this validator updates every route that uses it.
+            </p>
+          )}
+        {selectedCase ? (
+          <AgentFlowCase
+            key={selected}
+            id={`${id}-case`}
+            role={role}
+            value={selectedCase.value}
+            orphanNames={[...removal]
+              .filter((key) => key !== selected)
+              .map((key) => nodes.get(key)?.name ?? "New validator")}
+            duplicate={duplicate(selectedCase.value.name)}
+            models={models}
+            nameOf={nameOf}
+            blocked={blocked}
+            saving={saving}
+            onChange={updateCase}
+            onRemove={removeCase}
+          />
+        ) : (
+          <>
+            <AgentTargetFields
+              target={orchestrator}
+              models={models}
+              nameOf={nameOf}
+              disabled={blocked}
+              onChange={(target) =>
+                setOrchestrator({ ...orchestrator, ...target })
+              }
+            />
+            <AgentSubagentFields
+              parent={orchestrator}
+              kind="orchestrator"
+              models={models}
+              nameOf={nameOf}
+              disabled={blocked}
+              onChange={(subagent) =>
+                setOrchestrator(withSubagent(orchestrator, subagent))
+              }
+            />
+          </>
+        )}
       </section>
       {error && <InlineError message={error} />}
       {saving && (
         <p role="status" className="text-sm text-muted-foreground">
-          {confirming ? "Deleting agent…" : "Saving agent…"}
+          {confirming ? "Deleting profile…" : "Saving profile…"}
         </p>
       )}
       {confirming ? (
         <div className="space-y-2 border-t border-border pt-3">
           <p className="text-sm">
             Delete <strong className="wrap-anywhere">{profile.name}</strong> and
-            its cases?
+            its workflow?
           </p>
           <div className="flex flex-wrap gap-2">
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={blocked}
-              onClick={onDelete}
-            >
-              Delete agent
+            <Button variant="destructive" disabled={blocked} onClick={onDelete}>
+              Delete profile
             </Button>
             <Button
               id={`${id}-keep`}
@@ -240,7 +346,7 @@ export function AgentProfileEditor({
               disabled={saving}
               onClick={() => confirmDelete(false)}
             >
-              Keep agent
+              Keep profile
             </Button>
           </div>
         </div>
@@ -248,7 +354,7 @@ export function AgentProfileEditor({
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
           <div className="flex flex-wrap gap-2">
             <Button type="submit" disabled={!valid || blocked}>
-              Save agent
+              Save profile
             </Button>
             <Button variant="ghost" disabled={saving} onClick={onCancel}>
               Cancel
@@ -261,7 +367,7 @@ export function AgentProfileEditor({
               disabled={saving}
               onClick={() => confirmDelete(true)}
             >
-              Delete agent…
+              Delete profile…
             </Button>
           )}
         </div>

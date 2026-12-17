@@ -22,6 +22,7 @@ import { describeTabs } from "./browser-tabs";
 export type ApprovalContext = {
   request: BrowserRequest;
   owner: string;
+  profile: string;
   page: string | undefined;
   navigationId: number | null | undefined;
   preview: ReturnType<typeof resolvePreview> | null;
@@ -33,6 +34,7 @@ export async function approveBrowserRequest(
   {
     request,
     owner,
+    profile,
     page,
     navigationId,
     preview,
@@ -40,10 +42,9 @@ export async function approveBrowserRequest(
     onShow,
   }: ApprovalContext,
   signal: AbortSignal,
-  confirmed: boolean,
 ): Promise<DialogAnswer> {
   if (isBrowserTabLock(request.action)) {
-    await setBrowserTabLock(request.action, owner);
+    await setBrowserTabLock(request.action, owner, profile);
     if (request.action === "release" && !signal.aborted) onShow();
     const text =
       request.action === "lock"
@@ -52,11 +53,13 @@ export async function approveBrowserRequest(
     return { value: JSON.stringify({ text }) };
   }
   if ("interaction" in request) {
-    const text = await interactBrowser({
-      action: request.action,
-      ...request.interaction,
-      confirmed,
-    });
+    const text = await interactBrowser(
+      {
+        action: request.action,
+        ...request.interaction,
+      },
+      profile,
+    );
     // Showing a tab opens the Browser pane without releasing the lock.
     if (request.action === "show" && !signal.aborted) onShow();
     return {
@@ -69,21 +72,21 @@ export async function approveBrowserRequest(
     const tabs = await changeBrowserTab(
       request.action === "switch_tab" ? "switch" : "close",
       request.tab,
-      true,
+      profile,
     );
     return { value: JSON.stringify({ text: describeTabs(tabs) }) };
   }
   if (request.action === "tabs") {
     return {
       value: JSON.stringify({
-        text: describeTabs(await listBrowserTabs(true)),
+        text: describeTabs(await listBrowserTabs(profile)),
       }),
     };
   }
   if ("input" in request) {
     const search = request.action === "search";
     const newTab = request.action === "new_tab";
-    await navigateBrowser(request.input, search, false, newTab, true);
+    await navigateBrowser(request.input, search, false, newTab, profile);
     return {
       value: JSON.stringify({
         text: `${search ? "Started a DuckDuckGo search" : "Started opening the requested address"} in your tab${newTab ? ", a new one" : ""}. The user does not see it until you show it.`,
@@ -97,6 +100,7 @@ export async function approveBrowserRequest(
       page,
       navigationId,
       request.action,
+      profile,
     );
     return {
       value: JSON.stringify({
@@ -112,6 +116,7 @@ export async function approveBrowserRequest(
     signal.throwIfAborted();
     await applyAgentBrowserPreview({
       ...previewTarget,
+      profile,
       viewport: preview.viewport,
       userAgent: preview.userAgent,
     });
@@ -122,7 +127,7 @@ export async function approveBrowserRequest(
     };
   }
   if (request.action === "screenshot") {
-    const { image, url } = await captureApprovedBrowser();
+    const { image, url } = await captureApprovedBrowser(profile);
     if (url !== page)
       throw new Error("The browser page changed. Ask to capture the new page.");
     const data = image.split(",", 2)[1];
@@ -136,13 +141,13 @@ export async function approveBrowserRequest(
   const { url, title, text, truncated } = await readBrowserText(
     undefined,
     false,
-    true,
+    profile,
   );
   if (url !== page)
     throw new Error("The browser page changed. Ask to read the new page.");
   // Numbered controls let the agent click by index instead of guessing selectors.
-  const elements = await listBrowserElements().catch(() => "");
-  const tabs = await listBrowserTabs(true).catch(() => []);
+  const elements = await listBrowserElements(profile).catch(() => "");
+  const tabs = await listBrowserTabs(profile).catch(() => []);
   const limit = 20_000;
   return {
     value: JSON.stringify({

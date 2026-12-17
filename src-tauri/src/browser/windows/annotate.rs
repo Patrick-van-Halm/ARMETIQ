@@ -1,8 +1,7 @@
 use super::super::{BrowserCapture, InspectBox, InspectedElement, View};
-use super::{browser_error, extract_guarded, on_main, tabs, with_view};
+use super::{ExtractGuard, Request, browser_error, extract_guarded, with_view};
 use serde::Deserialize;
 use std::{cell::Cell, sync::atomic::Ordering, time::Duration};
-use tauri::WebviewWindow;
 use tokio::sync::oneshot;
 use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
 use windows_core::w;
@@ -24,104 +23,98 @@ const MAX_PNG_BASE64: usize = 16 * 1024 * 1024;
 const MAX_INSPECT_JSON: usize = 256 * 1024;
 
 pub(in crate::browser) async fn capture(
-    window: WebviewWindow,
+    request: Request,
     view: View,
 ) -> Result<BrowserCapture, String> {
-    let agent = view == View::Agent;
-    let hidden = view != View::Research
-        && on_main(window.clone(), move |window| {
-            tabs::paint_hidden(window, agent)
-        })
-        .await?;
-    let result = tokio::time::timeout(Duration::from_secs(10), capture_page(window.clone(), view))
+    let _render = request.render(view).await?;
+    tokio::time::timeout(Duration::from_secs(10), capture_page(&request, view))
         .await
-        .map_err(|_| "Taking a screenshot timed out.".to_string());
-    if hidden {
-        on_main(window, |_| tabs::restore()).await?;
-    }
-    result?
+        .map_err(|_| "Taking a screenshot timed out.".to_string())?
 }
 
-async fn capture_page(window: WebviewWindow, view: View) -> Result<BrowserCapture, String> {
+async fn capture_page(request: &Request, view: View) -> Result<BrowserCapture, String> {
     let view_kind = view;
     let (size_tx, size_rx) = oneshot::channel();
-    let (state, revision, expected) = on_main(window.clone(), move |_| {
-        with_view(view, |view, session| {
-            if view_kind == View::User {
-                session.require_user_input()?;
-            }
-            let state = session.state.borrow().clone();
-            if state.loading {
-                return Err(
-                    "Wait for the page to finish loading before taking a screenshot.".into(),
-                );
-            }
-            if let Some(error) = state.error {
-                return Err(error);
-            }
-            if state.url.is_empty() {
-                return Err("Open a page in the browser before taking a screenshot.".into());
-            }
-            let revision = session.revision.clone();
-            let expected = revision.load(Ordering::Relaxed);
-            let size_tx = Cell::new(Some(size_tx));
-            view.evaluate_script_with_callback(
-                "({width: innerWidth, height: innerHeight})",
-                move |raw| {
-                    if let Some(tx) = size_tx.take() {
-                        let viewport = serde_json::from_str::<Viewport>(&raw)
-                            .ok()
-                            .filter(|size| size.width > 0.0 && size.height > 0.0)
-                            .ok_or("Could not measure the browser viewport.");
-                        let _ = tx.send(viewport);
-                    }
-                },
-            )
-            .map_err(browser_error)?;
-            Ok((state, revision, expected))
+    let (state, revision, expected) = request
+        .on_main(move |_, project| {
+            with_view(project, view, |view, session| {
+                if view_kind == View::User {
+                    session.require_user_input()?;
+                }
+                let state = session.state.borrow().clone();
+                if state.loading {
+                    return Err(
+                        "Wait for the page to finish loading before taking a screenshot.".into(),
+                    );
+                }
+                if let Some(error) = state.error {
+                    return Err(error);
+                }
+                if state.url.is_empty() {
+                    return Err("Open a page in the browser before taking a screenshot.".into());
+                }
+                let revision = session.revision.clone();
+                let expected = revision.load(Ordering::Relaxed);
+                let size_tx = Cell::new(Some(size_tx));
+                view.evaluate_script_with_callback(
+                    "({width: innerWidth, height: innerHeight})",
+                    move |raw| {
+                        if let Some(tx) = size_tx.take() {
+                            let viewport = serde_json::from_str::<Viewport>(&raw)
+                                .ok()
+                                .filter(|size| size.width > 0.0 && size.height > 0.0)
+                                .ok_or("Could not measure the browser viewport.");
+                            let _ = tx.send(viewport);
+                        }
+                    },
+                )
+                .map_err(browser_error)?;
+                Ok((state, revision, expected))
+            })
         })
-    })
-    .await?;
+        .await?;
     if revision.load(Ordering::Relaxed) != expected {
         return Err(PAGE_CHANGED.into());
     }
     let viewport = size_rx.await.map_err(browser_error)??;
 
     let (image_tx, image_rx) = oneshot::channel();
-    on_main(window, move |_| {
-        with_view(view, |view, session| {
-            if view_kind == View::User {
-                session.require_user_input()?;
-            }
-            if session.revision.load(Ordering::Relaxed) != expected
-                || revision.load(Ordering::Relaxed) != expected
-            {
-                return Err(PAGE_CHANGED.into());
-            }
-            let handler =
-                CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, raw| {
-                    let result = if revision.load(Ordering::Relaxed) != expected {
-                        Err(PAGE_CHANGED.into())
-                    } else {
-                        status
-                            .map_err(browser_error)
-                            .and_then(|_| parse_screenshot(&raw))
-                    };
-                    let _ = image_tx.send(result);
-                    Ok(())
-                }));
-            // The WebView2 interface is accessed only on its owning UI thread.
-            unsafe {
-                view.webview().CallDevToolsProtocolMethod(
-                    w!("Page.captureScreenshot"),
-                    w!(r#"{"format":"png"}"#),
-                    &handler,
-                )
-            }
-            .map_err(browser_error)
+    request
+        .on_main(move |_, project| {
+            with_view(project, view, |view, session| {
+                if view_kind == View::User {
+                    session.require_user_input()?;
+                }
+                if session.revision.load(Ordering::Relaxed) != expected
+                    || revision.load(Ordering::Relaxed) != expected
+                {
+                    return Err(PAGE_CHANGED.into());
+                }
+                let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                    move |status, raw| {
+                        let result = if revision.load(Ordering::Relaxed) != expected {
+                            Err(PAGE_CHANGED.into())
+                        } else {
+                            status
+                                .map_err(browser_error)
+                                .and_then(|_| parse_screenshot(&raw))
+                        };
+                        let _ = image_tx.send(result);
+                        Ok(())
+                    },
+                ));
+                // The WebView2 interface is accessed only on its owning UI thread.
+                unsafe {
+                    view.webview().CallDevToolsProtocolMethod(
+                        w!("Page.captureScreenshot"),
+                        w!(r#"{"format":"png"}"#),
+                        &handler,
+                    )
+                }
+                .map_err(browser_error)
+            })
         })
-    })
-    .await?;
+        .await?;
 
     Ok(BrowserCapture {
         target: expected.to_string(),
@@ -146,7 +139,7 @@ fn parse_screenshot(raw: &str) -> Result<String, String> {
 }
 
 pub(in crate::browser) async fn inspect(
-    window: WebviewWindow,
+    request: Request,
     view: View,
     boxes: Vec<InspectBox>,
     target: String,
@@ -169,10 +162,10 @@ pub(in crate::browser) async fn inspect(
         .parse()
         .map_err(|_| "The screenshot target is invalid.")?;
     extract_guarded(
-        window,
+        &request,
         view,
         None,
-        Some(target),
+        Some(ExtractGuard::Screenshot(target)),
         script.into(),
         move |_, raw| {
             if raw.len() > MAX_INSPECT_JSON {

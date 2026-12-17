@@ -39,7 +39,9 @@ export function usageNumbers(usage) {
 
 export function modelUsage(message) {
   const { usage, stopReason } = message ?? {};
-  const values = usageNumbers({ ...usage, costUsd: usage?.cost?.total });
+  const values = usage?.armetiqTurnUsage === undefined
+    ? usageNumbers({ ...usage, costUsd: usage?.cost?.total })
+    : usageNumbers(usage.armetiqTurnUsage);
   return { ...values, complete: typeof stopReason === "string" && !["error", "aborted"].includes(stopReason) && values.costUsd !== undefined };
 }
 

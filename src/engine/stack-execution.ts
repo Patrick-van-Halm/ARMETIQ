@@ -20,7 +20,7 @@ export function applyStackReport(
   workers: LiveSubagent[],
   report: SubagentReport,
 ): LiveSubagent[] {
-  if (!report.run.repo) return workers;
+  if (!report.run.repo) return settleFlowReport(workers, report);
   const previous = workers.find(({ id }) => id === report.run.id);
   return upsertSubagent(workers, {
     ...previous,
@@ -31,6 +31,26 @@ export function applyStackReport(
     status: report.status,
     task: previous?.task ?? "",
     startedAt: previous?.startedAt,
+    result: report.text,
+    reported: true,
+  });
+}
+
+/** A flow case's final report is authoritative over a live row it settles, e.g. one marked Interrupted. */
+function settleFlowReport(
+  workers: LiveSubagent[],
+  report: SubagentReport,
+): LiveSubagent[] {
+  const { flow } = report.run;
+  const previous = workers.find(({ id }) => id === report.run.id);
+  if (!flow || previous?.flow?.runId !== flow.runId) return workers;
+  return upsertSubagent(workers, {
+    ...previous,
+    ...report.run,
+    transcript: report.run.transcript.length
+      ? report.run.transcript
+      : previous.transcript,
+    status: report.status,
     result: report.text,
     reported: true,
   });
@@ -123,7 +143,6 @@ export function applyStackCheckpoint(
     id: data.id,
     model: "",
     transcript: [],
-    task: "",
     startedAt: undefined,
     ...previous,
     ...(saved?.id === data.id && {
@@ -132,6 +151,8 @@ export function applyStackCheckpoint(
         ? saved.transcript
         : (previous?.transcript ?? []),
     }),
+    // Saved since tasks outlive compaction; older checkpoints have none.
+    task: previous?.task || (typeof data.task === "string" ? data.task : ""),
     repo: previous?.repo ?? repoLabel(data.repo),
     repoAddress: data.repo,
     status: incomplete
@@ -158,7 +179,7 @@ export function restoreStackExecution(
   }
   for (const message of messages)
     workers = applyStackCheckpoint(workers, message, true);
-  return live.reduce((current, worker) => {
+  const restored = live.reduce((current, worker) => {
     const saved = current.find(({ id }) => id === worker.id);
     return upsertSubagent(current, {
       ...worker,
@@ -175,6 +196,14 @@ export function restoreStackExecution(
       pullRequests: worker.pullRequests ?? saved?.pullRequests,
     });
   }, interruptWorkers(workers));
+  // Live flow rows are not rebuilt from history, so settle them with any saved report.
+  return items.reduce(
+    (current, item) =>
+      item.kind === "subagent-report" && !item.run.repo
+        ? settleFlowReport(current, item)
+        : current,
+    restored,
+  );
 }
 
 export function isStackReportPending(worker: LiveSubagent): boolean {

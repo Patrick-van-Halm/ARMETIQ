@@ -3,6 +3,7 @@ import { Archive, Copy, LoaderCircle, Pin } from "lucide-react";
 import { type KeyboardEventHandler, useEffect, useId, useRef } from "react";
 import { ExtendingText } from "@/components/ui/extending-text";
 import { HoverCard } from "@/components/ui/hover-card";
+import { pendingDialogActivity } from "../browser/browser-request";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -10,7 +11,7 @@ import {
   ContextMenuTrigger,
 } from "../components/ui/context-menu";
 import { useToast } from "../components/ui/toast";
-import { errorText } from "../engine/pi-events";
+import { errorText, type PiDialog } from "../engine/pi-events";
 
 function messageTime(date: Date, today: Date): string {
   const time = { hour: "numeric", minute: "2-digit" } as const;
@@ -31,9 +32,10 @@ function messageTime(date: Date, today: Date): string {
 export function SessionRow({
   active,
   label,
+  worktree,
   timestamp,
   today,
-  waiting = false,
+  dialog,
   busy,
   unread,
   disabled,
@@ -49,9 +51,10 @@ export function SessionRow({
 }: {
   active: boolean;
   label: string;
+  worktree?: string;
   timestamp: number | null;
   today: Date;
-  waiting?: boolean;
+  dialog?: PiDialog | undefined;
   busy: boolean;
   unread: boolean;
   disabled?: boolean;
@@ -99,6 +102,7 @@ export function SessionRow({
     }
   }
 
+  const dialogActivity = pendingDialogActivity(dialog, active);
   const row = (
     <button
       ref={rowRef}
@@ -109,15 +113,24 @@ export function SessionRow({
       aria-disabled={disabled || undefined}
       onClick={disabled ? undefined : onClick}
       onDoubleClick={onRename}
-      className={`relative flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-2.5 text-left text-sm transition-colors focus-visible:-outline-offset-2 aria-disabled:cursor-default ${
+      className={`relative flex ${worktree ? "min-h-11" : "h-8"} w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-left text-sm transition-colors focus-visible:-outline-offset-2 aria-disabled:cursor-default ${
         active
-          ? "bg-accent font-medium text-foreground before:absolute before:inset-y-1.5 before:-left-[0.4375rem] before:w-0.5 before:rounded-full before:bg-primary"
+          ? "bg-accent font-medium text-foreground"
           : "text-muted-foreground hover:bg-accent/60 hover:text-foreground aria-disabled:opacity-50"
       }`}
     >
       {archived && <Archive aria-hidden="true" className="size-4 shrink-0" />}
       {pinned && <Pin aria-label="Pinned" className="size-3.5 shrink-0" />}
-      <ExtendingText className="min-w-0 flex-1">{label}</ExtendingText>
+      {worktree ? (
+        <span className="flex min-w-0 flex-1 flex-col text-foreground">
+          <ExtendingText className="text-xs text-muted-foreground">
+            {worktree}
+          </ExtendingText>
+          <ExtendingText>{label}</ExtendingText>
+        </span>
+      ) : (
+        <ExtendingText className="min-w-0 flex-1">{label}</ExtendingText>
+      )}
       {date && Number.isFinite(date.getTime()) && (
         <HoverCard content={date.toLocaleString()} align="end">
           <time
@@ -128,17 +141,17 @@ export function SessionRow({
           </time>
         </HoverCard>
       )}
-      {waiting ? (
+      {dialogActivity?.waiting ? (
         <>
-          <HoverCard content="Waiting for your answer" align="end">
+          <HoverCard content={dialogActivity.label} align="end">
             <span
               aria-hidden="true"
               className="size-2.5 shrink-0 rounded-full bg-warning"
             />
           </HoverCard>
-          <span className="sr-only">Waiting for your answer</span>
+          <span className="sr-only">{dialogActivity.label}</span>
         </>
-      ) : busy ? (
+      ) : busy || dialogActivity ? (
         <>
           <LoaderCircle
             aria-hidden="true"
@@ -152,7 +165,7 @@ export function SessionRow({
               </linearGradient>
             </defs>
           </LoaderCircle>
-          <span className="sr-only">Working</span>
+          <span className="sr-only">{dialogActivity?.label ?? "Working"}</span>
         </>
       ) : unread ? (
         <>

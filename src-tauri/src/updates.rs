@@ -312,8 +312,7 @@ fn used_before(data: &Path, provider: &str) -> bool {
         })
 }
 
-// Restarts open sessions once they're idle, so they pick up a new Pi engine and re-register
-// providers whose agent was just installed. `ids` are the components that changed.
+// `ids` are the changed components. Agent-only changes refresh affected remote sessions.
 fn switch_sessions(app: &AppHandle, data: &Path, ids: &[&str]) {
     if ids.is_empty() {
         return;
@@ -321,7 +320,12 @@ fn switch_sessions(app: &AppHandle, data: &Path, ids: &[&str]) {
     let Ok(Some(executable)) = installer::current_executable(data) else {
         return;
     };
-    if restart_sessions(app, &executable).unwrap_or(1) > 0 {
+    let providers = (!ids.contains(&"pi")).then(|| {
+        ids.iter()
+            .filter_map(|id| agent_runtime::by_id(id).map(|agent| agent.provider))
+            .collect::<Vec<_>>()
+    });
+    if restart_sessions(app, &executable, providers.as_deref()).unwrap_or(1) > 0 {
         change(app, |status| {
             for component in &mut status.components {
                 if ids.contains(&component.id) && component.message.is_none() {

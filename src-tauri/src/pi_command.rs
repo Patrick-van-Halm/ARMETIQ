@@ -103,6 +103,7 @@ pub fn build(
     let claude_extension = scratch.join("claude-agent.js");
     let replay_extension = scratch.join("session-replay.js");
     let context_extension = scratch.join("model-context.js");
+    let retry_extension = scratch.join("overload-retry.js");
     let vault_exe = std::env::current_exe()
         .map_err(|err| format!("Could not locate credential helper: {err}"))?;
     let app_data = app
@@ -114,6 +115,7 @@ pub fn build(
         .and_then(|()| std::fs::write(&auth_extension, include_str!("provider-auth.js")))
         .and_then(|()| std::fs::write(&claude_extension, include_str!("claude-agent.js")))
         .and_then(|()| std::fs::write(&replay_extension, include_str!("session-replay.js")))
+        .and_then(|()| std::fs::write(&retry_extension, include_str!("overload-retry.js")))
         .and_then(|()| std::fs::write(&context_extension, include_str!("model-context.js")))
         .and_then(|()| {
             std::fs::write(
@@ -141,6 +143,10 @@ pub fn build(
                 ("stack-task-state.js", include_str!("stack-task-state.js")),
                 ("pi-rpc-worker.js", include_str!("pi-rpc-worker.js")),
                 ("subagent.js", include_str!("subagent.js")),
+                ("worker-pool.js", include_str!("worker-pool.js")),
+                ("agent-flow.js", include_str!("agent-flow.js")),
+                ("flow-quota.js", include_str!("flow-quota.js")),
+                ("chat-quota.js", include_str!("chat-quota.js")),
                 // Shared by subagent.js and stack-coordinator.js.
                 (
                     "background-reports.js",
@@ -263,15 +269,12 @@ pub fn build(
             .map_err(|err| format!("Could not locate Pi for stack workers: {err}"))?;
         let trust = app_data.join("ssh");
         let worker_scratch = crate::stack::prepare_worker(app, scratch, checkout, main, &trust)?;
-        let mut tools = String::from(concat!(
+        let tools = concat!(
             "repo_work,repo_steer,code_graph,ask,pi_docs,read_session,codemode,",
             "read,write,edit,grep,find,ls,bash,check,code,git,project_info,",
             "process_status,wait_for,instructions_audit,read_skill,checkout_mcp,",
-            "memory,web_fetch,web_search,mcp__armetiq__*"
-        ));
-        if cfg!(windows) {
-            tools.push_str(",browser_use");
-        }
+            "memory,web_fetch,web_search,mcp__armetiq__*,browser_use"
+        );
         cmd.args([
             "--no-builtin-tools",
             "--no-extensions",
@@ -281,7 +284,7 @@ pub fn build(
             "--no-context-files",
             "--no-approve",
             "--tools",
-            &tools,
+            tools,
         ])
         .arg("-e")
         .arg("builtin:codemode")
@@ -374,6 +377,10 @@ pub fn build(
         .arg(claude_extension)
         .arg("-e")
         .arg(context_extension)
+        .arg("-e")
+        .arg(retry_extension)
+        .arg("-e")
+        .arg(scratch.join("chat-quota.js"))
         .arg("-e")
         .arg(replay_extension)
         .arg("-e")

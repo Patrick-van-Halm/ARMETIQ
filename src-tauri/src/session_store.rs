@@ -191,7 +191,8 @@ fn pruning_removes_only_unused_session_folders() {
     assert!(is_unused_session_dir(&unused));
     assert!(!is_unused_session_dir(&used));
 
-    prune_unused_sessions(fixture.path(), |_| false);
+    let removed = prune_unused_sessions(fixture.path(), |_| false);
+    assert_eq!(removed, [unused.file_name().unwrap().to_string_lossy()]);
 
     assert!(!unused.exists());
     assert!(used.join("history.jsonl").exists());
@@ -211,9 +212,10 @@ pub(crate) fn is_unused_session_dir(dir: &Path) -> bool {
 }
 
 /// Removes empty session folders left behind by sessions that are no longer running.
-pub(crate) fn prune_unused_sessions(dir: &Path, running: impl Fn(&Path) -> bool) {
+pub(crate) fn prune_unused_sessions(dir: &Path, running: impl Fn(&Path) -> bool) -> Vec<String> {
+    let mut removed = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return removed;
     };
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
@@ -221,9 +223,12 @@ pub(crate) fn prune_unused_sessions(dir: &Path, running: impl Fn(&Path) -> bool)
             && entry.file_type().is_ok_and(|kind| kind.is_dir());
         if is_session && !running(&path) {
             // Best effort: a folder that gained history is left alone.
-            let _ = discard_empty_session_dir(&path);
+            if matches!(discard_empty_session_dir(&path), Ok(true)) {
+                removed.push(entry.file_name().to_string_lossy().into_owned());
+            }
         }
     }
+    removed
 }
 
 pub(crate) fn discard_empty_session_dir(dir: &Path) -> io::Result<bool> {
@@ -272,6 +277,16 @@ pub(crate) fn session_is_archived(dir: &Path) -> Result<bool, String> {
     archive_marker(dir)
         .try_exists()
         .map_err(|err| format!("Could not read session archive status: {err}"))
+}
+
+/// Read saved summaries without switching the active workspace or pruning its sessions.
+#[tauri::command]
+pub(crate) async fn list_checkout_sessions(
+    app: AppHandle,
+    checkout: PathBuf,
+) -> Result<Vec<SessionSummary>, String> {
+    let dir = workspace_sessions(&app_data(&app)?, &checkout)?;
+    crate::run_blocking(move || load_sessions(&dir)).await
 }
 
 pub(crate) fn load_sessions(dir: &Path) -> Result<Vec<SessionSummary>, String> {

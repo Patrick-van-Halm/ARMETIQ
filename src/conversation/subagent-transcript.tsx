@@ -4,6 +4,7 @@ import type {
   SubagentRun,
   ToolActivity,
 } from "../engine/pi-events";
+import { flowTranscript } from "./agent-flow-view";
 import { Markdown } from "./lazy-markdown";
 import { SubagentGroup } from "./subagent-group";
 import { ToolGroup } from "./tool-calls";
@@ -165,7 +166,7 @@ export function SubagentTranscript({
   /** Off when a scrolling parent already bounds the height. */
   scroll?: boolean;
 }) {
-  const parts = toParts(run.transcript, running);
+  const parts = toParts(flowTranscript(run), running);
   return (
     <ol
       aria-label="Subagent transcript"

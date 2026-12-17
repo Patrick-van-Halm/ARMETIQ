@@ -2,6 +2,7 @@ use crate::{
     stack_git::{self, GitTarget},
     stack_target::{Runner, Target},
     workspace::Workspace,
+    worktree_lifecycle::{Lifecycle, Projects},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -16,6 +17,9 @@ use uuid::Uuid;
 mod group_manage;
 
 pub(crate) use group_manage::GroupManagement;
+
+#[path = "stack_membership.rs"]
+pub(crate) mod membership;
 
 #[cfg(test)]
 #[path = "stack_group_tests.rs"]
@@ -35,7 +39,7 @@ const STACK: &str = "stack.json";
 pub(crate) const ARCHIVED: &str = ".archived";
 const GROUP: &str = "group.json";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Member {
     path: String,
     target: Target,
@@ -223,30 +227,10 @@ pub fn save(data: &Path, name: &str, members: &[Member]) -> Result<Stack, String
     {
         return Err("Enter a stack name and choose 2 to 20 repositories.".into());
     }
-    let trust = data.join("ssh");
-    let mut resolved: Vec<Member> = Vec::with_capacity(members.len());
-    for member in members {
-        let candidate = resolve(member, &trust).map_err(|e| {
-            error(
-                &format!("{} {}", target_label(&member.target), member.path),
-                e,
-            )
-        })?;
-        if resolved.iter().any(|prior| {
-            same_host(&prior.target, &candidate.target)
-                && same_path(&candidate.target, &prior.common, &candidate.common)
-        }) {
-            return Err(format!(
-                "{} is already in the stack through another checkout.",
-                candidate.path
-            ));
-        }
-        resolved.push(candidate);
-    }
     let stack = Stack {
         id: Uuid::new_v4().to_string(),
         name: name.into(),
-        members: resolved,
+        members: membership::resolve_members(data, members.iter())?,
     };
     let dir = root(data, &stack.id)?;
     fs::create_dir_all(dir.parent().expect("stack storage parent"))
@@ -318,26 +302,31 @@ fn snapshot(root: &Path, main: &Path) -> Result<(Stack, Option<Group>), String> 
 
 pub fn checkout(root: &Path, main: &Path) -> Result<Workspace, String> {
     let (stack, group) = snapshot(root, main)?;
-    let (branch, members) = match group {
-        Some(group) => (Some(group.branch), group.members),
-        None => (None, stack.members),
-    };
-    let mut workspace = Workspace {
+    checkout_workspace(root, main, &stack, group)
+}
+
+fn checkout_workspace(
+    root: &Path,
+    main: &Path,
+    stack: &Stack,
+    group: Option<Group>,
+) -> Result<Workspace, String> {
+    let branch = group.as_ref().map(|group| group.branch.clone());
+    let members = group.as_ref().map_or(&stack.members, |group| &group.members);
+    Ok(Workspace {
         selected_path: root.into(),
         root: root.into(),
         main_root: main.into(),
         branch,
         initialized: false,
         linked: root != main,
-        stack_name: Some(stack.name),
+        stack_name: Some(stack.name.clone()),
         stack_repos: members
             .iter()
             .map(|m| format!("{} · {}", target_label(&m.target), m.path))
             .collect(),
-        stack_members: Vec::new(),
-    };
-    workspace.load_stack_members()?;
-    Ok(workspace)
+        stack_members: group_manage::workspace_members(stack, members)?,
+    })
 }
 
 /// Label, target, and path of each repository in the selected stack checkout.
@@ -391,9 +380,14 @@ fn member_repos(members: Vec<Member>) -> Vec<(String, Target, String)> {
 
 fn file_members(workspace: &Workspace) -> Result<Vec<(String, Member)>, String> {
     let (stack, group) = snapshot(&workspace.root, &workspace.main_root)?;
+    Ok(named_file_members(
+        group.map_or(stack.members, |group| group.members),
+    ))
+}
+
+fn named_file_members(members: Vec<Member>) -> Vec<(String, Member)> {
     let mut seen = std::collections::HashSet::new();
-    Ok(group
-        .map_or(stack.members, |group| group.members)
+    members
         .into_iter()
         .map(|member| {
             // Paths split on `/`, and two repositories can share a folder name.
@@ -407,7 +401,7 @@ fn file_members(workspace: &Workspace) -> Result<Vec<(String, Member)>, String> 
             }
             (name, member)
         })
-        .collect())
+        .collect()
 }
 
 /// Repositories ordered as in the checkout, with unique names in the file tree.
@@ -428,6 +422,15 @@ pub(crate) fn virtual_member_root(target: &Target, path: &str) -> Result<PathBuf
         Target::Ssh { .. } => {
             crate::remote_server::ssh_workspace::member_virtual_root(target, path)?
         }
+    })
+}
+
+fn member_project_root(member: &Member) -> Result<PathBuf, String> {
+    let path = virtual_member_root(&member.target, &member.path)?;
+    Ok(if matches!(member.target, Target::Local) {
+        fs::canonicalize(&path).unwrap_or(path)
+    } else {
+        path
     })
 }
 
@@ -530,6 +533,7 @@ pub fn create_worktrees(
     branch: &str,
     prefix: &str,
     selection: Option<WorktreeSelection>,
+    projects: &Projects,
 ) -> Result<PathBuf, String> {
     let (stack, group) = snapshot(&workspace.root, &workspace.main_root)?;
     let name = name.trim();
@@ -668,6 +672,24 @@ pub fn create_worktrees(
             .collect::<Vec<_>>()
             .join("\n");
         return Err(format!("{err}\nStack destinations:\n{labels}"));
+    }
+    for ((runner, path), choice) in runners.iter().zip(&paths).zip(&choices) {
+        let source = &stack.members[indices[choice.index]];
+        let main = member_project_root(source)?;
+        let root = virtual_member_root(runner.target, path)?;
+        let lifecycle = Lifecycle::new(projects, &main, Some(runner));
+        let result = (|| {
+            if lifecycle.copies_ignored_paths() {
+                resolve(source, &trust)?;
+            }
+            lifecycle.after_create(&root)
+        })();
+        result.map_err(|error| {
+            format!(
+                "Worktree group created and kept at {}. Setup failed in {path}: {error}",
+                dir.display()
+            )
+        })?;
     }
     Ok(dir)
 }

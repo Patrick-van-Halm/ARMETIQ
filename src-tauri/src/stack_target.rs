@@ -70,6 +70,15 @@ impl Runner<'_> {
         self.run_inner(None, args, false, timeout)
     }
 
+    pub(crate) fn run_at_with_timeout(
+        &self,
+        cwd: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Output, String> {
+        self.run_inner(Some(cwd), args, false, timeout)
+    }
+
     // Resolve the checkout path and Git identity after the same physical chdir.
     pub fn remote_git_with_pwd(&self, cwd: &str, args: &[&str]) -> Result<Output, String> {
         let argv: Vec<_> = ["sh", "-c", "pwd -P && exec git \"$@\"", "armetiq"]

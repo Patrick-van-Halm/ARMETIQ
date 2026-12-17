@@ -1,17 +1,24 @@
 import { invoke } from "@tauri-apps/api/core";
 import { LoaderCircle, Plug, RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Button } from "../components/ui/button";
+import { Checkbox } from "../components/ui/checkbox";
 import { InlineError } from "../components/ui/inline-error";
+import { Label } from "../components/ui/label";
 import { errorText } from "../engine/pi-events";
 import {
   canChangeSession,
   canConnectProvider,
   canUseSession,
-  type ProviderEntry,
 } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
+import { afterModelRefresh } from "../models/model-refresh";
 import { refreshProviderUsage } from "../models/provider-usage";
+import {
+  providerNameLookup,
+  useProviderCatalog,
+} from "../models/use-provider-names";
+import { useAutoContinueSetting } from "./auto-continue-setting";
 import { ModelContextSettings } from "./model-context-settings";
 import {
   readProviderDefaults,
@@ -22,10 +29,32 @@ import { SubagentSettings } from "./subagent-settings";
 
 type Pi = ReturnType<typeof usePiWorkspace>;
 
+function AutoContinueField() {
+  const id = useId();
+  const [enabled, setEnabled] = useAutoContinueSetting();
+  return (
+    <div className="mb-4 flex items-start gap-2">
+      <Checkbox
+        id={id}
+        className="mt-0.5"
+        checked={enabled}
+        onCheckedChange={(checked) => setEnabled(checked === true)}
+      />
+      <div className="min-w-0">
+        <Label htmlFor={id} className="text-sm font-normal">
+          Continue chats after a usage limit resets
+        </Label>
+        <p className="text-xs text-muted-foreground">
+          Resume automatically only when the provider confirms the reset time.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
   const { state, startProviderSetup, listProviders } = pi;
   const { modelSettings, modelSettingsError } = state;
-  const [catalog, setCatalog] = useState<ProviderEntry[]>([]);
   const [defaults, setDefaults] = useState(readProviderDefaults);
   const [refreshing, setRefreshing] = useState(false);
   const [status, setStatus] = useState("");
@@ -39,6 +68,7 @@ export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
     setError("");
     setStatus("");
     try {
+      await afterModelRefresh();
       await invoke("provider_settings_action", { action, provider });
       const refreshed = await pi.loadModelSettings();
       setCatalogRevision((previous) => previous + 1);
@@ -62,39 +92,23 @@ export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
   const needsProcess =
     active && !state.session && !state.startError && canChangeSession(state);
   const catalogReady = active && canConnect && Boolean(modelSettings);
+  const processId = state.session?.processId;
   useEffect(() => {
     if (needsProcess) void startProviderSetup();
   }, [needsProcess, startProviderSetup]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reload names when connected models change
-  useEffect(() => {
-    if (!catalogReady) return;
-    let current = true;
-    listProviders().then(
-      (entries) => {
-        if (current) setCatalog(entries);
-      },
-      // Rows fall back to provider IDs, and Connect provider still works.
-      () => {
-        if (current) setCatalog([]);
-      },
-    );
-    return () => {
-      current = false;
-    };
-  }, [
+  const catalog = useProviderCatalog(
     catalogReady,
-    modelSettings?.models.length,
+    modelSettings?.models.length ?? 0,
     listProviders,
     catalogRevision,
-  ]);
+  );
   // Opening Providers reads every plan's usage again; a busy engine keeps the last readings.
   useEffect(() => {
-    if (catalogReady) refreshProviderUsage().catch(() => null);
-  }, [catalogReady]);
+    if (catalogReady) refreshProviderUsage(processId).catch(() => null);
+  }, [catalogReady, processId]);
 
   const models = modelSettings?.models ?? [];
-  const nameOf = (id: string) =>
-    catalog.find((entry) => entry.id === id)?.name ?? id;
+  const nameOf = providerNameLookup(catalog);
   const connected = [
     ...new Set([
       ...models.map((model) => model.provider),
@@ -114,7 +128,8 @@ export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
             Providers
           </h2>
           <p className="mt-0.5 text-sm text-muted-foreground">
-            Defaults apply to new sessions.
+            New sessions use your most recent model. Defaults apply when you
+            switch providers or no recent model is available.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -155,6 +170,12 @@ export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
       {status && (
         <p role="status" className="mb-3 text-sm text-muted-foreground">
           {status}
+        </p>
+      )}
+      <AutoContinueField />
+      {modelSettings?.ultrafastUnverified && (
+        <p role="status" className="mb-3 text-sm text-warning">
+          Couldn’t verify Ultrafast access. Refresh models to check again.
         </p>
       )}
       {modelSettings?.fallbackWarning && (
@@ -218,6 +239,7 @@ export function ProviderSettings({ pi, active }: { pi: Pi; active: boolean }) {
             <ProviderRow
               key={id}
               id={id}
+              processId={processId}
               entry={catalog.find((entry) => entry.id === id)}
               models={models.filter((model) => model.provider === id)}
               saved={defaults[id] ?? {}}

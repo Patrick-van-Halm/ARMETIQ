@@ -22,6 +22,8 @@ import {
   useInitialGraphLocation,
   useRememberGraphLocation,
 } from "./graph-view-state";
+import { WorkspaceMap } from "./map/workspace-map";
+import { buildWorkspaceMap, mapSummaries } from "./map/workspace-map-model";
 import { buildProjectFocusGraph } from "./project-focus-graph";
 import { useCodeGraph } from "./use-code-graph";
 import { useWorkspaceViewport } from "./use-workspace-viewport";
@@ -30,6 +32,10 @@ import {
   scopeWorkspaceGraph,
 } from "./workspace-graph-model";
 import { WorkspaceGraphToolbar } from "./workspace-graph-toolbar";
+import {
+  buildWorkspaceRelationships,
+  readWorkspaceFiles,
+} from "./workspace-relationships";
 
 type Props = {
   workspaceRoot: string;
@@ -83,7 +89,8 @@ function WorkspaceView({
   const { key, initial } = useInitialGraphLocation(workspaceRoot);
   const [settings, setSettings] = useState<GraphSettings>(initial);
   const history = useGraphHistory();
-  const { query, scope, apiFilter, hideExternal, selectedIds } = settings;
+  const { view, query, scope, apiFilter, hideExternal, selectedIds } = settings;
+  const [fitRequest, setFitRequest] = useState(0);
   const [handledClear, setHandledClear] = useState(clearRequest);
   if (handledClear !== clearRequest) {
     setHandledClear(clearRequest);
@@ -121,10 +128,18 @@ function WorkspaceView({
           ),
     [apiFilter, api.contracts],
   );
-  const overview = useMemo(
+  const source = useMemo(() => readWorkspaceFiles(scans), [scans]);
+  const relationships = useMemo(
     () =>
-      buildWorkspaceGraph(scans, contracts, { hideExternal, apiIncomplete }),
-    [scans, contracts, hideExternal, apiIncomplete],
+      buildWorkspaceRelationships(scans, contracts, source, {
+        hideExternal,
+        apiIncomplete,
+      }),
+    [scans, contracts, source, hideExternal, apiIncomplete],
+  );
+  const overview = useMemo(
+    () => buildWorkspaceGraph(relationships),
+    [relationships],
   );
   const projects = useMemo(
     () => overview.nodes.filter(({ kind }) => kind === "repository"),
@@ -157,21 +172,46 @@ function WorkspaceView({
   const detail = useMemo(
     () =>
       focus
-        ? buildProjectFocusGraph(overview, scans, focus, bounds)
+        ? buildProjectFocusGraph(overview, scans, relationships, focus, bounds)
         : undefined,
-    [overview, scans, focus, bounds],
+    [overview, scans, relationships, focus, bounds],
   );
   const graph = useMemo(
     () => (detail ? filterGraph(detail, filter) : overviewResult),
     [detail, overviewResult, filter],
   );
 
+  const map = useMemo(
+    () =>
+      view === "map" ? buildWorkspaceMap(relationships, filter) : undefined,
+    [view, relationships, filter],
+  );
+  const mapMatches = useMemo(
+    () =>
+      new Set(
+        map && filter
+          ? map.filterNodes((_, { searchText }) => searchText.includes(filter))
+          : [],
+      ),
+    [map, filter],
+  );
+  const mapMatch =
+    mapMatches.size === 1 ? mapMatches.values().next().value : undefined;
+  const visibleCount = map?.order ?? graph.nodes.length;
+
   const attachments = useMemo(() => {
+    if (map)
+      return selectedIds
+        .filter((id) => map.hasNode(id))
+        .map((id) => {
+          const { label, detail } = map.getNodeAttributes(id);
+          return { id, label, detail };
+        });
     const ids = new Set(selectedIds);
     return graph.nodes
       .filter(({ id }) => ids.has(id))
       .map(({ id, label, detail }) => ({ id, label, detail }));
-  }, [graph.nodes, selectedIds]);
+  }, [map, graph.nodes, selectedIds]);
   useEffect(() => {
     const unchanged =
       attachments.length === selected.length &&
@@ -215,12 +255,43 @@ function WorkspaceView({
     } else if (node.kind === "folder") {
       camera.openFolder(id);
     } else if (node.kind === "file") {
-      const match = /^(\d+):(.+)$/s.exec(id);
-      const repo = match && scans[Number(match[1])];
-      const href =
-        repo && match?.[2] && graphSourceLink(repo, match[2], 1, stackMembers);
-      openSource(href || undefined);
+      openFile(id);
     }
+  }
+
+  function openFile(id: string) {
+    const match = /^(\d+):(.+)$/s.exec(id);
+    const repo = match && scans[Number(match[1])];
+    const href =
+      repo && match?.[2] && graphSourceLink(repo, match[2], 1, stackMembers);
+    openSource(href || undefined);
+  }
+
+  /** Return map items to the same destinations as their Cards counterparts. */
+  function openMapNode(id: string) {
+    const kind = map?.getNodeAttribute(id, "kind");
+    if (!kind) return;
+    if (kind === "file") return openFile(id);
+    setSettings((current) => ({ ...current, view: "cards" }));
+    if (kind === "folder") camera.openFolder(id);
+    else if (id === mapSummaries.api || id === mapSummaries.package) {
+      const nextScope = id === mapSummaries.api ? "api" : "package";
+      camera.showOverview(
+        scopeWorkspaceGraph(overview, nextScope).nodes,
+        () => {
+          setSettings((current) => ({ ...current, scope: nextScope }));
+        },
+      );
+    } else focusItem(id);
+  }
+
+  function setView(next: typeof view) {
+    setSettings((current) => ({ ...current, view: next }));
+  }
+
+  function fit() {
+    if (map) setFitRequest((count) => count + 1);
+    else camera.fit(graph.nodes);
   }
 
   function focusItem(id: string) {
@@ -272,10 +343,15 @@ function WorkspaceView({
           if (
             !event.altKey &&
             event.key.toLowerCase() === "f" &&
-            graph.nodes.length
+            visibleCount > 0
           ) {
             event.preventDefault();
-            camera.fit(graph.nodes);
+            fit();
+            return;
+          }
+          if (!event.altKey && event.key.toLowerCase() === "v") {
+            event.preventDefault();
+            setView(view === "map" ? "cards" : "map");
             return;
           }
         }
@@ -283,6 +359,8 @@ function WorkspaceView({
       }}
     >
       <WorkspaceGraphToolbar
+        view={view}
+        onViewChange={setView}
         focus={focus}
         scope={scope}
         onScopeChange={(next) => {
@@ -309,7 +387,9 @@ function WorkspaceView({
           setSettings((current) => ({ ...current, query: next }));
         }}
         onRefresh={refreshGraph}
-        showApiFilter={Boolean(focus) || scope === "api" || scope === "all"}
+        showApiFilter={
+          Boolean(map) || Boolean(focus) || scope === "api" || scope === "all"
+        }
         apiFilter={apiFilter}
         onApiFilterChange={(next) =>
           setSettings((current) => ({ ...current, apiFilter: next }))
@@ -325,8 +405,9 @@ function WorkspaceView({
         canGoForward={history.canGoForward}
         onBack={() => navigateHistory("back")}
         onForward={() => navigateHistory("forward")}
-        hasGraph={graph.nodes.length > 0}
-        onFit={() => camera.fit(graph.nodes)}
+        hasGraph={visibleCount > 0}
+        onOpenMatch={mapMatch ? () => openMapNode(mapMatch) : undefined}
+        onFit={fit}
         onExport={() => exportGraphImage(graph, selectedIds)}
       />
       {errors.length > 0 && (
@@ -342,7 +423,20 @@ function WorkspaceView({
         className={`relative min-h-0 flex-1 transition-opacity duration-150 ease-out motion-reduce:transition-none ${camera.faded ? "opacity-0" : "opacity-100"}`}
         aria-busy={loading || camera.faded}
       >
-        {canShowGraph && (
+        {canShowGraph && map && map.order > 0 && (
+          <WorkspaceMap
+            graph={map}
+            selectedIds={selectedIds}
+            matches={mapMatches}
+            querying={Boolean(filter)}
+            fitRequest={fitRequest}
+            onSelect={(ids) =>
+              setSettings((current) => ({ ...current, selectedIds: ids }))
+            }
+            onOpen={openMapNode}
+          />
+        )}
+        {canShowGraph && !map && (
           <CodeGraphCanvas
             graph={graph}
             onOpenNode={openNode}
@@ -351,7 +445,9 @@ function WorkspaceView({
             onSelect={(ids) =>
               setSettings((current) => ({ ...current, selectedIds: ids }))
             }
-            onMoveEnd={camera.onMoveEnd}
+            onMoveEnd={(event, next) =>
+              camera.onMoveEnd(event, next, graph.nodes)
+            }
             onFocusItem={focusItem}
             initialViewport={initial.viewport}
             mentionFor={(node) => graphMentionToken(node, scans, workspaceRoot)}
@@ -361,12 +457,11 @@ function WorkspaceView({
         {mentionDrag.ghost}
         <GraphNotice
           loading={loading && !canShowGraph}
-          empty={
-            !loading && !graph.nodes.length && (filtered || !errors.length)
-          }
+          empty={!loading && visibleCount === 0 && (filtered || !errors.length)}
           scope={scope}
           filtered={filtered}
           hideExternal={hideExternal}
+          map={Boolean(map)}
         />
       </div>
       {contract && (

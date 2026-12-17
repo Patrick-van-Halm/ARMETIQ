@@ -73,7 +73,7 @@ export function registerCodeTool(pi, cwd, navigator, external, servers, setup) {
           if (!id && !server) return result("No native language server profile for that file type. Use read or grep.", true);
           if (id !== "typescript") {
             const approve = ctx?.hasUI ? (label, root, reason, requestSignal) => ctx.ui.confirm(
-              `Allow ${label} for this project?`,
+              `armetiq-code-trust:Allow ${label} for this project?`,
               `${reason}\n\nProject: ${root}\n\nOnly approve projects you trust. This choice lasts for this session.`,
               { signal: requestSignal },
             ) : undefined;

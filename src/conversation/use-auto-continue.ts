@@ -1,14 +1,13 @@
 import { useEffect, useRef } from "react";
+import type { ChatQuota } from "../engine/chat-quota";
 import { useAutoContinueSetting } from "../settings/auto-continue-setting";
 
-// Claude rounds reset times to the minute, so wait a little past the shown time.
-const resetGraceMs = 60_000;
 const checkEveryMs = 15_000;
 
 /** Continues once `resetAt` has passed while the saved preference is on. */
 export function useAutoContinue(
-  resetAt: number | null,
-  continueRun: () => void,
+  quota: ChatQuota | null,
+  continueRun: (quota: ChatQuota, automatic: boolean) => Promise<boolean>,
 ) {
   const [enabled, setEnabled] = useAutoContinueSetting();
   // The caller's handler changes every render; keep the interval stable.
@@ -17,15 +16,29 @@ export function useAutoContinue(
     latest.current = continueRun;
   });
   useEffect(() => {
-    if (!enabled || resetAt === null) return;
+    if (!enabled || !quota?.auto || quota.resetsAt === null) return;
+    const { resetsAt } = quota;
     // Polling the clock survives sleep, unlike one long timeout.
+    let pending = false;
     const check = () => {
-      if (Date.now() >= resetAt + resetGraceMs) latest.current();
+      if (pending || Date.now() < resetsAt) return;
+      pending = true;
+      void latest
+        .current(quota, true)
+        .then((sent) => {
+          if (sent) window.clearInterval(timer);
+        })
+        .catch((error: unknown) =>
+          console.error("Could not continue after quota reset", error),
+        )
+        .finally(() => {
+          pending = false;
+        });
     };
-    check();
     const timer = window.setInterval(check, checkEveryMs);
+    check();
     return () => window.clearInterval(timer);
-  }, [enabled, resetAt]);
+  }, [enabled, quota]);
 
   return [enabled, setEnabled] as const;
 }

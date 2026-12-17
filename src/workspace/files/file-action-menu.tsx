@@ -47,7 +47,7 @@ export function FileActionMenu({
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const osModifier = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl+";
-  const readOnly = actions.readOnly || item.readOnly;
+  const readOnly = actions.readOnly || item.readOnly || item.stackFile;
   return (
     <ContextMenu>
       <HoverCard content={hoverContent} side="right">

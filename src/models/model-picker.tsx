@@ -1,5 +1,5 @@
 import { cn } from "cn";
-import { ChevronDown, Star } from "lucide-react";
+import { ChevronDown, LoaderCircle, Star } from "lucide-react";
 import { type KeyboardEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -23,6 +23,10 @@ import {
   toggleFavoriteModel,
   useFavoriteModels,
 } from "./favorite-models";
+import {
+  refreshModelsInBackground,
+  useModelsRefreshing,
+} from "./model-refresh";
 
 // cmdk needs a non-empty value for the automatic row.
 const automaticValue = "__automatic__";
@@ -84,6 +88,7 @@ export function ModelPicker({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState("");
+  const refreshing = useModelsRefreshing();
 
   const selected = models.find((model) => modelKey(model) === value);
   const selectedAgent = agents?.options.find(
@@ -108,6 +113,8 @@ export function ModelPicker({
   function openChange(next: boolean) {
     setOpen(next);
     setQuery("");
+    // New or removed models show up while the list is open.
+    if (next) refreshModelsInBackground();
     // Start on the current choice, as a native select does.
     setActive(
       selectedAgent
@@ -296,10 +303,26 @@ export function ModelPicker({
               </CommandGroup>
             ))}
           </CommandList>
-          <p className="border-t border-border px-3 py-1.5 text-[0.7rem] text-muted-foreground">
-            Enter to choose · Ctrl+D to favorite{hasAgents && " a model"}
-            {hint && ` · ${hint}`}
-          </p>
+          <div className="flex items-start gap-2 border-t border-border px-3 py-1.5 text-[0.7rem] text-muted-foreground">
+            <p className="min-w-0 flex-1">
+              Enter to choose · Ctrl+D to favorite{hasAgents && " a model"}
+              {hint && ` · ${hint}`}
+            </p>
+            <span
+              role="status"
+              className="flex shrink-0 items-center gap-1 empty:hidden"
+            >
+              {refreshing && (
+                <>
+                  <LoaderCircle
+                    aria-hidden="true"
+                    className="size-3 animate-spin motion-reduce:animate-none"
+                  />
+                  Updating models…
+                </>
+              )}
+            </span>
+          </div>
         </Command>
       </PopoverContent>
     </Popover>

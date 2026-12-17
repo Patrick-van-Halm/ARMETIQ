@@ -49,6 +49,7 @@ const CONTEXT_LIMIT_NOTICE: &str = "armetiq-context-limit:";
 const USAGE_NOTICE: &str = "armetiq-usage:";
 const USAGE_REPLY: &str = "armetiq-usage-reply:";
 const AGENT_NOTICE: &str = "armetiq-agent:";
+const ACTIVE_PROVIDER_NOTICE: &str = "armetiq-active-provider:";
 
 #[derive(Default)]
 struct Connection {
@@ -66,7 +67,8 @@ struct Connection {
     auth_step: Option<Value>,
     auth_progress: Option<Value>,
     pending: Option<(String, mpsc::Sender<Result<Value, String>>)>,
-    provider_list: Option<mpsc::Sender<Result<Value, String>>>,
+    active_provider: String,
+    usage_updates: HashMap<String, Value>,
     dialogs: HashMap<String, Dialog>,
 }
 
@@ -76,6 +78,17 @@ struct Dialog {
 }
 
 impl Connection {
+    fn take_settings_reply(&mut self, id: &str) -> Option<mpsc::Sender<Result<Value, String>>> {
+        if self.pending.as_ref()?.0 != id {
+            return None;
+        }
+        self.pending.take().map(|(_, reply)| reply)
+    }
+
+    fn needs_agent_restart(&self, remote: bool, providers: &[&str]) -> bool {
+        remote && providers.contains(&self.active_provider.as_str())
+    }
+
     fn idle_for_restart(&mut self) -> bool {
         self.discard_expired_dialogs();
         !self.closed
@@ -322,13 +335,11 @@ impl PiProcess {
                         }
                         return Ok(());
                     }
-                    if let Some(payload) = string(&record, "message").strip_prefix(PROVIDERS_NOTICE)
+                    if let Some(provider) =
+                        string(&record, "message").strip_prefix(ACTIVE_PROVIDER_NOTICE)
                     {
-                        if let Some(reply) = state.provider_list.take() {
-                            let _ = reply.send(
-                                serde_json::from_str(payload)
-                                    .map_err(|_| "The provider list is invalid.".into()),
-                            );
+                        if provider.len() <= 512 {
+                            state.active_provider = provider.to_owned();
                         }
                         return Ok(());
                     }
@@ -338,24 +349,29 @@ impl PiProcess {
                         return Ok(());
                     }
                     let message = string(&record, "message");
-                    // Provider usage is the same for every session, so it goes to the whole app.
                     if let Some(payload) = message.strip_prefix(USAGE_NOTICE) {
-                        if let Ok(usage) = serde_json::from_str::<Value>(payload) {
-                            let _ = app.emit_to("main", "provider-usage", usage);
+                        if let Ok(update) = serde_json::from_str::<Value>(payload)
+                            && let Some(provider) = update.get("provider").and_then(Value::as_str)
+                        {
+                            state
+                                .usage_updates
+                                .insert(provider.to_owned(), update.clone());
+                            let _ = app.emit_to(
+                                "main",
+                                "provider-usage",
+                                json!({"processId": process_id, "update": update}),
+                            );
                         }
                         return Ok(());
                     }
                     if let Some(payload) = message
-                        .strip_prefix(ULTRAFAST_NOTICE)
+                        .strip_prefix(PROVIDERS_NOTICE)
+                        .or_else(|| message.strip_prefix(ULTRAFAST_NOTICE))
                         .or_else(|| message.strip_prefix(CONTEXT_LIMIT_NOTICE))
                         .or_else(|| message.strip_prefix(USAGE_REPLY))
                     {
                         if let Some((id, body)) = payload.split_once(':')
-                            && state
-                                .pending
-                                .as_ref()
-                                .is_some_and(|(expected, _)| expected == id)
-                            && let Some((_, reply)) = state.pending.take()
+                            && let Some(reply) = state.take_settings_reply(id)
                         {
                             let _ = reply.send(
                                 serde_json::from_str(body)
@@ -398,14 +414,6 @@ impl PiProcess {
                 if state.ready && matches!(kind, "turn_end" | "compaction_end" | "agent_settled") {
                     refresh_stats();
                 }
-                if kind == "response" && string(&record, "id") == PROVIDERS_REQUEST {
-                    if (record["success"] != true || record["data"]["disposition"] != "handled")
-                        && let Some(reply) = state.provider_list.take()
-                    {
-                        let _ = reply.send(Err("Could not list providers.".into()));
-                    }
-                    return Ok(());
-                }
                 if kind == "response"
                     && matches!(string(&record, "id"), AUTH_REQUEST | AUTH_CANCEL_REQUEST)
                 {
@@ -427,12 +435,7 @@ impl PiProcess {
                     {
                         return Ok(());
                     }
-                    if state
-                        .pending
-                        .as_ref()
-                        .is_some_and(|(expected, _)| expected == string(&record, "id"))
-                        && let Some((_, reply)) = state.pending.take()
-                    {
+                    if let Some(reply) = state.take_settings_reply(string(&record, "id")) {
                         let _ = reply.send(if record["success"] == true {
                             record
                                 .get("data")
@@ -511,7 +514,6 @@ impl PiProcess {
                 state.closed = true;
                 state.busy = false;
                 state.dialogs.clear();
-                state.provider_list = None;
                 if let Some((_, reply)) = state.pending.take() {
                     let _ = reply.send(Err(
                         "The Pi engine disconnected while loading model settings.".into(),
@@ -553,6 +555,13 @@ impl PiProcess {
     pub fn can_close(&self) -> Result<bool, String> {
         let mut state = lock(&self.connection)?;
         Ok(state.closed || state.idle_for_restart())
+    }
+
+    /// Local agents read the current manifest at use time; remote versions are set at launch.
+    pub(crate) fn needs_agent_restart(&self, providers: &[&str]) -> bool {
+        lock(&self.connection).is_ok_and(|state| {
+            state.needs_agent_restart(self.child.remote_extension_dir().is_some(), providers)
+        })
     }
 
     /// None means this process is busy; a disconnected process needs no restart.
@@ -873,21 +882,6 @@ impl PiProcess {
         state.compacting = true;
         Ok(())
     }
-
-    pub fn begin_settings(&self) -> Result<SettingsSession, String> {
-        let mut state = lock(&self.connection)?;
-        if !state.idle_for_restart() {
-            return Err("The session must be ready and idle to change model settings.".into());
-        }
-        state.configuring = true;
-        Ok(SettingsSession {
-            stdin: self.stdin.clone(),
-            connection: self.connection.clone(),
-            speed: self.speed.clone(),
-            remote_extension_dir: self.child.remote_extension_dir().map(str::to_owned),
-            speed_file: self.speed_file.clone(),
-        })
-    }
 }
 
 fn history_request() -> (String, Value) {
@@ -959,6 +953,18 @@ fn string<'a>(value: &'a Value, key: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_update_only_restarts_remote_sessions_using_its_provider() {
+        let mut state = Connection::default();
+        let providers = ["claude-code"];
+        assert!(!state.needs_agent_restart(true, &providers));
+        state.active_provider = "claude-code".into();
+        assert!(state.needs_agent_restart(true, &providers));
+        assert!(!state.needs_agent_restart(false, &providers));
+        state.active_provider = "openai-codex".into();
+        assert!(!state.needs_agent_restart(true, &providers));
+    }
 
     #[test]
     fn only_ask_requests_get_the_larger_answer_limit() {

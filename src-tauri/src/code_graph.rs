@@ -19,7 +19,10 @@ pub(crate) use relationships::nested_members;
 const MAX_FILES: usize = 20_000;
 const MAX_HITS: usize = 12_000;
 const MAX_TEXT: usize = 600;
-const IMPORTS: &str = r#"^[[:space:]]*(import([[:space:]]|["'(])|from[[:space:]]|module[[:space:]]|export[[:space:]].*[[:space:]]from[[:space:]]|}[[:space:]]*from[[:space:]]|(pub(\([^)]*\))?[[:space:]]+)?(mod[[:space:]]+[^;]+;|use[[:space:]]+(crate|super)::))|(^|[^[:alnum:]_])(import|require)[[:space:]]*\(|^[[:space:]]*([[:alnum:]_.]+[[:space:]]+)?"[^"]+"[[:space:]]*(//.*)?$|"@/\*"|"\./src/\*"|"src/\*""#;
+const IMPORTS: &str = r##"^[[:space:]]*(import([[:space:]]|["'(])|from[[:space:]]|module[[:space:]]|export[[:space:]].*[[:space:]]from[[:space:]]|}[[:space:]]*from[[:space:]]|(pub(\([^)]*\))?[[:space:]]+)?(mod[[:space:]]+[^;]+;|use[[:space:]]+(crate|super)[[:space:]]*::))|(^|[^[:alnum:]_$])(import|require)[[:space:]]*\(|(^|[^[:alnum:]_])include_str[[:space:]]*!|/\*|\*/|`|(^|[^[:alnum:]_])(br|cr|r)#*"|"#+|\\$|^[[:space:]]*([[:alnum:]_.]+[[:space:]]+)?"[^"]+"[[:space:]]*(//.*)?$|"@/\*"|"\./src/\*"|"src/\*""##;
+// Ask for context only where a dependency may continue; doing so for every match
+// can spend the hit budget on unrelated source instead of import candidates.
+const MULTILINE_IMPORTS: &str = r#"^[[:space:]]*((pub(\([^)]*\))?[[:space:]]+)?use[[:space:]]+(crate|super)[[:space:]]*::[^;]*|(import|export)[[:space:]]+(type[[:space:]]*)?\{[^"';]*)$|(^|[^[:alnum:]_$])(import|require)[[:space:]]*(\([^);]*)?$|(^|[^[:alnum:]_])include_str[[:space:]]*![[:space:]]*(\([^);]*)?$"#;
 const SOURCES: &[&str] = &[
     "*.ts",
     "*.tsx",
@@ -110,7 +113,7 @@ fn list_files(runner: &Runner<'_>, path: &str) -> Result<(Vec<String>, bool), St
 }
 
 // Git terminates paths and line numbers with NUL; paths may themselves contain newlines.
-fn parse_imports(output: &[u8]) -> (Vec<ImportHit>, bool) {
+fn parse_imports(output: &[u8], context_files: Option<&HashSet<&str>>) -> (Vec<ImportHit>, bool) {
     let output = String::from_utf8_lossy(output);
     let mut remaining = output.as_ref();
     let mut hits = Vec::new();
@@ -121,6 +124,17 @@ fn parse_imports(output: &[u8]) -> (Vec<ImportHit>, bool) {
         let (text, next) = rest.split_once('\n').unwrap_or((rest, ""));
         remaining = next;
         let Ok(line) = line.parse() else { continue };
+        // `git grep -z -A` uses the same NUL-delimited records for context;
+        // disjoint groups are separated by a standalone `--` line.
+        let file = if let Some(files) = context_files {
+            match file.strip_prefix("--\n") {
+                Some(path) if files.contains(path) && !files.contains(file) => path,
+                Some(path) if files.contains(path) => continue,
+                _ => file,
+            }
+        } else {
+            file
+        };
         if hits.len() == MAX_HITS {
             return (hits, true);
         }
@@ -207,31 +221,48 @@ fn scan_repo(
     if metadata_only {
         return scan;
     }
-    let args: Vec<_> = [
-        "grep",
-        "-n",
-        "-I",
-        "--untracked",
-        "--no-color",
-        "-z",
-        "-E",
-        "-e",
-        IMPORTS,
-        "--",
-    ]
-    .into_iter()
-    .chain(SOURCES.iter().copied())
-    .chain(EXCLUDES.iter().copied())
-    .collect();
-    match api_map::grep(&runner, &scan.path, &args) {
-        Ok(output) => {
-            let (imports, truncated) = parse_imports(&output);
-            scan.imports = imports;
-            scan.truncated |= truncated;
-        }
-        Err(error) => scan.error = Some(error),
+    if let Err(error) = scan_imports(&runner, &mut scan) {
+        scan.error = Some(error);
     }
     scan
+}
+
+fn scan_imports(runner: &Runner<'_>, scan: &mut RepoScan) -> Result<(), String> {
+    let grep = |pattern, context| {
+        let args: Vec<_> = ["grep", "-n", "-I", "--untracked", "--no-color", "-z", "-E"]
+            .into_iter()
+            .chain(context)
+            .chain(["-e", pattern, "--"])
+            .chain(SOURCES.iter().copied())
+            .chain(EXCLUDES.iter().copied())
+            .collect();
+        api_map::grep(runner, &scan.path, &args)
+    };
+    let (mut imports, mut truncated) = parse_imports(&grep(IMPORTS, None)?, None);
+    if imports.len() < MAX_HITS {
+        let output = grep(MULTILINE_IMPORTS, Some("-A8"))?;
+        let files = scan.files.iter().map(String::as_str).collect();
+        let (context, context_truncated) = parse_imports(&output, Some(&files));
+        let mut seen: HashSet<_> = imports
+            .iter()
+            .map(|hit| (hit.file.clone(), hit.line))
+            .collect();
+        truncated |= context_truncated;
+        for hit in context {
+            if seen.insert((hit.file.clone(), hit.line)) {
+                if imports.len() == MAX_HITS {
+                    truncated = true;
+                    break;
+                }
+                imports.push(hit);
+            }
+        }
+    } else {
+        truncated = true;
+    }
+    scan.imports = imports;
+    scan.truncated |= truncated;
+    Ok(())
 }
 
 #[tauri::command]
@@ -378,6 +409,7 @@ mod tests {
     fn parses_nul_delimited_paths_and_line_numbers() {
         let (hits, truncated) = parse_imports(
             b"src/a\nb.ts\x0012\x00import './a'\r\nsrc/lib.rs\x003\x00mod ui;\nsrc/incomplete",
+            None,
         );
         assert!(!truncated);
         assert_eq!(hits.len(), 2);

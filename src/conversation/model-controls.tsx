@@ -11,6 +11,7 @@ import {
   modelKey,
   useFavoriteModels,
 } from "../models/favorite-models";
+import { applicableModelDefaults, same } from "../models/model-choice";
 import { ModelPicker } from "../models/model-picker";
 import { modelHotkeyHint, useModelHotkeys } from "../models/use-model-hotkeys";
 import { readProviderDefaults } from "../settings/provider-defaults";
@@ -57,10 +58,9 @@ export function ModelControls({
   const locked = disabled || pending;
   const toast = useToast();
   const favorites = useFavoriteModels();
-  const selected = models.find(
-    (model) => active && modelKey(model) === modelKey(active),
-  );
-  const current = selected ? modelKey(selected) : "";
+  const selected = models.find((model) => active && same(model, active));
+  // While providers load, no model is selected and the picker stays locked.
+  const current = selected && !pending ? modelKey(selected) : "";
 
   function select(model: ModelChoice) {
     // Another provider starts from that provider's saved defaults.
@@ -72,9 +72,7 @@ export function ModelControls({
       kind: "model",
       provider: model.provider,
       id: model.id,
-      effort: saved?.effort,
-      speed:
-        !saved?.model || saved.model === model.id ? saved?.speed : undefined,
+      ...applicableModelDefaults(model, saved),
     });
   }
 
@@ -110,10 +108,11 @@ export function ModelControls({
         value={current}
         agents={{
           options: agents,
-          activeId: activeAgentId,
+          activeId: pending ? null : activeAgentId,
           onSelect: (id) => onChange({ kind: "agent", id }),
         }}
         nameOf={nameOf}
+        label={pending ? "Loading models…" : "Model"}
         shortcut="Ctrl+M"
         hint={
           agentActive
@@ -141,7 +140,7 @@ export function ModelControls({
           onValueChange={(level) => onChange({ kind: "effort", level })}
         />
       )}
-      {!agentActive && (selected || pending) && (
+      {!agentActive && (pending || Boolean(selected?.speeds.length)) && (
         <SpeedControl
           provider={selected?.provider ?? ""}
           speeds={selected?.speeds ?? []}

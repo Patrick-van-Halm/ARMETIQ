@@ -318,7 +318,15 @@ function serializeNode(child: Node): string {
 
 export function serialize(parent: Node): string {
   let out = "";
-  for (const child of parent.childNodes) out += serializeNode(child);
+  for (const child of parent.childNodes) {
+    // A trailing `<br>` only holds the last line open, such as the one a browser leaves after deleting everything.
+    const placeholder =
+      parent instanceof HTMLElement &&
+      child instanceof HTMLElement &&
+      child.tagName === "BR" &&
+      !child.nextSibling;
+    if (!placeholder) out += serializeNode(child);
+  }
   return out;
 }
 

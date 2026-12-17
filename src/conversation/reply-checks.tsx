@@ -10,8 +10,6 @@ import {
 } from "./reply-check-groups";
 import { ToolRuntime } from "./tool-runtime";
 
-export { checkVerdict };
-
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function verdictClass(verdict: string, laterEdit: boolean) {
@@ -141,25 +139,22 @@ export function ReplyChecks({
 }) {
   if (!checks.length)
     return edited ? (
-      <p className="text-xs text-muted-foreground">
-        No check recorded in this reply.
+      <p className="flex min-h-8 items-center gap-2 px-2 text-muted-foreground">
+        <span className="pl-5.5 font-medium text-foreground">Checks</span>
+        None run in this reply
       </p>
     ) : null;
   const groups = groupChecks(checks);
   const newest = checks[checks.length - 1];
-  const latest = newest ? checkVerdict(newest).toLowerCase() : "unavailable";
   return (
-    <section
-      aria-label="Checks in this reply"
-      className="border-t border-border pt-2 text-xs"
-    >
+    <section aria-label="Checks in this reply">
       <details className="group/checks">
         <summary className={summaryClass}>
           <Chevron name="group-open/checks:rotate-90" />
-          <h3 className="text-sm font-semibold">Checks</h3>
-          <span className="text-muted-foreground">
-            · {plural(checks.length, "run")} of{" "}
-            {plural(groups.length, "command")} · last: {latest}
+          <h3 className="font-medium text-foreground">Checks</h3>
+          {newest && <Status item={newest} lastEdit={lastEdit} />}
+          <span className="ml-auto text-muted-foreground tabular-nums">
+            {plural(checks.length, "run")} · {plural(groups.length, "command")}
           </span>
         </summary>
         <div className="space-y-1 pl-5">

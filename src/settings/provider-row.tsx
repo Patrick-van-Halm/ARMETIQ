@@ -3,14 +3,13 @@ import { OptionSelect } from "@/components/option-select";
 import { ExtendingText } from "@/components/ui/extending-text";
 import { Label } from "@/components/ui/label";
 import { Button } from "../components/ui/button";
-import { Checkbox } from "../components/ui/checkbox";
 import {
   effortOrder,
   formatEffort,
   type ModelSettings,
   type ProviderEntry,
 } from "../engine/pi-workspace-state";
-import { useAutoContinueSetting } from "./auto-continue-setting";
+import { applicableModelDefaults } from "../models/model-choice";
 import type { ProviderDefault } from "./provider-defaults";
 import { ProviderUsageSection } from "./provider-usage-section";
 import { SpeedControl } from "./speed-control";
@@ -41,30 +40,9 @@ function SignInExpiry({ at }: { at: string }) {
   );
 }
 
-function AutoContinueField({ id }: { id: string }) {
-  const [enabled, setEnabled] = useAutoContinueSetting();
-  return (
-    <div className="mt-3 flex items-start gap-2">
-      <Checkbox
-        id={id}
-        className="mt-0.5"
-        checked={enabled}
-        onCheckedChange={(checked) => setEnabled(checked === true)}
-      />
-      <div className="min-w-0">
-        <Label htmlFor={id} className="text-sm font-normal">
-          Auto continue when limit is reached
-        </Label>
-        <p className="text-xs text-muted-foreground">
-          Continues the conversation automatically once the usage limit resets.
-        </p>
-      </div>
-    </div>
-  );
-}
-
 export function ProviderRow({
   id,
+  processId,
   entry,
   models,
   saved,
@@ -74,6 +52,7 @@ export function ProviderRow({
   onChange,
 }: {
   id: string;
+  processId: string | undefined;
   entry: ProviderEntry | undefined;
   models: ModelSettings["models"];
   saved: ProviderDefault;
@@ -94,17 +73,17 @@ export function ProviderRow({
           ? "External setup (environment, provider app, or model configuration)"
           : "Credential source unavailable";
   const selected = models.find((model) => model.id === saved.model);
-  const efforts = selected
-    ? selected.efforts
-    : effortOrder.filter((level) =>
-        models.some((model) => model.efforts.includes(level)),
-      );
-  // With Automatic, offer any speed this provider has; a new session applies it only where supported.
-  const speeds = selected
-    ? selected.speeds
-    : ["fast", "ultrafast"].filter((speed) =>
-        models.some((model) => model.speeds.includes(speed)),
-      );
+  const providerEfforts = [
+    ...new Set(models.flatMap((model) => model.efforts)),
+  ];
+  const efforts = selected?.efforts ?? [
+    ...effortOrder.filter((level) => providerEfforts.includes(level)),
+    ...providerEfforts.filter((level) => !effortOrder.includes(level)),
+  ];
+  // Automatic offers every tier the provider reports; only supported tiers are applied.
+  const speeds = selected?.speeds ?? [
+    ...new Set(models.flatMap((model) => model.speeds)),
+  ];
   return (
     <li className="p-4">
       <div className="flex min-w-0 items-center justify-between gap-3">
@@ -166,15 +145,13 @@ export function ProviderRow({
             ]}
             onValueChange={(value) => {
               const model = models.find((item) => item.id === value);
-              const { effort, speed } = saved;
-              const keepEffort =
-                effort && (!model || model.efforts.includes(effort));
-              // Premium speed never carries over to a different model.
-              const keepSpeed = speed && model?.speeds.includes(speed);
+              const { effort, speed } = model
+                ? applicableModelDefaults(model, saved)
+                : { effort: saved.effort, speed: undefined };
               onChange({
                 ...(model ? { model: model.id } : {}),
-                ...(keepEffort ? { effort } : {}),
-                ...(keepSpeed ? { speed } : {}),
+                ...(effort ? { effort } : {}),
+                ...(speed ? { speed } : {}),
               });
             }}
           />
@@ -252,8 +229,11 @@ export function ProviderRow({
           Reset {name} defaults
         </Button>
       )}
-      {id === "claude-code" && <AutoContinueField id={`${fieldId}-auto`} />}
-      <ProviderUsageSection provider={id} canRefresh={canConnect} />
+      <ProviderUsageSection
+        processId={processId}
+        provider={id}
+        canRefresh={canConnect}
+      />
     </li>
   );
 }

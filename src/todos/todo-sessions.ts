@@ -1,4 +1,3 @@
-import { claudeLimitReply } from "../engine/pi-events";
 import type { Model, SessionView } from "../engine/pi-workspace-state";
 
 export type TodoSession = {
@@ -74,7 +73,7 @@ export function shouldSuggestDone(
       (view.notice.urgent ||
         view.notice.message === "Run cancelled." ||
         view.notice.message === "Loop stopped.")) ||
-    claudeLimitReply(view.items)
+    view.chatQuota?.confirmed
   )
     return false;
   for (let index = view.items.length - 1; index >= 0; index--) {

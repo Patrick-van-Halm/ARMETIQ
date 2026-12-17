@@ -26,7 +26,7 @@ pub(super) fn wire_shortcut(
         controller.add_AcceleratorKeyPressed(
             &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
-                if tabs::ACTIVE.get() != session.id || session.require_user_input().is_err() {
+                if tabs::current().active_id() != session.id || session.require_user_input().is_err() {
                     return Ok(());
                 }
                 let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
@@ -47,7 +47,11 @@ pub(super) fn wire_shortcut(
                 };
                 args.SetHandled(true)?;
                 let app = session.app.clone();
+                let tab_id = session.id;
                 let _ = session.app.run_on_main_thread(move || {
+                    if tabs::current().active_id() != tab_id {
+                        return;
+                    }
                     if action == "find"
                         && let Some(view) = app.get_webview_window("main")
                     {
@@ -129,9 +133,9 @@ pub(in crate::browser) async fn run(
             Ok(())
         };
         if action == "stop" {
-            tabs::with_open_tab(tab_id, job)
+            tabs::current().with_open_tab(tab_id, job)
         } else {
-            tabs::with_selected_tab(tab_id, job)
+            tabs::current().with_selected_tab(tab_id, job)
         }
     })
     .await?;

@@ -35,7 +35,7 @@ export function ConversationHistoryDialog({
   onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
-  const [content, setContent] = useState(false);
+  const [content, setContent] = useState(true);
   const [filter, setFilter] = useState<HistoryFilter>(
     mode === "archived" ? "archived" : "all",
   );
@@ -260,7 +260,11 @@ export function ConversationHistoryDialog({
               data-history-search
               type="search"
               aria-label="Search conversations"
-              placeholder="Search by title or project…"
+              placeholder={
+                content
+                  ? "Search titles, projects, and messages…"
+                  : "Search by title or project…"
+              }
               value={query}
               onKeyDown={(event) => {
                 if (event.key !== "Enter" || event.nativeEvent.isComposing)

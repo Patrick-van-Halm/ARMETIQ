@@ -365,20 +365,20 @@ pub(crate) fn spawn_remote(
                 continue;
             }
             "ARMETIQ_PI_INSTALL" => install.clone(),
-            "ARMETIQ_PROCESS_OWNERS_DIR" | "ARMETIQ_MEMORY_DIR"
-                if name == "ARMETIQ_PROCESS_OWNERS_DIR" || matches!(target, Target::Ssh { .. }) =>
+            "ARMETIQ_PROCESS_OWNERS_DIR" | "ARMETIQ_USAGE_FILE" | "ARMETIQ_MEMORY_DIR"
+                if name != "ARMETIQ_MEMORY_DIR" || matches!(target, Target::Ssh { .. }) =>
             {
                 let base = connection
                     .info()
                     .sessions
                     .strip_suffix("/sessions")
                     .ok_or("The remote data directory is unavailable.")?;
-                let dir = if name == "ARMETIQ_MEMORY_DIR" {
-                    "memory"
-                } else {
-                    "process-owners"
+                let path = match name.as_str() {
+                    "ARMETIQ_MEMORY_DIR" => "memory",
+                    "ARMETIQ_USAGE_FILE" => "provider-usage.json",
+                    _ => "process-owners",
                 };
-                format!("{base}/{dir}")
+                format!("{base}/{path}")
             }
             "ARMETIQ_SUBAGENT_ARGS" => {
                 // Subagents start the engine with the session's own arguments.

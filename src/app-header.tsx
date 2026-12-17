@@ -1,9 +1,10 @@
-import { ChevronRight, GitBranch, Search } from "lucide-react";
+import { ChevronRight, Search } from "lucide-react";
 import { ExtendingText } from "@/components/ui/extending-text";
 import { HoverCard } from "@/components/ui/hover-card";
 import { Button } from "./components/ui/button";
 import { displayPath } from "./display-path";
 import type { Model } from "./engine/pi-workspace-state";
+import { BranchMenu } from "./workspace/branch-menu";
 import type { RunConsoleTask } from "./workspace/console/console-task";
 import { StackOverview } from "./workspace/stack/stack-overview";
 import { WorkspaceActions } from "./workspace/workspace-actions";
@@ -56,26 +57,31 @@ export function AppHeader({
       )}
       {workspace && (!workspace.stackName || workspace.linked) && (
         <div
-          className={`hidden shrink-0 items-center gap-1.5 text-xs text-muted-foreground ${workspace.stackName ? "@sm:flex" : "@min-[14rem]:flex"}`}
+          className={`hidden h-6 shrink-0 items-center gap-1.5 text-xs text-muted-foreground ${workspace.stackName ? "@sm:flex" : "@min-[14rem]:flex"}`}
         >
           {!workspace.stackName && (
-            <span className="hidden items-center gap-1.5 @md:flex">
+            <span className="hidden h-6 items-center gap-1.5 @md:flex">
               <ExtendingText className="max-w-20 font-medium @2xl:max-w-36">
                 {project}
               </ExtendingText>
               <ChevronRight aria-hidden="true" className="size-3" />
             </span>
           )}
-          <span className="flex items-center gap-1 rounded border border-border px-1.5 py-0.5 font-mono text-[0.7rem]">
-            <GitBranch aria-hidden="true" className="size-3" />
-            <HoverCard content={`${branch}\n${checkoutDetails}`}>
-              <span className="max-w-16 truncate @min-[16rem]:max-w-20 @2xl:max-w-40">
-                {branch}
-              </span>
-            </HoverCard>
-          </span>
+          <BranchMenu
+            key={workspace.root}
+            root={workspace.root}
+            branch={branch}
+            details={checkoutDetails}
+            disabledReason={
+              workspace.stackName
+                ? "Switch branches inside each repository of the stack"
+                : state.run
+                  ? "Wait for the reply to finish before switching branches"
+                  : undefined
+            }
+          />
           {workspace.linked && (
-            <span className="hidden shrink-0 rounded border border-border px-1.5 py-0.5 @lg:inline">
+            <span className="hidden h-6 shrink-0 items-center rounded-full border border-border bg-muted/50 px-2 @lg:flex">
               worktree
             </span>
           )}
@@ -85,7 +91,7 @@ export function AppHeader({
           />
         </div>
       )}
-      <h1 className="mr-auto min-w-0 text-sm font-semibold">
+      <h1 className="mr-auto flex h-6 min-w-0 items-center text-sm font-semibold">
         <ExtendingText>{title}</ExtendingText>
       </h1>
       <HoverCard content="Commands and shortcuts (Ctrl+K)">

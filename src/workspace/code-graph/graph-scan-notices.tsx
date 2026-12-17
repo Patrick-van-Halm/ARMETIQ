@@ -33,28 +33,36 @@ export function GraphNotice({
   scope,
   filtered,
   hideExternal,
+  map,
 }: {
   loading: boolean;
   empty: boolean;
   scope: GraphScope;
   filtered: boolean;
   hideExternal: boolean;
+  map: boolean;
 }) {
   if (!loading && !empty) return null;
   const message = loading
     ? "Scanning workspace files and APIs…"
-    : scope === "package" && hideExternal
-      ? "External dependencies are hidden."
-      : filtered
-        ? "Nothing matches your filters."
-        : scope === "package"
-          ? "No packages found in the workspace."
-          : scope === "api"
-            ? "No APIs found in the workspace."
-            : "No projects to show.";
+    : map
+      ? "No linked folders, projects, packages, or APIs to show."
+      : scope === "package" && hideExternal
+        ? "External dependencies are hidden."
+        : filtered
+          ? "Nothing matches your filters."
+          : scope === "package"
+            ? "No packages found in the workspace."
+            : scope === "api"
+              ? "No APIs found in the workspace."
+              : "No projects to show.";
   return (
     <p
-      className="pointer-events-none absolute top-0 left-0 p-3 text-sm text-muted-foreground"
+      className={
+        map
+          ? "pointer-events-none absolute inset-0 grid place-items-center p-3 text-center text-sm text-muted-foreground"
+          : "pointer-events-none absolute top-0 left-0 p-3 text-sm text-muted-foreground"
+      }
       role="status"
     >
       {message}

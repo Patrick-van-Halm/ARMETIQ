@@ -55,7 +55,7 @@ fn check_mirror(dir: &Path) -> Result<(), String> {
 pub(super) struct Uploads(Mutex<HashMap<PathBuf, (String, u64)>>);
 
 pub(super) struct Relay<'a> {
-    connection: &'a Connection,
+    connection: &'a Arc<Connection>,
     uploads: &'a Uploads,
     scratch: (PathBuf, String),
     session: Option<(PathBuf, String)>,
@@ -126,7 +126,7 @@ fn walk(root: &Path, limit: u64, session: bool) -> Option<(Vec<Entry>, u64)> {
 
 impl<'a> Relay<'a> {
     pub(super) fn new(
-        connection: &'a Connection,
+        connection: &'a Arc<Connection>,
         uploads: &'a Uploads,
         scratch: &Path,
         session: Option<&Path>,
@@ -171,6 +171,13 @@ impl<'a> Relay<'a> {
             && let Ok(rest) = path.strip_prefix(dir)
         {
             return Ok(join(&format!("{}/{relative}", info.sessions), rest));
+        }
+        if path
+            .file_name()
+            .is_some_and(|name| name == crate::context_limits::FILE_NAME)
+        {
+            let relative = map_context_limits(path, self.connection)?;
+            return Ok(format!("{}/{relative}", info.files));
         }
         let skill = path
             .file_name()
@@ -292,6 +299,107 @@ fi
             ));
         }
         Ok(())
+    }
+}
+
+// Unlike ordinary uploads, a running engine keeps reading the same limits path.
+struct ContextUpload {
+    local: PathBuf,
+    connection: Weak<Connection>,
+    relative: String,
+}
+
+static CONTEXT_UPLOADS: Mutex<Vec<ContextUpload>> = Mutex::new(Vec::new());
+
+fn map_context_limits(path: &Path, connection: &Arc<Connection>) -> Result<String, String> {
+    let mut uploads = CONTEXT_UPLOADS
+        .lock()
+        .map_err(|_| "Could not prepare the SSH context limits.")?;
+    uploads.retain(|upload| upload.connection.strong_count() > 0);
+    let weak = Arc::downgrade(connection);
+    let existing = uploads
+        .iter()
+        .find(|upload| upload.local == path && upload.connection.ptr_eq(&weak));
+    let relative = existing.map_or_else(
+        || {
+            format!(
+                "u{}/{}",
+                uuid::Uuid::new_v4().simple(),
+                crate::context_limits::FILE_NAME
+            )
+        },
+        |upload| upload.relative.clone(),
+    );
+    write_context_limits(connection, &relative, &read_context_limits(path)?)?;
+    if existing.is_none() {
+        uploads.push(ContextUpload {
+            local: path.to_owned(),
+            connection: weak,
+            relative: relative.clone(),
+        });
+    }
+    Ok(relative)
+}
+
+fn read_context_limits(path: &Path) -> Result<Vec<u8>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(b"[]".to_vec()),
+        Err(error) => Err(format!("Could not read the context limits: {error}")),
+    }
+}
+
+fn write_context_limits(
+    connection: &Connection,
+    relative: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let stage = format!("{relative}.pending");
+    connection.put("files", &[(stage.clone(), bytes.to_vec())])?;
+    let root = &connection.info().files;
+    let output = connection.exec(
+        "mv",
+        &[
+            "-T",
+            "--",
+            &format!("{root}/{stage}"),
+            &format!("{root}/{relative}"),
+        ],
+        None,
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "Could not replace the SSH context limits: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_context_limits(path: &Path) -> Result<(), String> {
+    let mut uploads = CONTEXT_UPLOADS
+        .lock()
+        .map_err(|_| "Could not sync the SSH context limits.")?;
+    uploads.retain(|upload| upload.connection.strong_count() > 0);
+    let targets: Vec<_> = uploads
+        .iter()
+        .filter(|upload| upload.local == path)
+        .filter_map(|upload| Some((upload.connection.upgrade()?, &upload.relative)))
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let bytes = read_context_limits(path)?;
+    let errors: Vec<_> = targets
+        .into_iter()
+        .filter_map(|(connection, relative)| {
+            write_context_limits(&connection, relative, &bytes).err()
+        })
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 

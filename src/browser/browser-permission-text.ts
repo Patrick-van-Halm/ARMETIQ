@@ -1,7 +1,7 @@
 import type { BrowserDiagnostic, BrowserInteraction } from "./browser-client";
 import type { BrowserRequest, Interaction } from "./browser-request";
 
-export const signInPrefix = "Sign-in needs your approval: ";
+export const signInPrefix = "Sign-in required: ";
 export const noPreviewPage =
   "Open a page in your own Browser tab before changing its device preview.";
 

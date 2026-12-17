@@ -7,7 +7,10 @@ type MarkdownProps = {
   mentions?: MentionContext | undefined;
 };
 
-function PlainText({ text, className = "text-sm leading-6" }: MarkdownProps) {
+function PlainText({
+  text,
+  className = "text-sm leading-relaxed",
+}: MarkdownProps) {
   return (
     <div
       dir="auto"

@@ -61,7 +61,7 @@ export function BrowserHomePageSetting() {
         id="browser-home-page-help"
         className="mt-1 text-sm text-muted-foreground"
       >
-        Opens in new tabs and when a project's browser has no page yet. Leave
+        Opens in new tabs and when a session's browser has no page yet. Leave
         empty for a blank tab.
       </p>
       <Input

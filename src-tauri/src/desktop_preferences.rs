@@ -71,6 +71,20 @@ pub fn load_desktop_preferences(app: AppHandle) -> Result<Preferences, String> {
     })
 }
 
+pub(crate) fn worktree_projects(
+    app: AppHandle,
+) -> Result<crate::worktree_lifecycle::Projects, String> {
+    let mut projects = crate::worktree_lifecycle::Projects::new();
+    for (key, value) in load_desktop_preferences(app)? {
+        if let Some(root) = key.strip_prefix("armetiq:worktree-setup:") {
+            let settings = serde_json::from_str(&value)
+                .map_err(|e| format!("Invalid worktree settings for {root}: {e}"))?;
+            projects.insert(root.to_owned(), settings);
+        }
+    }
+    Ok(projects)
+}
+
 #[tauri::command]
 pub fn write_desktop_preference(
     app: AppHandle,

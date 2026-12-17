@@ -69,6 +69,13 @@ export function toolResult(message) {
   };
 }
 
+export function transcriptReplayReason(seen, messages, appendableCount) {
+  if (messages.length <= seen.length) return "no-new-messages";
+  if (!seen.every((entry, index) => entry === fingerprint(messages[index] ?? {}))) return "transcript-changed";
+  if (appendableCount !== messages.length - seen.length) return "incompatible-messages";
+  return null;
+}
+
 export function fingerprint(message) {
   const { role, timestamp, toolCallId, toolName, isError } = message;
   // Pi can rewrite context without changing message identity. Don't reuse stale content.

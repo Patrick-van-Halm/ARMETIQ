@@ -3,6 +3,7 @@ import { type ChatImage, IMAGE_ONLY_PROMPT } from "./chat-image";
 export type StackMember = {
   label: string;
   root: string;
+  mainRoot: string;
   path: string;
   environment: string;
 };
@@ -83,7 +84,29 @@ export type SubagentRun = {
   tokens?: number;
   /** Set for a stack's repository worker, which is named by its repo. */
   repo?: string;
+  /** The configured agent case that ran this worker, if any. */
+  caseName?: string;
+  /** Set for a configured agent flow case, which is named by its role. */
+  flow?: FlowStage;
   transcript: SubagentEntry[];
+};
+/** Where a worker sits in an agent flow handoff. `handoff` marks the run's last report. */
+export type FlowStage = {
+  runId: string;
+  /** Original assignment, absent on saved stage-based flows. */
+  agent?: string;
+  stage: number;
+  stages: number;
+  name: string;
+  /** The case's provider ID, which tells apart the same model on two providers. */
+  provider?: string;
+  /** While the case waits for its provider quota to reset, the reset time in epoch ms. */
+  waitUntil?: number;
+  /** The original model's display name after a quota fallback switched models. */
+  fallbackFrom?: string;
+  /** Case names a validator reviews. */
+  validates?: string[];
+  handoff?: "finished" | "interrupted";
 };
 /** `id` pairs a subagent's tool call with its result. */
 export type SubagentEntry = {
@@ -162,6 +185,7 @@ export type DialogAnswer =
   | { cancelled: true };
 export type PiDialog = {
   id: string;
+  browserWaiting?: boolean;
   title: string;
   expiresAt?: number;
 } & (
@@ -169,12 +193,13 @@ export type PiDialog = {
   | { method: "confirm"; message: string }
   | { method: "input"; placeholder: string; secret: boolean }
   | { method: "editor"; prefill: string }
-  | { method: "ask"; questions: AskQuestion[] }
+  | { method: "ask"; questions: AskQuestion[]; browserSignIn?: boolean }
 );
 export type AskDialog = Extract<PiDialog, { method: "ask" }>;
 type AskQuestion = {
   question: string;
   multiple: boolean;
+  recommended: string | null;
   options: { label: string; description: string }[];
 };
 
@@ -203,11 +228,18 @@ function readAskQuestions(title: unknown): AskQuestion[] | null {
             ]
           : [];
       });
+      const { recommended } = item;
       return options.length
         ? [
             {
               question: item.question,
               multiple: item.multiple === true,
+              recommended:
+                typeof recommended === "string" &&
+                recommended &&
+                options.some(({ label }) => label === recommended)
+                  ? recommended
+                  : null,
               options,
             },
           ]
@@ -377,27 +409,6 @@ export function readDuration(value: unknown): number | undefined {
     : undefined;
 }
 
-export function claudeLimitSummary(text: string | null): string | null {
-  const match = text
-    ?.trim()
-    .match(
-      /^(?:Claude quota exceeded\.\s*)?you['’]ve (?:hit|reached) your (?:(\d+)[- ]hour|weekly) limit\b(.*)/is,
-    );
-  if (!match) return null;
-  const [, hours, details = ""] = match;
-  const limit = hours ? `${hours}h limit` : "Weekly limit";
-  return limit + details.replace(/^(\s*·\s*)resets\b/i, "$1Resets");
-}
-
-export function claudeLimitReply(items: TimelineItem[]): string | null {
-  const last = items.at(-1);
-  return last?.kind === "message" &&
-    last.role === "assistant" &&
-    last.author?.provider === "claude-code"
-    ? claudeLimitSummary(last.text)
-    : null;
-}
-
 export function streamText(blocks: Record<number, string>): string {
   return Object.values(blocks).join("\n\n");
 }
@@ -436,6 +447,7 @@ export function readDialog(
       return {
         ...base,
         method: "confirm",
+        title: base.title.replace("armetiq-code-trust:", ""),
         message: typeof event.message === "string" ? event.message : "",
       };
     case "input": {

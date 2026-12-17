@@ -1,4 +1,4 @@
-import { Check } from "lucide-react";
+import { Check, Star } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
@@ -33,8 +33,9 @@ export function AskPrompt({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: focus moves with each question
   useEffect(() => {
-    root.current?.querySelector<HTMLElement>("[data-ask-item]")?.focus();
-  }, [step]);
+    if (!request.browserSignIn)
+      root.current?.querySelector<HTMLElement>("[data-ask-item]")?.focus();
+  }, [step, request.browserSignIn]);
 
   async function send(result: DialogAnswer) {
     if (pending) return;
@@ -81,6 +82,14 @@ export function AskPrompt({
 
   function choose(label: string) {
     if (!question || !answer || pending) return;
+    if (request.browserSignIn) {
+      void send({
+        value: JSON.stringify({
+          text: "The user confirmed they signed in. The original action was not performed. Check the current page before continuing.",
+        }),
+      });
+      return;
+    }
     if (question.multiple) {
       update({
         ...answer,
@@ -127,6 +136,9 @@ export function AskPrompt({
 
   if (!question || !answer) return null;
   const showSubmit = question.multiple || answered(answer);
+  const answeredCount = answers.filter(answered).length;
+  const chip =
+    "rounded-full border border-border px-2 py-0.5 text-[0.7rem] font-medium text-muted-foreground";
   return (
     // aislop-ignore-next-line jsx-a11y/no-noninteractive-element-interactions -- arrow and number keys bubble up from the native controls inside
     <section
@@ -134,13 +146,18 @@ export function AskPrompt({
       aria-label="Question from ARMETIQ"
       aria-busy={pending}
       onKeyDown={onKeyDown}
-      className="mb-2 max-h-[55dvh] overflow-auto rounded-lg border border-border bg-card p-4"
+      className="@container mb-2 max-h-[55dvh] overflow-auto rounded-xl border border-border bg-card p-4 shadow-float"
     >
       {questions.length > 1 && (
-        <div className="mb-2">
-          <p className="mb-1 text-xs text-muted-foreground">
-            Question {step + 1} of {questions.length}
-          </p>
+        <div className="mb-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className={`${chip} tracking-wider uppercase`}>
+              Question {step + 1} of {questions.length}
+            </span>
+            <span className={`${chip} tabular-nums`}>
+              {answeredCount} of {questions.length} answered
+            </span>
+          </div>
           <div
             role="progressbar"
             aria-label="Questions completed"
@@ -156,7 +173,7 @@ export function AskPrompt({
           </div>
         </div>
       )}
-      <h2 className="text-sm font-semibold whitespace-pre-wrap wrap-anywhere">
+      <h2 className="text-base font-semibold whitespace-pre-wrap wrap-anywhere">
         {question.question}
       </h2>
       {question.multiple && (
@@ -164,9 +181,12 @@ export function AskPrompt({
           Choose all that apply.
         </p>
       )}
-      <div className="mt-2 -mx-1.5">
+      <div
+        className={`mt-3 grid gap-2 ${question.options.length > 1 ? "@lg:grid-cols-2" : ""} ${question.options.length === 3 ? "@3xl:grid-cols-3" : ""}`}
+      >
         {question.options.map((option, index) => {
           const selected = answer.selected.includes(option.label);
+          const recommended = question.recommended === option.label;
           return (
             <button
               key={option.label}
@@ -175,7 +195,7 @@ export function AskPrompt({
               aria-pressed={selected}
               disabled={pending}
               onClick={() => choose(option.label)}
-              className="flex w-full cursor-pointer items-start gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60 aria-pressed:bg-accent"
+              className={`relative flex w-full cursor-pointer items-start gap-2.5 overflow-hidden rounded-lg border bg-background/40 p-3 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60 aria-pressed:border-primary/70 aria-pressed:bg-primary/10 ${recommended ? "border-primary/40 before:absolute before:inset-x-0 before:top-0 before:h-0.5 before:bg-primary" : "border-border hover:border-input"}`}
             >
               <Kbd className="mt-px shrink-0">{index + 1}</Kbd>
               <span className="min-w-0 flex-1 wrap-anywhere">
@@ -183,8 +203,14 @@ export function AskPrompt({
                   {option.label}
                 </span>
                 {option.description && (
-                  <span className="block text-xs leading-5 text-muted-foreground">
+                  <span className="mt-0.5 block text-xs leading-5 text-muted-foreground">
                     {option.description}
+                  </span>
+                )}
+                {recommended && (
+                  <span className="mt-1.5 inline-flex items-center gap-1 text-[0.7rem] font-medium text-primary">
+                    <Star aria-hidden="true" className="size-3 fill-current" />
+                    Recommended
                   </span>
                 )}
               </span>
@@ -198,33 +224,35 @@ export function AskPrompt({
           );
         })}
       </div>
-      <Input
-        data-ask-item=""
-        aria-label="Other answer"
-        className="mt-2"
-        placeholder="Other…"
-        maxLength={4000}
-        autoComplete="off"
-        value={answer.custom}
-        readOnly={pending}
-        onChange={(event) =>
-          update({
-            selected: question.multiple ? answer.selected : [],
-            custom: event.target.value,
-          })
-        }
-        onKeyDown={(event) => {
-          if (
-            event.key === "Enter" &&
-            !event.ctrlKey &&
-            !event.metaKey &&
-            !event.nativeEvent.isComposing
-          ) {
-            event.preventDefault();
-            advance(answers);
+      {!request.browserSignIn && (
+        <Input
+          data-ask-item=""
+          aria-label="Other answer"
+          className="mt-2"
+          placeholder="Other…"
+          maxLength={4000}
+          autoComplete="off"
+          value={answer.custom}
+          readOnly={pending}
+          onChange={(event) =>
+            update({
+              selected: question.multiple ? answer.selected : [],
+              custom: event.target.value,
+            })
           }
-        }}
-      />
+          onKeyDown={(event) => {
+            if (
+              event.key === "Enter" &&
+              !event.ctrlKey &&
+              !event.metaKey &&
+              !event.nativeEvent.isComposing
+            ) {
+              event.preventDefault();
+              advance(answers);
+            }
+          }}
+        />
+      )}
       {error && <InlineError compact className="mt-2" message={error} />}
       <span role="status" className="sr-only">
         {pending ? "Sending answer…" : ""}
@@ -237,7 +265,7 @@ export function AskPrompt({
           disabled={pending}
           onClick={skip}
         >
-          Skip <Kbd>Esc</Kbd>
+          {request.browserSignIn ? "Cancel" : "Skip"} <Kbd>Esc</Kbd>
         </Button>
         {canSendNow && (
           <Button

@@ -20,6 +20,7 @@ export function FileActionFeedback({
   focusRoot: () => void;
 }) {
   const { clipboard, deleting, error, pending } = actions;
+  const deleteKind = deleting?.item.dir ? "folder" : "file";
   const restoreFocus = (event: Event) => {
     event.preventDefault();
     const previous = actions.returnFocus.current;
@@ -57,17 +58,28 @@ export function FileActionFeedback({
         >
           <DialogHeader>
             <DialogTitle>
-              Delete {deleting?.dir ? "folder" : "file"}?
+              {deleting?.permanent ? "Permanently delete" : "Delete"}{" "}
+              {deleteKind}?
             </DialogTitle>
-            <DialogDescription className="break-all">
-              <span className="font-medium text-foreground">
-                {deleting?.path}
+            <DialogDescription className="wrap-anywhere">
+              <span className="font-medium whitespace-pre-wrap text-foreground">
+                “{deleting?.item.path}”
               </span>
-              {deleting?.dir
-                ? " and all its contents will be removed. "
-                : " will be removed. "}
-              Local Windows drives use the Recycle Bin when supported. On other
-              drives, deletion is permanent.
+              {deleting?.permanent ? (
+                <>
+                  {
+                    " could not be moved to the Recycle Bin. Permanently deleting it"
+                  }
+                  {deleting.item.dir ? " and all its contents" : ""} cannot be
+                  undone.
+                </>
+              ) : (
+                <>
+                  {deleting?.item.dir ? " and all its contents" : ""} will be
+                  removed. Local Windows drives use the Recycle Bin when
+                  supported. On other drives, deletion is permanent.
+                </>
+              )}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -79,10 +91,13 @@ export function FileActionFeedback({
               onClick={() => {
                 if (!deleting) return;
                 actions.setDeleting(undefined);
-                void actions.mutate("delete", deleting);
+                void actions.mutate(
+                  deleting.permanent ? "delete" : "trash",
+                  deleting.item,
+                );
               }}
             >
-              Delete
+              {deleting?.permanent ? "Delete permanently" : "Delete"}
             </Button>
           </DialogFooter>
         </DialogContent>

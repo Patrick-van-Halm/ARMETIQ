@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -36,6 +37,10 @@ function storedPosition(key: string): Position | null {
           : {}),
       }
     : null;
+}
+
+function atBottom(node: HTMLElement) {
+  return node.scrollHeight - node.clientHeight - node.scrollTop <= 2;
 }
 
 function visibleAnchor(
@@ -200,16 +205,22 @@ export function useTranscriptHistory(
     lastTop.current = node.scrollTop;
   }, []);
 
-  const observeMessages = useCallback(
-    (node: HTMLDivElement | null) => {
-      if (!node) return;
-      const observer = new ResizeObserver(restore);
-      observer.observe(node);
-      if (scroll.current) observer.observe(scroll.current);
-      return () => observer.disconnect();
-    },
-    [restore],
-  );
+  const [messages, observeMessages] = useState<HTMLDivElement | null>(null);
+  const onResize = useEffectEvent(() => {
+    const node = scroll.current;
+    if (!node || !log.current || viewSession.current !== sessionId) return;
+    restore();
+    // A taller viewport or collapsed output can clamp a reading anchor to the end.
+    if (position.current && atBottom(node)) jumpLatest();
+  });
+
+  useLayoutEffect(() => {
+    if (!messages || !scroll.current) return;
+    const observer = new ResizeObserver(onResize);
+    observer.observe(messages);
+    observer.observe(scroll.current);
+    return () => observer.disconnect();
+  }, [messages]);
 
   function reveal(index: number, id: string, message = false, focus = true) {
     if (!sessionId) return;
@@ -239,10 +250,9 @@ export function useTranscriptHistory(
     if (!sessionId || viewSession.current !== sessionId || !log.current) return;
     const top = node.scrollTop;
     const up = top < lastTop.current - 1;
-    const moved = Math.abs(top - lastTop.current) > 1;
+    if (top === lastTop.current) return;
     lastTop.current = top;
-    if (!moved) return;
-    const nearEnd = !up && node.scrollHeight - top - node.clientHeight <= 2;
+    const nearEnd = atBottom(node);
     const anchor = nearEnd ? null : visibleAnchor(node, log.current);
     position.current = anchor;
     if (nearEnd) seen.current = replyIds.at(-1);

@@ -1,5 +1,11 @@
 import { Archive, Pin, Trash2 } from "lucide-react";
-import { Fragment, type KeyboardEvent, useState } from "react";
+import {
+  Fragment,
+  type KeyboardEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { HoverCard } from "@/components/ui/hover-card";
 import { Button } from "../components/ui/button";
 import { InlineError } from "../components/ui/inline-error";
@@ -38,6 +44,17 @@ export function CheckoutSessionList({
   const current = checkout.root === state.workspace?.root;
   const session = current && !state.session?.setup ? state.session : null;
   const canSwitch = canChangeSession(state);
+  // Starting a session briefly blocks switching; keep the latest click and
+  // switch once it finishes instead of dropping it.
+  const switchPending =
+    state.operation === "start" || state.operation === "settings";
+  const queued = useRef<string | null>(null);
+  useEffect(() => {
+    const id = queued.current;
+    if (!id || !canSwitch) return;
+    queued.current = null;
+    if (session?.id !== id) void pi.startSession(id, checkout.root);
+  }, [canSwitch, session?.id, pi, checkout.root]);
   const toast = useToast();
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<{
@@ -105,7 +122,7 @@ export function CheckoutSessionList({
     <>
       {error && <InlineError compact className="mt-1" message={error} />}
       {sessions.length > 0 && (
-        <ul className="mt-1 ml-[0.9rem] space-y-0.5 border-l border-border pl-1.5">
+        <ul className="mt-1 ml-3 space-y-0.5">
           {sessions.map(
             (
               { item, view, blank, changedAt, heading, groupSize },
@@ -238,12 +255,6 @@ export function CheckoutSessionList({
                     <li
                       className={`flex items-center gap-1.5 px-2 pb-1 text-xs font-semibold text-foreground/80 ${position ? "pt-4" : "pt-1"}`}
                     >
-                      {heading === "In progress" && (
-                        <span
-                          aria-hidden="true"
-                          className="size-1.5 shrink-0 rounded-full bg-primary motion-safe:animate-pulse"
-                        />
-                      )}
                       {heading === "Pinned" && (
                         <Pin aria-hidden="true" className="size-3 shrink-0" />
                       )}
@@ -255,6 +266,12 @@ export function CheckoutSessionList({
                         aria-hidden="true"
                         className="h-px min-w-2 flex-1 bg-border"
                       />
+                      {heading === "In progress" && (
+                        <span
+                          aria-hidden="true"
+                          className="size-1.5 shrink-0 rounded-full bg-primary motion-safe:animate-pulse"
+                        />
+                      )}
                     </li>
                   )}
                   <li className="group/session flex min-w-0 items-center gap-0.5">
@@ -270,10 +287,10 @@ export function CheckoutSessionList({
                       }
                       today={today}
                       position={position}
-                      waiting={!archived && Boolean(view?.dialogs.length)}
+                      dialog={archived ? undefined : view?.dialogs[0]}
                       busy={!archived && Boolean(view?.run)}
                       unread={!archived && Boolean(view?.unread)}
-                      disabled={!canSwitch}
+                      disabled={!canSwitch && !switchPending}
                       shortcuts={disabled ? undefined : shortcuts}
                       onKeyDown={onKeyDown}
                       onRename={rename}
@@ -286,7 +303,8 @@ export function CheckoutSessionList({
                       }
                       // Archived sessions open as-is; typing a draft restores them.
                       onClick={() => {
-                        if (active && session?.connected)
+                        if (!canSwitch) queued.current = item.id;
+                        else if (active && session?.connected)
                           document
                             .getElementById("prompt")
                             ?.focus({ preventScroll: true });

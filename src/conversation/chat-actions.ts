@@ -5,7 +5,25 @@ type ConversationAction =
   | "focus-composer"
   | "jump-latest"
   | "previous-message"
-  | "next-message";
+  | "next-message"
+  | "show-prompts"
+  | "show-bookmarks"
+  | "collapse-tools"
+  | "toggle-timestamps";
+
+const actions: readonly string[] = [
+  "find",
+  "focus-composer",
+  "jump-latest",
+  "previous-message",
+  "next-message",
+  "show-prompts",
+  "show-bookmarks",
+  "collapse-tools",
+  "toggle-timestamps",
+];
+const isAction = (value: unknown): value is ConversationAction =>
+  typeof value === "string" && actions.includes(value);
 
 const eventName = "armetiq:conversation-action";
 
@@ -19,14 +37,7 @@ export function useConversationAction(
   const receive = useEffectEvent((event: Event) => {
     if (!(event instanceof CustomEvent)) return;
     const action: unknown = event.detail;
-    if (
-      action === "find" ||
-      action === "focus-composer" ||
-      action === "jump-latest" ||
-      action === "previous-message" ||
-      action === "next-message"
-    )
-      onAction(action);
+    if (isAction(action)) onAction(action);
   });
   useEffect(() => {
     window.addEventListener(eventName, receive);

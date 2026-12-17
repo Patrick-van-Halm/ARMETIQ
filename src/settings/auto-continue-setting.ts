@@ -6,16 +6,17 @@ import {
 
 const autoContinueKey = "armetiq:auto-continue-after-limit";
 
-const read = () => desktopPreferences.read(autoContinueKey) === "true";
+export const autoContinueEnabled = () =>
+  desktopPreferences.read(autoContinueKey) === "true";
 
 function write(next: boolean) {
   desktopPreferences.write(autoContinueKey, String(next));
 }
 
-/** Saved choice to continue Claude automatically after a usage limit resets. */
+/** Saved choice to continue a chat automatically after a confirmed usage reset. */
 export function useAutoContinueSetting() {
   return [
-    useSyncExternalStore(subscribeDesktopPreferences, read),
+    useSyncExternalStore(subscribeDesktopPreferences, autoContinueEnabled),
     write,
   ] as const;
 }

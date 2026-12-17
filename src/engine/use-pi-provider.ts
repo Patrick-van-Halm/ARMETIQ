@@ -1,6 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect } from "react";
-import { desktopPreferences } from "../settings/desktop-preferences";
+import { useCallback, useEffect, useRef } from "react";
+import {
+  applicableModelDefaults,
+  chooseModel,
+  modelFallbackWarning,
+  same,
+  showsSelection,
+} from "../models/model-choice";
+import { readModelHistory, recordModel } from "../models/model-history";
+import {
+  afterModelRefresh,
+  queueProviderRead,
+  setModelRefresher,
+} from "../models/model-refresh";
 import { readProviderDefaults } from "../settings/provider-defaults";
 import { errorText } from "./pi-events";
 import { finishProviderAuth } from "./pi-session-events";
@@ -14,24 +26,6 @@ import {
   type ProviderEntry,
 } from "./pi-workspace-state";
 
-const lastProviderKey = "armetiq:last-provider";
-const lastModelKey = "armetiq:last-model";
-
-function readLastModel(): { provider: string; id: string } | null {
-  let stored: unknown;
-  try {
-    stored = JSON.parse(desktopPreferences.read(lastModelKey) ?? "null");
-  } catch {
-    return null;
-  }
-  if (!stored || typeof stored !== "object") return null;
-  const provider: unknown = "provider" in stored ? stored.provider : undefined;
-  const id: unknown = "id" in stored ? stored.id : undefined;
-  return typeof provider === "string" && typeof id === "string"
-    ? { provider, id }
-    : null;
-}
-
 export function usePiProvider(
   state: Model,
   readState: () => Model,
@@ -39,8 +33,11 @@ export function usePiProvider(
 ) {
   const loadModelSettings = useCallback(
     async (change?: ModelSettingsChange) => {
+      const origin = readState().session;
+      await afterModelRefresh();
       const state = readState();
       const { session } = state;
+      if (change && session !== origin) return false;
       if (!session?.connected || !session.ready || !canUseSession(state))
         return false;
       let { modelSettings } = state;
@@ -56,89 +53,66 @@ export function usePiProvider(
           "model_settings",
           change ? { change } : undefined,
         );
-        const lastProvider = desktopPreferences.read(lastProviderKey);
-        const lastModel = readLastModel();
+        const history = readModelHistory();
+        // A session without messages has no model choice of its own yet.
+        const useDefaults =
+          !change && !state.modelSettings && !state.items.length;
+        const wanted = useDefaults ? history[0] : modelSettings.active;
+        if (
+          !change &&
+          !modelSettings.activeAgentId &&
+          wanted &&
+          !modelSettings.models.some((model) => same(model, wanted))
+        ) {
+          // Wait for providers that are still loading sign-ins, then check again.
+          await invoke("provider_settings_action", { action: "refresh" }).catch(
+            () => undefined,
+          );
+          modelSettings = await invoke<ModelSettings>("model_settings");
+        }
         if (!change && !modelSettings.activeAgentId) {
           const { active, models } = modelSettings;
-          const activeAvailable = models.some(
-            ({ provider, id }) =>
-              provider === active?.provider && id === active.id,
+          const activeModel = models.find(
+            (model) => active && same(model, active),
           );
-          // A session without messages has no model choice of its own yet.
-          const useDefaults = !state.items.length;
-          // The last picked model decides the provider while it is still available.
-          const lastUsedProvider = models.some(
-            ({ provider, id }) =>
-              provider === lastModel?.provider && id === lastModel.id,
-          )
-            ? lastModel?.provider
-            : lastProvider;
-          const preferred =
-            !activeAvailable ||
-            (useDefaults && active?.provider !== lastUsedProvider)
-              ? models.find((model) => model.provider === lastUsedProvider)
-              : undefined;
-          const next = preferred ?? (!activeAvailable ? models[0] : undefined);
-          const current = activeAvailable ? active : null;
-          const targetProvider = next?.provider ?? current?.provider;
-          const saved =
-            targetProvider && useDefaults
-              ? readProviderDefaults()[targetProvider]
-              : undefined;
-          // An explicit provider default wins; otherwise reuse the last picked model.
-          const remembered =
-            useDefaults || next
-              ? (saved?.model ??
-                (lastModel && lastModel.provider === targetProvider
-                  ? lastModel.id
-                  : undefined))
-              : saved?.model;
-          const target =
-            models.find(
-              (model) =>
-                model.provider === targetProvider && model.id === remembered,
-            ) ??
-            next ??
-            current;
-          const effort = saved?.effort;
-          const speed = saved?.speed;
-          if (
-            target &&
-            (next ||
-              target.provider !== active?.provider ||
-              target.id !== active.id ||
-              (effort && effort !== modelSettings.effort) ||
-              (useDefaults && (speed ?? "default") !== modelSettings.speed))
-          ) {
-            const { provider, id } = target;
-            modelSettings = await invoke<ModelSettings>("model_settings", {
-              change: { kind: "model", provider, id, effort, speed },
-            });
-          }
+          const defaults = readProviderDefaults();
+          const choice =
+            useDefaults || !activeModel
+              ? chooseModel({
+                  history,
+                  models,
+                  active,
+                  defaultModel: (provider) => defaults[provider]?.model,
+                })
+              : null;
+          const target = choice?.target ?? activeModel;
           if (target) {
-            const missing =
-              (active && !activeAvailable ? active.id : null) ??
-              (remembered &&
-              !models.some(
-                ({ provider, id }) =>
-                  provider === targetProvider && id === remembered,
-              )
-                ? remembered
-                : null);
+            const { provider, id } = target;
+            const { effort, speed } = applicableModelDefaults(
+              target,
+              useDefaults ? defaults[provider] : undefined,
+            );
+            if (
+              !activeModel ||
+              !same(activeModel, target) ||
+              (effort && effort !== modelSettings.effort) ||
+              (useDefaults && (speed ?? "default") !== modelSettings.speed)
+            ) {
+              modelSettings = await invoke<ModelSettings>("model_settings", {
+                change: { kind: "model", provider, id, effort, speed },
+              });
+            }
+            const warning = modelFallbackWarning(
+              (active && !activeModel ? active : null) ?? choice?.missing,
+              target,
+            );
             modelSettings.choiceExplanation =
-              target.id === saved?.model
-                ? "Saved provider default"
-                : target.id === remembered
-                  ? "Most recently chosen model"
-                  : next
-                    ? "First available model"
-                    : "Model already selected by the Pi engine";
-            if (missing && missing !== target.id)
-              modelSettings.fallbackWarning = `${missing} is unavailable. ARMETIQ is using ${models.find(({ provider, id }) => provider === target.provider && id === target.id)?.name ?? target.id} instead.`;
+              choice?.reason ?? "Model already selected by the Pi engine";
+            if (warning) modelSettings.fallbackWarning = warning;
             else if (
               !useDefaults &&
               state.modelSettings?.fallbackWarning &&
-              activeAvailable
+              activeModel
             )
               modelSettings.fallbackWarning =
                 state.modelSettings.fallbackWarning;
@@ -153,28 +127,6 @@ export function usePiProvider(
             state.modelSettings.choiceExplanation;
           if (state.modelSettings.fallbackWarning)
             modelSettings.fallbackWarning = state.modelSettings.fallbackWarning;
-        }
-        const { active } = modelSettings;
-        if (
-          active &&
-          !modelSettings.activeAgentId &&
-          (change?.kind === "model" || !lastProvider) &&
-          modelSettings.models.some(
-            ({ provider, id }) =>
-              provider === active.provider && id === active.id,
-          )
-        ) {
-          desktopPreferences.write(lastProviderKey, active.provider);
-        }
-        if (
-          active &&
-          !modelSettings.activeAgentId &&
-          (change?.kind === "model" || !lastModel)
-        ) {
-          desktopPreferences.write(
-            lastModelKey,
-            JSON.stringify({ provider: active.provider, id: active.id }),
-          );
         }
       } catch (error) {
         modelSettingsError = `${change ? "Could not change" : "Could not load"} model settings: ${errorText(error, "No model settings were returned.")}`;
@@ -207,6 +159,49 @@ export function usePiProvider(
     [readState, update],
   );
 
+  // All chats share one composer: whatever model it shows becomes the newest
+  // history entry. Fallbacks, agents and loading states are not choices.
+  const { session, modelSettings, modelSettingsError } = state;
+  const shown =
+    session?.connected &&
+    session.ready &&
+    !session.setup &&
+    !modelSettingsError &&
+    modelSettings?.active &&
+    !modelSettings.activeAgentId &&
+    !modelSettings.fallbackWarning &&
+    modelSettings.models.some(
+      ({ provider, id }) =>
+        provider === modelSettings.active?.provider &&
+        id === modelSettings.active.id,
+    )
+      ? modelSettings.active
+      : null;
+  const shownProvider = shown?.provider;
+  const shownId = shown?.id;
+  useEffect(() => {
+    if (shownProvider && shownId)
+      recordModel({ provider: shownProvider, id: shownId });
+  }, [shownProvider, shownId]);
+
+  // Returning to a cached chat undoes a pick that was never sent: the chat
+  // keeps the model of its last sent message. Reopened chats are restored by
+  // the Pi engine (session-replay.js).
+  const returnedTo = useRef<string | null>(null);
+  const processId = session?.processId ?? null;
+  const loaded = Boolean(modelSettings);
+  useEffect(() => {
+    if (!loaded || returnedTo.current === processId) return;
+    returnedTo.current = processId;
+    const s = readState();
+    if (
+      s.sentModel &&
+      canUseSession(s) &&
+      !showsSelection(s.modelSettings, s.sentModel)
+    )
+      void loadModelSettings(s.sentModel);
+  }, [processId, loaded, readState, loadModelSettings]);
+
   const needsModelSettings = Boolean(
     state.session?.connected &&
       state.session.ready &&
@@ -218,8 +213,57 @@ export function usePiProvider(
     if (needsModelSettings) void loadModelSettings();
   }, [needsModelSettings, loadModelSettings]);
 
+  // Opening a model picker reloads every provider's models in the background.
+  // The choice stays unless the Pi engine changed it; unsaved edits are local.
+  const refreshModels = useCallback(() => {
+    const state = readState();
+    // A busy session keeps its list; the next open tries again.
+    if (!state.modelSettings || !canConnectProvider(state)) return null;
+    const { session, modelSettings: started } = state;
+    return invoke("provider_settings_action", { action: "refresh" })
+      .then(() => invoke<ModelSettings>("model_settings"))
+      .then((loaded) => {
+        const s = readState();
+        // Another load or an explicit choice wrote settings meanwhile; it wins.
+        if (s.session !== session || s.modelSettings !== started) return;
+        // Keep local selection notes only if the engine kept the same choice.
+        const kept =
+          loaded.activeAgentId === started.activeAgentId &&
+          loaded.active?.provider === started.active?.provider &&
+          loaded.active?.id === started.active?.id;
+        const notes = kept && {
+          ...(started.choiceExplanation && {
+            choiceExplanation: started.choiceExplanation,
+          }),
+          ...(started.fallbackWarning && {
+            fallbackWarning: started.fallbackWarning,
+          }),
+        };
+        update((s) =>
+          s.session === session && s.modelSettings === started
+            ? {
+                ...s,
+                modelSettings: { ...loaded, ...notes },
+                providerAvailable: loaded.models.length > 0,
+              }
+            : s,
+        );
+        const { active, activeAgentId, models } = loaded;
+        // A removed model falls back the same way as when settings first load.
+        if (
+          !activeAgentId &&
+          !models.some(
+            ({ provider, id }) =>
+              provider === active?.provider && id === active.id,
+          )
+        )
+          void loadModelSettings();
+      });
+  }, [readState, update, loadModelSettings]);
+  useEffect(() => setModelRefresher(refreshModels), [refreshModels]);
+
   const listProviders = useCallback(
-    () => invoke<ProviderEntry[]>("provider_catalog"),
+    () => queueProviderRead(() => invoke<ProviderEntry[]>("provider_catalog")),
     [],
   );
 
@@ -232,6 +276,7 @@ export function usePiProvider(
       notice: null,
     }));
     try {
+      await afterModelRefresh();
       await invoke("connect_provider", { provider });
       update((s) =>
         s.providerAuth?.attempt === attempt

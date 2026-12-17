@@ -137,7 +137,7 @@ pub(super) fn mutate(
     }
 }
 
-fn resolve_entry(root: &Path, relative: &str) -> Result<PathBuf, String> {
+pub(super) fn resolve_entry(root: &Path, relative: &str) -> Result<PathBuf, String> {
     let mut path = root.to_path_buf();
     for component in Path::new(relative).components() {
         match component {
@@ -195,7 +195,7 @@ fn create_entry(target: &Path, dir: bool) -> Result<(), String> {
     })
 }
 
-fn entry_metadata(path: &Path) -> Result<fs::Metadata, String> {
+pub(super) fn entry_metadata(path: &Path) -> Result<fs::Metadata, String> {
     let metadata =
         fs::symlink_metadata(path).map_err(|err| format!("Could not read the entry: {err}"))?;
     if metadata.is_symlink() || is_reparse_point(&metadata) {
@@ -299,6 +299,26 @@ fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn trash_does_not_delete_a_normalized_sibling() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    fs::write(root.join("note.txt"), "keep this").unwrap();
+    fs::write(root.join("note.txt "), "delete this").unwrap();
+
+    let error = mutate(&root, "note.txt ", "trash", None).unwrap_err();
+    assert_eq!(error, super::shell_actions::RECYCLE_UNAVAILABLE);
+    assert!(root.join("note.txt ").is_file());
+
+    mutate(&root, "note.txt ", "delete", None).unwrap();
+    assert!(!root.join("note.txt ").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("note.txt")).unwrap(),
+        "keep this"
+    );
 }
 
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]

@@ -1,5 +1,5 @@
 (() => {
-  const { mode = "locate", target, index, x, y, option, confirmed = false } = /* interaction target */ {};
+  const { mode = "locate", target, index, x, y, option, skipSignInCheck = false } = /* interaction target */ {};
   // Numbers from the latest list point at these elements until the next list.
   const key = Symbol.for("armetiq.browser-targets");
   const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
@@ -193,8 +193,8 @@
     el = focused();
     at = { x: innerWidth / 2, y: innerHeight / 2, label: "the page" };
   }
-  // Sign-ins always need the user's explicit approval, so check before acting.
-  if (!confirmed) {
+  // Stop before acting so the user can sign in directly.
+  if (!skipSignInCheck) {
     const reason = signInReason(el);
     if (reason) return { signIn: reason };
   }

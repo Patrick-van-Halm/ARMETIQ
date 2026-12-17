@@ -1,15 +1,10 @@
 import { cn } from "cn";
-import { useState } from "react";
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
 import { InlineError } from "../components/ui/inline-error";
 import { Label } from "../components/ui/label";
-import { claudeLimitResetAt } from "../engine/claude-limit-reset";
-import {
-  canCompose,
-  claudeLimit,
-  type SessionView,
-} from "../engine/pi-workspace-state";
+import { recoverableChatQuota } from "../engine/chat-quota";
+import { canCompose, type SessionView } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
 import { useAutoContinue } from "./use-auto-continue";
 
@@ -29,26 +24,22 @@ export function ConversationError({
   canSwitch: boolean;
 }) {
   const { startError, error } = pi.state;
-  // Anchors undated reset times when the session has no message time yet.
-  const [openedAt] = useState(Date.now);
   const disconnected = Boolean(session && !session.connected);
   const message =
     startError?.message ??
     (session
       ? (error ?? (disconnected ? "The Pi engine disconnected." : null))
       : null);
-  const limit =
-    session && !disconnected && !startError && !pi.state.run
-      ? claudeLimit(pi.state)
+  const quota =
+    session && !disconnected && !startError
+      ? recoverableChatQuota(pi.state)
       : null;
-  const resetAt = limit
-    ? claudeLimitResetAt(limit, pi.state.lastMessageAt ?? openedAt)
-    : null;
+  const resetAt = quota?.auto ? quota.resetsAt : null;
   const [autoContinue, setAutoContinue] = useAutoContinue(
-    resetAt,
+    quota,
     pi.continueAfterLimit,
   );
-  if (limit)
+  if (quota)
     return (
       <div className="px-4 pb-2 sm:px-6">
         <div
@@ -62,8 +53,13 @@ export function ConversationError({
               role={message ? "alert" : "status"}
               className="text-sm wrap-anywhere"
             >
-              {limit}
+              {quota.message}
             </p>
+            {resetAt === null && quota.resetsAt !== null && (
+              <p className="text-xs text-muted-foreground">
+                Usage resets {resetTime.format(quota.resetsAt)}.
+              </p>
+            )}
             {resetAt !== null && (
               <div className="flex items-center gap-2">
                 <Checkbox
@@ -88,7 +84,7 @@ export function ConversationError({
             size="sm"
             className="shrink-0"
             disabled={!canCompose(pi.state) || Boolean(pi.state.steeringId)}
-            onClick={pi.continueAfterLimit}
+            onClick={() => void pi.continueAfterLimit(quota)}
           >
             Continue
           </Button>

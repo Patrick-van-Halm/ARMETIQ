@@ -204,7 +204,7 @@ function UserBrowser({
       () => {
         if (!active) return;
         setRestored(true);
-        setMessage("Could not restore this workspace’s browser tabs.");
+        setMessage("Could not restore browser tabs for this session.");
       },
     );
     return () => {

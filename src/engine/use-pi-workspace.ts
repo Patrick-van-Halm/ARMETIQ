@@ -3,13 +3,20 @@ import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { browserAlwaysAllowed } from "@/browser/browser-always-allow";
 import { setBrowserTabLock } from "@/browser/browser-client";
+import { sessionBrowserProfile } from "@/browser/browser-profile";
 import { browserRequestNeedsInitialAttention } from "@/browser/browser-request";
 import { handleResearchRequest } from "@/browser/browser-research";
 import { notifyRun, preference, trackRecovery } from "../desktop/activity";
 import { folderName, remoteFolder } from "../display-path";
+import {
+  isCurrentUsageAccount,
+  watchUsageAccounts,
+} from "../models/provider-usage";
 import { rememberStack } from "../workspace/stack-favorites";
 import { worktreeActions } from "../worktree/pi-worktrees";
+import { handleAgentConfirmation } from "./agent-confirmation";
 import type { ChatImage } from "./chat-image";
+import { disableQuotaRecovery, invalidateChatQuota } from "./chat-quota";
 import {
   flushComposer,
   recoverComposer,
@@ -23,14 +30,7 @@ import {
   otherWorkspaceSessions,
 } from "./other-workspace-sessions";
 import { summarizeSession } from "./pi-compaction";
-import {
-  claudeLimitReply,
-  type DialogAnswer,
-  errorText,
-  type PiDialog,
-  record,
-  type Workspace,
-} from "./pi-events";
+import { errorText, record, type Workspace } from "./pi-events";
 import {
   applyEvent,
   failStop,
@@ -75,6 +75,16 @@ export function usePiWorkspace(
   // Update the command gate before another event or click can observe stale render state.
   const update = useCallback((reduce: (state: Model) => Model) => {
     const next = reduce(current.current);
+    const quota = next.chatQuota;
+    if (quota?.account && !isCurrentUsageAccount(quota.account)) {
+      next.chatQuota = disableQuotaRecovery(quota);
+    } else if (
+      quota &&
+      next.modelSettings &&
+      next.modelSettings !== current.current.modelSettings
+    ) {
+      next.chatQuota = invalidateChatQuota(quota, next.modelSettings);
+    }
     if (next.workspace) {
       saveComposer(current.current, next);
       trackRecovery(next.workspace, current.current, next);
@@ -106,8 +116,14 @@ export function usePiWorkspace(
     getSessionView,
     changeSessionHistory,
     archiveWorktreeSessions,
+    refreshSessionOwner,
     refreshSessions,
+    dialogs,
   } = useSessionViews(current, update, conversationVisible);
+  useEffect(
+    () => watchUsageAccounts(() => update((s) => ({ ...s }))),
+    [update],
+  );
   useBranchWatch(
     state.workspace?.root,
     update,
@@ -274,6 +290,8 @@ export function usePiWorkspace(
         const started = startupEvents.current.reduce(
           (model, { processId, event, engineId, receivedAt }) => {
             if (processId !== result.processId) return model;
+            if (handleAgentConfirmation(model, event, updateSession))
+              return model;
             const next = applyEvent(model, event, viewing.current);
             recordTraceViewEvent(model, next, event, engineId, receivedAt);
             return next;
@@ -491,7 +509,7 @@ export function usePiWorkspace(
         event.method === "notify" &&
         event.message === "armetiq-session-title-changed"
       ) {
-        void refreshSessions(false);
+        void refreshSessionOwner(processId);
         return;
       }
       const s = current.current;
@@ -511,24 +529,34 @@ export function usePiWorkspace(
         return;
       }
 
+      const workspace =
+        s.session?.processId === processId
+          ? s.workspace
+          : sessionWorkspaces.current.get(processId);
       if (
         view.run &&
         view.session?.connected &&
-        handleResearchRequest(event, sessionTarget(view.session), () => {
-          const active =
-            current.current.session?.processId === processId
-              ? current.current
-              : background.current.get(processId);
-          return Boolean(
-            isCurrent() &&
-              active?.run &&
-              !active.stopping &&
-              active.session?.connected,
-          );
-        })
+        handleResearchRequest(
+          event,
+          sessionTarget(view.session),
+          sessionBrowserProfile(workspace?.mainRoot, view.session.id),
+          () => {
+            const active =
+              current.current.session?.processId === processId
+                ? current.current
+                : background.current.get(processId);
+            return Boolean(
+              isCurrent() &&
+                active?.run &&
+                !active.stopping &&
+                active.session?.connected,
+            );
+          },
+        )
       ) {
         return;
       }
+      if (handleAgentConfirmation(view, event, updateSession)) return;
       const next = applyEvent(
         view,
         event,
@@ -543,10 +571,6 @@ export function usePiWorkspace(
           browserRequestNeedsInitialAttention(dialog, alwaysAllowBrowser),
       );
       const notify = (kind: "attention" | "finished" | "failure") => {
-        const workspace =
-          s.session?.processId === processId
-            ? s.workspace
-            : sessionWorkspaces.current.get(processId);
         const lists =
           workspace?.mainRoot === s.workspace?.mainRoot
             ? s.checkouts
@@ -583,7 +607,7 @@ export function usePiWorkspace(
             : sessionWorkspaces.current.get(processId)?.root;
         if (runRoot && runRoot === current.current.workspace?.root)
           onCheckoutRunSettled();
-        if (event.type === "agent_settled") void refreshSessions(false);
+        if (event.type === "agent_settled") void refreshSessionOwner(processId);
       }
       // Send now: the stopped run returned its pending steers as one prompt.
       if (view.sendNow && !next.sendNow && !next.run) {
@@ -597,7 +621,7 @@ export function usePiWorkspace(
         view.stopping ||
         next.error ||
         event.aborted === true ||
-        claudeLimitReply(next.items)
+        next.chatQuota?.confirmed
       )
         return;
       const loop = view.run.loop;
@@ -651,7 +675,7 @@ export function usePiWorkspace(
     listenerAttempt,
     onCheckoutRunSettled,
     openWorkspace,
-    refreshSessions,
+    refreshSessionOwner,
     sessionWorkspaces,
     update,
     updateSession,
@@ -717,16 +741,6 @@ export function usePiWorkspace(
     update((view) => ({ ...view, sendNow: true }));
     void stopRun();
   }
-
-  const dismissDialog = useCallback(
-    (dialog: PiDialog) => {
-      update((s) => ({
-        ...s,
-        dialogs: s.dialogs.filter((request) => request !== dialog),
-      }));
-    },
-    [update],
-  );
 
   async function closeSavedSession(checkout: string, sessionId: string) {
     const s = current.current;
@@ -843,21 +857,6 @@ export function usePiWorkspace(
     return undefined;
   }
 
-  async function answerDialog(dialog: PiDialog, answer: DialogAnswer) {
-    const { session, dialogs } = current.current;
-    if (!session || dialogs[0] !== dialog) return;
-    const target = sessionTarget(session);
-    await invoke("answer_pi_dialog", {
-      ...target,
-      requestId: dialog.id,
-      ...answer,
-    });
-    updateSession(target.processId, (view) => ({
-      ...view,
-      dialogs: view.dialogs.filter((request) => request !== dialog),
-    }));
-  }
-
   /** Typing in an opened archived session restores it, so it lists as a draft. */
   function restoreDrafted() {
     const { session, workspace, checkouts, draft, draftImages } =
@@ -962,8 +961,7 @@ export function usePiWorkspace(
     startLoop,
     setLoopPlan,
     stopRun,
-    answerDialog,
-    dismissDialog,
+    ...dialogs,
     ...provider,
     listProviders,
     setDraft: (draft: string) => {

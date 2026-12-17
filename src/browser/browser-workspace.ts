@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { desktopPreferences } from "../settings/desktop-preferences";
+import { browserWorkspace } from "./browser-profile";
 import { isWebHref } from "./web-links";
 
 const changed = new Event("armetiq:browser-workspace-changed");
@@ -106,13 +107,13 @@ export function bookmarkUrl(value: string) {
 }
 
 export function useBrowserBookmarks(profile: string) {
-  const key = `armetiq:browser-bookmarks:${profile}`;
+  const key = `armetiq:browser-bookmarks:${browserWorkspace(profile)}`;
   const bookmarks = useSyncExternalStore(subscribe, () => storedList(key));
   return { bookmarks, toggleBookmark: (url: string) => toggleStored(key, url) };
 }
 
 const permissionKey = (profile: string) =>
-  `armetiq:browser-ask-site:${profile}`;
+  `armetiq:browser-ask-site:${browserWorkspace(profile)}`;
 
 export function siteOrigin(value: string | undefined) {
   return isWebHref(value) ? new URL(value).origin : undefined;

@@ -6,18 +6,28 @@ import {
   useRef,
   useState,
 } from "react";
+import { sessionBrowserProfile } from "../browser/browser-profile";
+import { sentSelection } from "../models/model-choice";
+import { afterModelRefresh } from "../models/model-refresh";
+import { autoContinueEnabled } from "../settings/auto-continue-setting";
+import { type ChatQuota, recoverableChatQuota } from "./chat-quota";
 import {
   firstLoopStep,
   type LoopPlan,
   type LoopStep,
 } from "./iterative-prompt";
 import { rememberRemoteCheckouts } from "./other-workspace-sessions";
-import { type CheckoutSessions, errorText, type Workspace } from "./pi-events";
+import {
+  type CheckoutSessions,
+  type DialogAnswer,
+  errorText,
+  type PiDialog,
+  type Workspace,
+} from "./pi-events";
 import { failPrompt, failSteer, sessionTarget } from "./pi-session-events";
 import {
   canChangeSession,
   canCompose,
-  claudeLimit,
   emptySession,
   type Model,
   type SessionView,
@@ -31,6 +41,7 @@ import {
   recordTraceEvent,
   syncTraceQueue,
 } from "./run-trace";
+import { withCheckoutSessions } from "./session-list-cache";
 import { steerParts } from "./steer-recall";
 
 const recallId = () => `armetiq-recall-${crypto.randomUUID()}`;
@@ -117,6 +128,52 @@ export function useSessionViews(
     };
   }, [conversationVisible, current, update]);
 
+  const pendingCheckouts = useRef(new Map<string, symbol>());
+  const refreshSessionOwner = useCallback(
+    async (processId: string) => {
+      const state = current.current;
+      const owner =
+        state.session?.processId === processId
+          ? state.workspace
+          : sessionWorkspaces.current.get(processId);
+      if (!owner) return;
+      const { root, mainRoot } = owner;
+      const request = Symbol();
+      pendingCheckouts.current.set(root, request);
+      try {
+        if (state.workspace?.mainRoot === mainRoot) {
+          await refreshSessions(false);
+          // Switching workspaces invalidates an in-flight foreground listing.
+          if (current.current.workspace?.mainRoot === mainRoot) return;
+        }
+        const sessions = await invoke<CheckoutSessions["sessions"]>(
+          "list_checkout_sessions",
+          { checkout: root },
+        );
+        if (
+          pendingCheckouts.current.get(root) !== request ||
+          current.current.workspace?.mainRoot === mainRoot
+        )
+          return;
+        checkoutLists.current.set(
+          mainRoot,
+          withCheckoutSessions(
+            checkoutLists.current.get(mainRoot),
+            owner,
+            sessions,
+          ),
+        );
+        update((s) => ({ ...s }));
+      } catch (error) {
+        console.error("Could not refresh background sessions", error);
+      } finally {
+        if (pendingCheckouts.current.get(root) === request)
+          pendingCheckouts.current.delete(root);
+      }
+    },
+    [current, refreshSessions, update],
+  );
+
   const updateSession = useCallback(
     (processId: string, reduce: (view: SessionView) => SessionView) => {
       if (current.current.session?.processId === processId) {
@@ -138,6 +195,7 @@ export function useSessionViews(
           previous.lastUserMessageAt !== view.lastUserMessageAt ||
           previous.unread !== view.unread ||
           previous.dialogs !== view.dialogs ||
+          previous.stopping !== view.stopping ||
           previous.run !== view.run
         )
           update((state) => ({ ...state }));
@@ -198,10 +256,13 @@ export function useSessionViews(
         firstItem: view.items.length,
         ...(queued ? { queuedId: queued.id } : {}),
         ...(loop ? { loop } : {}),
+        ...(source === "continue" ? { continuingQuota: true } : {}),
       };
       updateSession(target.processId, (s) => ({
         ...s,
         run,
+        sentModel: sentSelection(s.modelSettings) ?? s.sentModel,
+        chatQuota: null,
         draft: source === "draft" ? "" : s.draft,
         draftImages: source === "draft" ? [] : s.draftImages,
         queue: queued ? s.queue.slice(1) : s.queue,
@@ -222,6 +283,7 @@ export function useSessionViews(
         chars: message.length,
       });
       try {
+        await afterModelRefresh();
         await invoke("send_prompt", {
           ...target,
           message,
@@ -281,9 +343,20 @@ export function useSessionViews(
     }
   }
 
-  function continueAfterLimit() {
+  async function continueAfterLimit(quota: ChatQuota, automatic = false) {
+    const eligible = (s: Model) =>
+      canCompose(s) &&
+      !s.steeringId &&
+      recoverableChatQuota(s) === quota &&
+      (!automatic ||
+        (autoContinueEnabled() &&
+          quota.auto &&
+          quota.resetsAt !== null &&
+          Date.now() >= quota.resetsAt));
+    if (!eligible(current.current)) return false;
+    await afterModelRefresh();
     const s = current.current;
-    if (canCompose(s) && claudeLimit(s)) void dispatchPrompt(s, "continue");
+    return eligible(s) && dispatchPrompt(s, "continue");
   }
 
   async function steerPrompt(id: string) {
@@ -461,6 +534,103 @@ export function useSessionViews(
     }
   }, [current]);
 
+  const dismissDialog = useCallback(
+    (dialog: PiDialog) => {
+      update((s) => ({
+        ...s,
+        dialogs: s.dialogs.filter((request) => request !== dialog),
+      }));
+    },
+    [update],
+  );
+
+  function setBrowserWaiting(
+    owner: string,
+    dialog: PiDialog,
+    waiting: boolean | "sign-in",
+  ) {
+    if (Boolean(dialog.browserWaiting) === waiting) return;
+    updateSession(owner, (view) => {
+      const current = view.dialogs[0];
+      if (current?.id !== dialog.id || current.method !== "input") return view;
+      // Keep the browser tool's input request open until the user answers.
+      const next: PiDialog =
+        waiting === "sign-in"
+          ? {
+              id: current.id,
+              title: "Browser sign-in",
+              method: "ask",
+              browserSignIn: true,
+              questions: [
+                {
+                  question: "Please sign in on the Browser tab.",
+                  multiple: false,
+                  recommended: null,
+                  options: [
+                    { label: "I’m signed in", description: "Resume the agent" },
+                  ],
+                },
+              ],
+            }
+          : { ...current, browserWaiting: waiting };
+      return { ...view, dialogs: [next, ...view.dialogs.slice(1)] };
+    });
+  }
+
+  function runningProfiles(state: Model, profile: string) {
+    const profiles = new Set<string>();
+    if (profile && state.run && !state.stopping) profiles.add(profile);
+    for (const [owner, view] of background.current) {
+      const root = sessionWorkspaces.current.get(owner)?.mainRoot;
+      if (root && view.run && !view.stopping)
+        profiles.add(sessionBrowserProfile(root, view.session?.id));
+    }
+    return [...profiles].sort();
+  }
+
+  function backgroundDialogs() {
+    const pending = [];
+    for (const [owner, view] of background.current) {
+      const dialog = view.dialogs[0];
+      const profile = sessionBrowserProfile(
+        sessionWorkspaces.current.get(owner)?.mainRoot,
+        view.session?.id,
+      );
+      if (dialog && profile && owner !== current.current.session?.processId)
+        pending.push({ owner, profile, dialog });
+    }
+    return pending;
+  }
+
+  async function answerDialog(
+    dialog: PiDialog,
+    answer: DialogAnswer,
+    owner?: string,
+  ) {
+    const view =
+      owner && owner !== current.current.session?.processId
+        ? background.current.get(owner)
+        : current.current;
+    const session = view?.session;
+    const pending = view?.dialogs[0];
+    if (
+      !session ||
+      !pending ||
+      (owner ? pending.id !== dialog.id : pending !== dialog)
+    )
+      return;
+    const target = sessionTarget(session);
+    await invoke("answer_pi_dialog", {
+      ...target,
+      requestId: dialog.id,
+      ...answer,
+    });
+    updateSession(target.processId, (view) => ({
+      ...view,
+      dialogs: view.dialogs.filter((request) => request.id !== dialog.id),
+    }));
+  }
+
   function getSessionView(id: string): SessionView | undefined {
     const state = current.current;
     if (state.session?.id === id && !state.session.setup) return state;
@@ -557,6 +727,13 @@ export function useSessionViews(
     sessionWorkspaces,
     viewing,
     updateSession,
+    dialogs: {
+      runningProfiles,
+      backgroundDialogs,
+      setBrowserWaiting,
+      answerDialog,
+      dismissDialog,
+    },
     dispatchPrompt,
     startLoop,
     setLoopPlan: (loopPlan: LoopPlan) => update((s) => ({ ...s, loopPlan })),
@@ -573,6 +750,7 @@ export function useSessionViews(
     getSessionView,
     changeSessionHistory,
     archiveWorktreeSessions,
+    refreshSessionOwner,
     refreshSessions,
   };
 }

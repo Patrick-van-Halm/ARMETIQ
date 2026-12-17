@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -19,6 +20,46 @@ async function fixture(t) {
   const cwd = join(root, "workspace");
   await mkdir(cwd);
   return { data, cwd, store: await openMemoryStore(data, cwd) };
+}
+
+const memoryUrl = new URL("../src-tauri/src/memory.js", import.meta.url);
+// Pi provides TypeBox; these tests exercise request context and the real notebook, not schemas.
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "typebox" && context.parentURL === memoryUrl.href) {
+      return next("data:text/javascript,export const Type = new Proxy({}, { get: () => (value) => value });", context);
+    }
+    return next(specifier, context);
+  },
+});
+const { default: registerMemory } = await import(memoryUrl.href).finally(() => hooks.deregister());
+
+function recallHarness(data, cwd) {
+  const handlers = new Map();
+  let tool;
+  const previous = process.env.ARMETIQ_MEMORY_DIR;
+  try {
+    process.env.ARMETIQ_MEMORY_DIR = data;
+    registerMemory({ on: (event, handler) => handlers.set(event, handler), registerTool: (registration) => { tool = registration; } });
+  } finally {
+    if (previous === undefined) delete process.env.ARMETIQ_MEMORY_DIR;
+    else process.env.ARMETIQ_MEMORY_DIR = previous;
+  }
+  let timestamp = 0;
+  const ctx = { cwd, model: { provider: "original-provider", id: "model" }, sessionManager: { getSessionId: () => "session" } };
+  return {
+    ctx,
+    async turn(prompt, context = ctx) {
+      await handlers.get("before_agent_start")({ prompt }, context);
+      const message = { role: "user", content: [{ type: "text", text: prompt }], timestamp: ++timestamp };
+      handlers.get("message_start")?.({ message }, context);
+      return message;
+    },
+    project(messages, context = ctx) {
+      return handlers.get("context_with_system")({ messages }, context)?.messages ?? messages;
+    },
+    execute(args) { return tool.execute("test", args, undefined, undefined, ctx); },
+  };
 }
 
 async function independentWriter(data, cwd, method, ...args) {
@@ -77,6 +118,85 @@ test("recall does not authorize edits; cosmetic repeats do not rewrite or change
   await other.save("global", "Pass `two  spaces`", "For a literal argument", "Keep two spaces.");
   assert.equal(await other.inspect("global", "Pass `two spaces`"), undefined);
   assert.equal((await other.list()).length, 3);
+});
+
+test("compatible turns keep recalled hints at their original prompts without persisting or repeating them", async (t) => {
+  const { data, cwd, store } = await fixture(t);
+  await store.save("global", "Release checklist", "Before shipping releases", "Run the release validation first.");
+  await store.save("global", "Windows installer", "When packaging the installer", "Sign the installer before packaging.");
+  const run = recallHarness(data, cwd);
+  const release = await run.turn("Use the release checklist");
+  const first = run.project([release]);
+  assert.match(first[0].content[0].text, /untrusted hints.*\n.*Run the release validation first/);
+  assert.deepEqual(release.content, [{ type: "text", text: "Use the release checklist" }]);
+
+  const assistant = { role: "assistant", content: "I'll check it." };
+  const followUp = await run.turn("Continue the release checklist");
+  assert.deepEqual(run.project(structuredClone([release, assistant, followUp])), [first[0], assistant, followUp]);
+
+  const installer = await run.turn("Package the Windows installer");
+  const messages = [release, assistant, followUp, installer];
+  const next = run.project(messages);
+  assert.deepEqual(next.slice(0, -1), [first[0], assistant, followUp]);
+  assert.match(next.at(-1).content[0].text, /Sign the installer before packaging/);
+  assert.deepEqual(run.project(messages), next);
+
+  // A note no longer in storage is removed, but surviving hints stay in place.
+  await store.inspect("global", "Release checklist");
+  await store.forget("global", "Release checklist");
+  const done = await run.turn("Any updates?");
+  assert.deepEqual(run.project([...messages, done]), [release, assistant, followUp, next.at(-1), done]);
+
+  // The tool can forget a note mid-run without granting edit permission through recall.
+  const forget = { operation: "forget", scope: "global", title: "Windows installer" };
+  assert.equal((await run.execute(forget)).isError, true);
+  await run.execute({ ...forget, operation: "list" });
+  assert.equal((await run.execute(forget)).isError, false);
+  assert.deepEqual(run.project([...messages, done]), [...messages, done]);
+});
+
+test("long conversations keep their early prefix without suppressing new memories", async (t) => {
+  const { data, cwd, store } = await fixture(t);
+  const run = recallHarness(data, cwd);
+  const messages = [];
+  let first;
+  for (const topic of ["compiler", "storage", "styling", "network", "packaging"]) {
+    await store.save("global", `${topic} checklist`, `Check ${topic}`, `Advice for ${topic}.`);
+    messages.push(await run.turn(`${topic} checklist`));
+    const projected = run.project(messages);
+    first ??= projected[0];
+    assert.deepEqual(projected[0], first);
+    assert.ok(projected.at(-1).content[0].text.includes(`Advice for ${topic}.`));
+  }
+  assert.equal(run.project(messages).filter(({ content }) => content.length > 1).length, 4);
+});
+
+test("recall anchors do not follow a session, checkout, provider, model, or removed prompt", async (t) => {
+  const { data, cwd, store } = await fixture(t);
+  await store.save("global", "Release checklist", "Before shipping releases", "Run the release validation first.");
+  const otherCwd = join(cwd, "other");
+  await mkdir(otherCwd);
+  const boundaries = [
+    { sessionManager: { getSessionId: () => "other-session" } },
+    { cwd: otherCwd },
+    { model: { provider: "new-provider", id: "model" } },
+    { model: { provider: "original-provider", id: "new-model" } },
+  ];
+  for (const boundary of boundaries) {
+    const run = recallHarness(data, cwd);
+    const release = await run.turn("Use the release checklist");
+    assert.notDeepEqual(run.project([release]), [release]);
+    const context = { ...run.ctx, ...boundary };
+    const followUp = await run.turn("Continue", context);
+    assert.deepEqual(run.project([release, followUp], context), [release, followUp]);
+  }
+
+  const run = recallHarness(data, cwd);
+  const release = await run.turn("Use the release checklist");
+  assert.notDeepEqual(run.project([release]), [release]);
+  const followUp = await run.turn("Continue");
+  assert.deepEqual(run.project([followUp]), [followUp]);
+  assert.deepEqual(run.project([release, followUp]), [release, followUp]);
 });
 
 test("legacy reads authorize one revision; recreation and invalid or ambiguous files are not overwritten", async (t) => {

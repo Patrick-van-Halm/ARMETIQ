@@ -7,10 +7,10 @@ import {
 import { AcpConnection } from "./acp-connection.js";
 import { AcpSession } from "./acp-session.js";
 import { AcpToolServer } from "./acp-tool-server.js";
-import { advertiseTools, fingerprint, firstPrompt, promptContent, toolResult } from "./acp-transcript.js";
+import { advertiseTools, fingerprint, firstPrompt, promptContent, toolResult, transcriptReplayReason } from "./acp-transcript.js";
 import { applyTurnUsage, tokenCount } from "./acp-usage.js";
 
-const stopReasons = { end_turn: "stop", max_tokens: "length", max_turn_requests: "stop", cancelled: "aborted" };
+const stopReasons = { end_turn: "stop", max_tokens: "length", max_turn_requests: "length", cancelled: "aborted" };
 
 // Turns an ACP agent into a Pi model provider. Pi keeps the agent loop, tools, compaction,
 // and transcript; the agent answers turns and asks Pi to run tools over MCP.
@@ -83,20 +83,29 @@ export function createAcpProvider(agent) {
     return session;
   }
 
-  async function prepare(request, signal) {
+  function continuationReason(current, signature, messages, users, results) {
+    if (!current) return "initial";
+    if (current.connection.closed) return "connection-closed";
+    if (current.closed) return "session-closed";
+    if (agent.stale?.()) return "agent-stale";
+    if (state.signature !== signature) return "request-changed";
+    const replay = transcriptReplayReason(state.seen, messages, users.length + results.size);
+    if (replay) return replay;
+    if (!current.answers(results)) return "tool-results-mismatch";
+    // A new prompt can only start once the agent's turn has ended.
+    if (users.length && (current.prompting || current.expected.size > 0)) return "turn-in-progress";
+    return "continued";
+  }
+
+  async function prepare(request, signal, usage) {
     const { messages } = request;
     const signature = JSON.stringify([request.model, request.effort, request.system, request.tools, request.fastMode]);
     const current = state.session;
     const added = messages.slice(state.seen.length);
     const results = new Set(added.filter((message) => message.role === "toolResult").map((message) => message.toolCallId));
     const users = added.filter((message) => message.role === "user");
-    const continues = current && !current.closed && !current.connection.closed && !agent.stale?.() &&
-      state.signature === signature && added.length > 0 &&
-      state.seen.every((entry, index) => entry === fingerprint(messages[index] ?? {})) &&
-      users.length + results.size === added.length && current.answers(results) &&
-      // A new prompt can only start once the agent's turn has ended.
-      (users.length === 0 || (!current.prompting && current.expected.size === 0));
-    if (continues) {
+    usage.armetiqContinuation = continuationReason(current, signature, messages, users, results);
+    if (usage.armetiqContinuation === "continued") {
       for (const message of added) {
         if (message.role === "toolResult") current.answer(message.toolCallId, toolResult(message));
       }
@@ -119,7 +128,11 @@ export function createAcpProvider(agent) {
       api: requestModel.api,
       provider: requestModel.provider,
       model: requestModel.id,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      usage: {
+        input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        armetiqTurnUsage: null, armetiqContinuation: "not-attempted",
+      },
       stopReason: "pending",
       timestamp: Date.now(),
     };
@@ -141,11 +154,16 @@ export function createAcpProvider(agent) {
         options?.signal?.throwIfAborted();
         agent.checkAvailability?.(payload);
         // Summaries and cache probes can run while Claude is waiting for a tool result.
-        ownsTurn = !state.busy && options?.cacheRetention !== "none" && !options?.disableContinuation;
-        if (ownsTurn) state.busy = true;
-        lease = ownsTurn
-          ? await prepare(payload, options?.signal)
-          : { session: await open(payload, payload.messages, options?.signal), shared: false };
+        const isolatedReason = state.busy ? "busy" : options?.cacheRetention === "none" ? "cache-disabled"
+          : options?.disableContinuation ? "continuation-disabled" : null;
+        ownsTurn = isolatedReason === null;
+        if (ownsTurn) {
+          state.busy = true;
+          lease = await prepare(payload, options?.signal, output.usage);
+        } else {
+          output.usage.armetiqContinuation = isolatedReason;
+          lease = { session: await open(payload, payload.messages, options?.signal), shared: false };
+        }
         options?.signal?.addEventListener("abort", abort, { once: true });
         options?.signal?.throwIfAborted();
         stream.push({ type: "start", partial: output });
@@ -160,6 +178,7 @@ export function createAcpProvider(agent) {
         output.errorMessage = options?.signal?.aborted
           ? "Request was aborted"
           : agent.failure(error, state.connection?.stderr ?? "");
+        if (output.stopReason === "error" && error?.armetiqQuota) output.armetiqQuota = error.armetiqQuota;
         stream.push({ type: "error", reason: output.stopReason, error: output });
       } finally {
         options?.signal?.removeEventListener("abort", abort);
@@ -218,7 +237,7 @@ export function createAcpProvider(agent) {
           append("thinking", text);
         } else if (update.sessionUpdate === "usage_update") {
           // ACP's used is this reply's context occupancy, which Pi reads for the context count.
-          // The token breakdown arrives with the prompt result (see applyTurnUsage).
+          // The turn's token breakdown arrives separately with the prompt result.
           output.usage.totalTokens = tokenCount(update.used);
         }
         continue;
@@ -227,6 +246,7 @@ export function createAcpProvider(agent) {
         await session.inputsReady();
         const calls = session.takeToolCalls();
         if (!calls.length) continue; // The previous batch already reported these calls.
+        output.usage.armetiqIntermediate = true;
         flushNotices();
         finish();
         for (const call of calls) {

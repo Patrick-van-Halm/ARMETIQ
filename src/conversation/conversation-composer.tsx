@@ -17,6 +17,7 @@ import {
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
 import { modelKey } from "../models/favorite-models";
 import { UsageMeter } from "../models/usage-meter";
+import { activeAgentUsage } from "../models/usage-windows";
 import { useProviderNames } from "../models/use-provider-names";
 import { ChangeSummary, type FileDiff } from "../workspace/files/git-changes";
 import { dropMention, mentionToken } from "../workspace/files/mention-drag";
@@ -33,7 +34,7 @@ import { ComposerScreenshots, useScreenshotPaste } from "./composer-screenshot";
 import { ComposerTools, useComposerFlag } from "./composer-tools";
 import { EngineStatus } from "./engine-status";
 import { IterativePromptPanel } from "./iterative-prompt-panel";
-import { ModelControls } from "./model-controls";
+import { ModelHandoff } from "./model-handoff";
 import { PromptInput } from "./prompt-input";
 import { QueuedFollowUps } from "./queued-follow-ups";
 import { ReusablePrompts } from "./reusable-prompts";
@@ -105,14 +106,7 @@ function SessionComposer({
   const execution = useMemo(
     () =>
       stack
-        ? [
-            ...stackToolExecution(
-              state.items,
-              state.run?.firstItem,
-              state.subagents,
-            ),
-            ...state.subagents,
-          ]
+        ? stackToolExecution(state.items, state.run?.firstItem, state.subagents)
         : state.subagents,
     [stack, state.items, state.run?.firstItem, state.subagents],
   );
@@ -237,9 +231,10 @@ function SessionComposer({
       </footer>
     )
   ) : (
-    <footer className="px-4 pt-1 pb-3 sm:px-6">
+    // Shrinks with a short conversation column; long questions and worker lists scroll in place.
+    <footer className="flex min-h-0 flex-col px-4 pt-1 pb-3 *:w-full sm:px-6">
       {execution.length > 0 && (
-        <div className="mx-auto max-w-3xl">
+        <div className="mx-auto min-h-16 max-w-3xl overflow-y-auto">
           <SubagentPanel
             subagents={execution}
             onDraftNext={
@@ -249,7 +244,7 @@ function SessionComposer({
         </div>
       )}
       {ask && !providerAuth && (
-        <div className="mx-auto max-w-3xl">
+        <div className="mx-auto flex min-h-0 max-w-3xl flex-col">
           <AskPrompt key={ask.id} request={ask} onAnswer={pi.answerDialog} />
         </div>
       )}
@@ -364,7 +359,13 @@ function SessionComposer({
           </Button>
         )}
         {changes && <ChangeSummary files={changes} onOpenFile={onOpenFile} />}
-        <div className="rounded-lg border border-input bg-card transition-colors focus-within:border-primary/60">
+        {modelSettings?.fallbackWarning && state.items.length > 0 && (
+          <p role="status" className="text-xs text-muted-foreground">
+            {modelSettings.fallbackWarning} Your next message will include this
+            chat’s context.
+          </p>
+        )}
+        <div className="rounded-xl border border-border bg-card shadow-float transition-colors focus-within:border-primary/50">
           {loopEditing && (
             <IterativePromptPanel
               plan={state.loopPlan}
@@ -527,17 +528,14 @@ function SessionComposer({
           <div className="flex flex-wrap items-center gap-1 px-2 pb-2">
             <div className="flex min-w-0 flex-[1_1_10rem] items-center gap-0.5">
               <UsageMeter
+                processId={state.session?.processId}
                 provider={modelSettings?.active?.provider}
-                providerName={nameOf(modelSettings?.active?.provider ?? "")}
                 modelId={modelSettings?.active?.id}
+                targets={activeAgentUsage(modelSettings)}
+                nameOf={nameOf}
               />
               {(modelSettings || !modelSettingsError) && (
-                <ModelControls
-                  settings={modelSettings}
-                  disabled={!canUseSession(state)}
-                  nameOf={nameOf}
-                  onChange={pi.loadModelSettings}
-                />
+                <ModelHandoff pi={pi} nameOf={nameOf} />
               )}
             </div>
             <ComposerActions

@@ -13,10 +13,17 @@ const MAX_HITS: usize = 12_000;
 const MAX_TEXT: usize = 300;
 // Coarse filters; the UI parses each line precisely. POSIX classes keep Git's regex portable.
 // Calls and Tauri commands keep five following lines for wrapped arguments and options.
-const CALLS: &str = r"(fetch|invoke)[[:space:]]*[<(]";
+const CALLS: &str =
+    r"((fetch|invoke)|\.(fetchJSON|fetchRaw|fetchBlob|sendMultipartFormData))[[:space:]]*[<(]";
 const COMMANDS: &str = r"#\[tauri::command";
 const ROUTES: &str = r#"\.(get|post|put|patch|delete|all|route|api_route|HandleFunc|Handle|GET|POST|PUT|PATCH|DELETE|Get|Post|Put|Patch|Delete)\([[:space:]]*f?["'`]"#;
-const EXCLUDES: [&str; 4] = [
+const FRAMEWORK_ROUTES: &str = r#"(@(Controller|Get|Post|Put|Patch|Delete|All)\b|\.setGlobalPrefix[[:space:]]*\(|\.createCoreRouter[[:space:]]*\(|"(pluralName|kind)"[[:space:]]*:|\b(method|path)[[:space:]]*:[[:space:]]*["'](GET|POST|PUT|PATCH|DELETE|/))"#;
+// Search for literal calls only in files that also build parameterized URLs.
+const HELPER_URL: &str = r"`\$\{[^}]+\}/\$\{[[:alpha:]_$][[:alnum:]_$]*\}[?`#]";
+const HELPER_CALL: &str = r#"\b[[:alpha:]_$][[:alnum:]_$]*(<[^()]*>)?\([[:space:]]*["'`]"#;
+const EXCLUDES: [&str; 6] = [
+    ":(exclude)*.md",
+    ":(exclude)*.mdx",
     ":(exclude)*.min.js",
     ":(exclude)*.map",
     ":(exclude)*.lock",
@@ -96,7 +103,7 @@ fn scan_repo(label: String, target: Target, path: String, trust: &Path) -> RepoS
     let base = ["grep", "-n", "-I", "--untracked", "--no-color", "-z"];
     let routes: Vec<&str> = base
         .into_iter()
-        .chain(["-E", "-e", ROUTES, "--", "."])
+        .chain(["-E", "-e", ROUTES, "-e", FRAMEWORK_ROUTES, "--", "."])
         .chain(EXCLUDES)
         .collect();
     let calls: Vec<&str> = base
@@ -104,11 +111,33 @@ fn scan_repo(label: String, target: Target, path: String, trust: &Path) -> RepoS
         .chain(["-E", "-A5", "-e", CALLS, "-e", COMMANDS, "--", "."])
         .chain(EXCLUDES)
         .collect();
+    let helpers: Vec<&str> = base
+        .into_iter()
+        .chain([
+            "-E",
+            "-C5",
+            "--all-match",
+            "-e",
+            HELPER_URL,
+            "-e",
+            HELPER_CALL,
+            "--",
+            ":(glob)**/*.ts",
+            ":(glob)**/*.tsx",
+            ":(glob)**/*.js",
+            ":(glob)**/*.jsx",
+        ])
+        .chain(EXCLUDES)
+        .collect();
     let mut hits = Vec::new();
-    let result = grep(&runner, &path, &routes).and_then(|routes| {
-        let calls = grep(&runner, &path, &calls)?;
-        Ok(parse(&routes, &mut hits, false) || parse(&calls, &mut hits, true))
-    });
+    let result = (|| {
+        if parse(&grep(&runner, &path, &routes)?, &mut hits, false)
+            || parse(&grep(&runner, &path, &calls)?, &mut hits, true)
+        {
+            return Ok(true);
+        }
+        Ok(parse(&grep(&runner, &path, &helpers)?, &mut hits, true))
+    })();
     let (truncated, error) = match result {
         Ok(truncated) => (truncated, None),
         Err(error) => {

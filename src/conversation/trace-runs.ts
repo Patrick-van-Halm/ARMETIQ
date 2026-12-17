@@ -50,7 +50,15 @@ const metaLabels: Record<string, string> = {
   tokensAfter: "tokens after",
   contextTokens: "context tokens",
   sessionTokens: "session tokens",
+  intermediate: "intermediate reply",
 };
+
+/** e.g. "ACP session continued" or "new ACP session (request changed)". */
+function formatContinuation(reason: string) {
+  if (reason === "continued") return "ACP session continued";
+  if (reason === "initial") return "new ACP session";
+  return `new ACP session (${reason.replaceAll("-", " ")})`;
+}
 
 /** Formats recorded labels and numbers for display, e.g. "thinking 1.2 s". */
 export function formatMeta(meta: TraceEvent["meta"]): string[] {
@@ -61,6 +69,8 @@ export function formatMeta(meta: TraceEvent["meta"]): string[] {
       const label =
         metaLabels[key] ??
         key.replace(/[A-Z]/g, (letter) => ` ${letter.toLowerCase()}`);
+      if (key === "continuation" && typeof value === "string")
+        return formatContinuation(value);
       if (value === true) return label;
       if (typeof value === "number")
         return `${label} ${

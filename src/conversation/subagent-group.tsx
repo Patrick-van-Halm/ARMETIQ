@@ -1,4 +1,4 @@
-import { Bot, ChevronRight, FolderGit2 } from "lucide-react";
+import { Bot, ChevronRight, FolderGit2, Users } from "lucide-react";
 import {
   createContext,
   type ReactNode,
@@ -7,7 +7,12 @@ import {
   useMemo,
   useState,
 } from "react";
-import type { TimelineItem, ToolActivity } from "../engine/pi-events";
+import type {
+  SubagentReport,
+  TimelineItem,
+  ToolActivity,
+} from "../engine/pi-events";
+import { AgentFlowGroup } from "./agent-flow-group";
 import { Markdown } from "./lazy-markdown";
 import {
   groupWorkers,
@@ -22,6 +27,7 @@ import {
   SubagentRowView,
   subagentDetails,
   subagentLabel,
+  workerLabel,
 } from "./subagent-row";
 import { SubagentTranscript } from "./subagent-transcript";
 import { ToolRuntime } from "./tool-runtime";
@@ -41,9 +47,13 @@ export function SubagentRow({ item }: { item: ToolActivity }) {
   return (
     <SubagentRowView
       label={
-        repo ? String(args.repo).replace(/^\d+:/, "") : subagentLabel(id, name)
+        repo
+          ? String(args.repo).replace(/^\d+:/, "")
+          : subagent?.caseName
+            ? workerLabel(subagent)
+            : subagentLabel(id, name)
       }
-      details={subagentDetails(subagent)}
+      details={subagentDetails(subagent, task)}
       summary={task}
       status={item.replayedTaskId && repo ? "Report reused" : status}
       tone={
@@ -144,14 +154,47 @@ export function SubagentGroup({
   items: SubagentItem[];
   nested?: boolean;
 }) {
+  const flows = new Map<string, SubagentReport[]>();
+  const workers: SubagentItem[] = [];
+  for (const item of items) {
+    const runId = item.kind === "subagent-report" && item.run.flow?.runId;
+    if (runId && item.kind === "subagent-report")
+      flows.set(runId, [...(flows.get(runId) ?? []), item]);
+    else workers.push(item);
+  }
+  if (!flows.size) return <WorkerGroup items={items} nested={nested} />;
+  return (
+    <div className="min-w-0 space-y-2">
+      {[...flows].map(([runId, reports]) => (
+        <AgentFlowGroup key={runId} reports={reports} />
+      ))}
+      {workers.length > 0 && <WorkerGroup items={workers} nested={nested} />}
+    </div>
+  );
+}
+
+function WorkerGroup({
+  items,
+  nested,
+}: {
+  items: SubagentItem[];
+  nested: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const session = useContext(WorkerStatesContext);
   const entries = useMemo(() => groupWorkers(items, session), [items, session]);
   const repos = items.every((item) =>
     item.kind === "tool" ? item.name === "repo_work" : Boolean(item.run.repo),
   );
-  const title = repos ? "Repository work" : "Subagents";
-  const Icon = repos ? FolderGit2 : Bot;
+  const team =
+    !repos &&
+    items.some((item) =>
+      Boolean(
+        item.kind === "tool" ? item.subagent?.caseName : item.run.caseName,
+      ),
+    );
+  const title = repos ? "Repository work" : team ? "Agent team" : "Subagents";
+  const Icon = repos ? FolderGit2 : team ? Users : Bot;
   const compact = entries.length > 1;
   const shown =
     compact && !open

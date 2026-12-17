@@ -136,6 +136,26 @@ test("a reloaded model error keeps its specific event name", async () => {
   assert.ok(stored.rows.some(({ name, status }) => name === "Model response failed" && status === "error"));
 });
 
+test("ACP replies record turn usage, not context occupancy, and survive reload", async () => {
+  prompt();
+  const occupancy = { input: 90_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 90_000, cost: { total: 0 } };
+  const reply = (usage) => emit("message_end", { message: { role: "assistant", stopReason: "stop", usage } });
+  reply({ ...occupancy, armetiqTurnUsage: null, armetiqIntermediate: true, armetiqContinuation: "continued" });
+  reply({ ...occupancy, armetiqTurnUsage: { input: 12, output: 3, cacheRead: 40, cacheWrite: 1 }, armetiqContinuation: "no-secret" });
+  reply({ ...occupancy, input: 7, armetiqContinuation: undefined });
+  native.load_session_telemetry = () => [{ sessionId, rows: trace.getTrace(sessionId) }];
+  const [stored] = await loadTraces();
+  const models = stored.rows.filter(({ kind }) => kind === "model");
+  assert.deepEqual(models.map(({ usage }) => usage), [
+    undefined,
+    { input: 12, output: 3, cacheRead: 40, cacheWrite: 1 },
+    { input: 7, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 90_000, cost: 0 },
+  ]);
+  assert.equal(models[0].meta.intermediate, true);
+  assert.equal(models[0].meta.continuation, "continued");
+  assert.equal(models[1].meta.continuation, undefined);
+});
+
 test("worker lifecycle survives the delegation receipt but not the engine exit", () => {
   prompt();
   const toolCallId = "private-rpc-id";

@@ -139,7 +139,7 @@ export async function offerLanguageServerSetup({ cwd, servers, navigator, ctx, s
   const declined = readDeclined(home);
   if (!keys.length || keys.every((key) => declined[plan.workspace]?.includes(key))) return;
   signal?.throwIfAborted();
-  const approved = await ctx.ui.confirm("Set up code intelligence for this project?", describePlan(plan, home), { signal });
+  const approved = await ctx.ui.confirm("armetiq-code-trust:Set up code intelligence for this project?", describePlan(plan, home), { signal });
   if (approved !== true) {
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, "declined.json"), JSON.stringify({ ...declined, [plan.workspace]: keys }, null, 2));

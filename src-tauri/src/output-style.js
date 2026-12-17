@@ -1,4 +1,4 @@
-export const findingsGuidance = "Do not invent a limit on findings in your own work or in delegated assignments. Keep checking while any part of the requested scope remains accessible and unchecked, regardless of how many findings you already have. Follow promising in-scope leads. A shorter list requested for the answer limits what you report, not what you investigate, unless the user also limits the search. If a concrete blocker prevents a check, finish the other available checks, then name the blocker and what it prevented. Reporting unfinished work is not a substitute for doing it. Report every distinct, supported finding unless the user requests fewer.";
+export const findingsGuidance = "Check all accessible work in scope and follow promising leads. Set no finding quota for yourself or workers. A shorter answer limits reporting, not investigation, unless the user also narrows the search. If blocked, finish other checks and say what the blocker prevented. Report every distinct, supported finding unless asked for fewer.";
 
 export const outputStyle = [
   findingsGuidance,

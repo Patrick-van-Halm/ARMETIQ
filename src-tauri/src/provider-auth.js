@@ -152,11 +152,22 @@ function loginMethods(provider) {
 }
 
 export default function (pi) {
+  // Remote engines pin agent versions at launch; the host only needs to refresh sessions using one.
+  if (process.env.ARMETIQ_REMOTE_AGENTS) {
+    const reportProvider = (_event, ctx) => {
+      ctx.ui.notify(`armetiq-active-provider:${ctx.model?.provider ?? ""}`);
+    };
+    pi.on("session_start", reportProvider);
+    pi.on("model_select", reportProvider);
+  }
+
   const exe = process.env.ARMETIQ_VAULT_EXE;
   if (!exe) return;
 
   let installed;
   let active;
+  // Stored sign-ins load when a session starts; model lists are incomplete until then.
+  let loading;
   const hasOverlay = (runtime) => installed?.runtime === runtime && installed?.store === runtime?.credentials?.store && !!installed;
 
   pi.on("session_start", async (_event, ctx) => {
@@ -176,7 +187,8 @@ export default function (pi) {
         if (credentials.store !== store) return;
         installed = { runtime, store };
       }
-      await runtime.refresh({ allowNetwork: false });
+      loading = runtime.refresh({ allowNetwork: false });
+      await loading;
     } catch {
       // Suppress upstream errors. The command checks the overlay and vault before prompting.
     }
@@ -195,9 +207,10 @@ export default function (pi) {
   pi.registerCommand("armetiq-providers", {
     description: "List model providers for ARMETIQ settings",
     handler: async (args, ctx) => {
-      const respond = (value) => ctx.ui.notify(`armetiq-providers:${JSON.stringify(value)}`);
+      const [requestId, action, id] = (args ?? "").trim().split(/\s+/);
+      if (!/^armetiq-settings-[0-9a-f-]{36}$/.test(requestId)) return;
+      const respond = (value) => ctx.ui.notify(`armetiq-providers:${requestId}:${JSON.stringify(value)}`);
       const runtime = ctx.modelRegistry?.runtime;
-      const [action, id] = (args ?? "").trim().split(/\s+/);
       if (action === "mcp-status") {
         // Observe the active checkout only; this does not launch a server or call a tool.
         const tools = pi.getAllTools();
@@ -215,7 +228,9 @@ export default function (pi) {
               return respond({ error: "No ARMETIQ-managed credential was found for this provider." });
             }
             await installed.store.removeManaged(id);
+            pi.events.emit("armetiq:usage-auth-changed", { provider: id });
           }
+          await loading?.catch(() => {});
           await runtime.refresh({ allowNetwork: false });
           return respond({ ok: true });
         } catch {
@@ -256,6 +271,7 @@ export default function (pi) {
       const result = (success, message) => emit(ctx, { kind: "result", success, message });
       let method;
       let hadActiveModel;
+      let provider;
       try {
         const runtime = ctx.modelRegistry?.runtime;
         if (!hasOverlay(runtime)) return result(false, bridgeUnavailable);
@@ -269,7 +285,7 @@ export default function (pi) {
         const requested = args?.trim();
         const fixed = requested ? [...providers.values()].find((entry) => entry.id === requested) : undefined;
         if (requested && !fixed) return result(false, "Provider is no longer available. Try again.");
-        let provider = fixed ?? (providers.size === 1 ? providers.values().next().value : undefined);
+        provider = fixed ?? (providers.size === 1 ? providers.values().next().value : undefined);
 
         for (;;) {
           step = new AbortController();
@@ -333,6 +349,7 @@ export default function (pi) {
               },
               notify: (event) => { if (!signal.aborted) progress(ctx, event); },
             });
+            pi.events.emit("armetiq:usage-auth-changed", { provider: provider.id });
             break;
           } catch (error) {
             if (!rewind || controller.signal.aborted) throw error;
@@ -356,6 +373,7 @@ export default function (pi) {
         result(true, "Provider connected.");
       } catch (error) {
         if (error?.name === "CredentialSynchronizationError") {
+          if (provider) pi.events.emit("armetiq:usage-auth-changed", { provider: provider.id });
           return result(true, "Sign-in saved. Restart the session to refresh available models.");
         }
         if (controller.signal.aborted) return result(false, cancelled);

@@ -8,6 +8,7 @@ const prefix = "armetiq-research:";
 export function handleResearchRequest(
   event: Record<string, unknown>,
   target: { sessionId: string; processId: string },
+  profile: string,
   isActive: () => boolean,
 ) {
   if (
@@ -35,6 +36,7 @@ export function handleResearchRequest(
             search[2],
             Number(search[1]),
             isActive,
+            profile,
           );
         } else {
           const input = request.slice("scrape:".length);
@@ -46,7 +48,12 @@ export function handleResearchRequest(
             throw new Error(
               "Rendered research requires an HTTP or HTTPS address.",
             );
-          result = await collectBrowserPage(url.href, undefined, isActive);
+          result = await collectBrowserPage(
+            url.href,
+            undefined,
+            isActive,
+            profile,
+          );
         }
       } catch (error) {
         result = {

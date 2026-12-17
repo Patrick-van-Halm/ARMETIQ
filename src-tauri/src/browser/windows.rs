@@ -1,9 +1,11 @@
 pub(super) mod annotate;
+pub(crate) mod cleanup;
 pub(super) mod devtools;
 mod downloads;
 pub(super) mod emulation;
 pub(super) mod find;
 pub(super) mod interact;
+mod render;
 mod tab_session;
 pub(super) mod tabs;
 
@@ -11,7 +13,7 @@ use super::{Bounds, BrowserState, EmulatedViewport, History, Page, SearchResult,
 use serde::Deserialize;
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -41,13 +43,26 @@ thread_local! {
     static RESEARCH: RefCell<Option<Browser>> = const { RefCell::new(None) };
 }
 
+const DEFAULT_SIZE: (f64, f64) = (1280.0, 800.0);
+
+#[derive(Clone, Copy, PartialEq)]
+struct Placement {
+    rendering: bool,
+    position: Option<(f64, f64)>,
+    size: (f64, f64),
+}
+
 struct Browser {
     view: WebView,
+    placement: Cell<Option<Placement>>,
+    render_users: Cell<u32>,
+    research_owner: RefCell<Option<String>>,
     session: Rc<Session>,
 }
 
 struct Session {
     app: tauri::AppHandle,
+    project: Weak<tabs::Project>,
     // The user's tab number; 0 for the research browser.
     id: u32,
     state: RefCell<BrowserState>,
@@ -82,21 +97,14 @@ impl Session {
             let _ = self.app.emit_to("main", "research-browser-state", snapshot);
             return;
         }
-        if !self.dedicated && !snapshot.loading {
-            tabs::save(&self.app);
-        }
-        let active = tabs::ACTIVE.get() == self.id;
-        let tab = tabs::tab_info(self, &snapshot, active, tabs::AGENT.get() == self.id);
-        let _ = self.app.emit_to("main", "browser-tab", tab);
-        if tabs::agent_id() == self.id {
-            let _ = self
-                .app
-                .emit_to("main", "agent-browser-state", snapshot.clone());
-        }
-        if active {
-            let _ = self.app.emit_to("main", "browser-state", snapshot);
+        if let Some(project) = self.project.upgrade() {
+            project.publish_state(self, snapshot);
         }
     }
+}
+
+fn profile_path(webview: &std::path::Path, profile: &str) -> std::path::PathBuf {
+    webview.join("browser-profiles").join(profile)
 }
 
 fn browser_error(error: impl std::fmt::Display) -> String {
@@ -127,9 +135,35 @@ pub async fn on_main<T: Send + 'static>(
     rx.await.map_err(browser_error)?
 }
 
-pub fn status(view: View) -> BrowserState {
+/// The project key travels with every main-thread step, not with the visible browser.
+pub(super) struct Request {
+    window: WebviewWindow,
+    profile: Option<String>,
+}
+
+impl Request {
+    pub(super) fn new(window: WebviewWindow, profile: Option<String>) -> Result<Self, String> {
+        if let Some(profile) = &profile {
+            super::validate_profile(profile)?;
+        }
+        Ok(Self { window, profile })
+    }
+
+    pub(super) async fn on_main<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&WebviewWindow, &Rc<tabs::Project>) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let profile = self.profile.clone();
+        on_main(self.window.clone(), move |window| {
+            job(window, &tabs::project(profile.as_deref()))
+        })
+        .await
+    }
+}
+
+pub fn status(project: &tabs::Project, view: View) -> BrowserState {
     if view != View::Research {
-        return tabs::status(view == View::Agent);
+        return project.status(view == View::Agent);
     }
     RESEARCH.with_borrow(|browser| {
         browser
@@ -141,17 +175,26 @@ pub fn status(view: View) -> BrowserState {
 }
 
 fn with_view<T>(
+    project: &tabs::Project,
     view: View,
     job: impl FnOnce(&WebView, &Session) -> Result<T, String>,
 ) -> Result<T, String> {
+    with_browser(project, view, |tab| job(&tab.view, &tab.session))
+}
+
+fn with_browser<T>(
+    project: &tabs::Project,
+    view: View,
+    job: impl FnOnce(&Browser) -> Result<T, String>,
+) -> Result<T, String> {
     if view != View::Research {
-        return tabs::with_tab(view == View::Agent, |tab| job(&tab.view, &tab.session));
+        return project.with_tab(view == View::Agent, job);
     }
     RESEARCH.with_borrow(|browser| {
         let browser = browser
             .as_ref()
             .ok_or("Open a page in the browser first.")?;
-        job(&browser.view, &browser.session)
+        job(browser)
     })
 }
 
@@ -167,10 +210,10 @@ pub fn layout(bounds: Option<Bounds>, research: bool) -> Result<(), String> {
     }
     let research_bounds = if research {
         // The research view covers the pane, so no user tab may show over it.
-        tabs::set_bounds(None)?;
+        tabs::current().set_bounds(None)?;
         bounds
     } else {
-        tabs::set_bounds(
+        tabs::current().set_bounds(
             bounds
                 .as_ref()
                 .map(|bounds| (bounds.x, bounds.y, bounds.width, bounds.height)),
@@ -181,45 +224,46 @@ pub fn layout(bounds: Option<Bounds>, research: bool) -> Result<(), String> {
         let Some(browser) = slot else {
             return Ok(());
         };
-        if let Some(bounds) = research_bounds {
-            browser
-                .view
-                .set_bounds(Rect {
-                    position: LogicalPosition::new(bounds.x, bounds.y).into(),
-                    size: LogicalSize::new(bounds.width, bounds.height).into(),
-                })
-                .map_err(browser_error)?;
-            browser.view.set_visible(true).map_err(browser_error)
-        } else {
-            browser.view.set_visible(false).map_err(browser_error)
+        match research_bounds {
+            Some(bounds) => {
+                browser.place(Some((bounds.x, bounds.y)), (bounds.width, bounds.height))
+            }
+            None => {
+                let size = browser.placement.get().map_or(DEFAULT_SIZE, |p| p.size);
+                browser.place(None, size)
+            }
         }
     })
 }
 
 pub fn navigate(
     window: &WebviewWindow,
+    project: &Rc<tabs::Project>,
     url: &Url,
     research: bool,
     new_tab: bool,
     agent: bool,
 ) -> Result<(), String> {
     if !research && agent {
-        return tabs::agent_open(window, url, new_tab).map(drop);
+        return project.agent_open(window, Some(url), new_tab).map(drop);
     }
     if !research {
-        return tabs::open(window, Some(url), new_tab).map(drop);
+        return project.open(window, Some(url), new_tab).map(drop);
     }
     if RESEARCH.with_borrow(Option::is_none) {
-        let browser = Browser::new(window, true, 0, false)?;
+        let browser = Browser::new(window, 0, false, None)?;
+        browser.place(None, DEFAULT_SIZE)?;
         RESEARCH.with_borrow_mut(|slot| *slot = Some(browser));
     }
-    with_view(View::Research, |view, _| {
-        view.load_url(url.as_str()).map_err(browser_error)
+    with_browser(project, View::Research, |browser| {
+        browser.research_owner.replace(Some(project.key.clone()));
+        browser.refresh_placement()?;
+        browser.view.load_url(url.as_str()).map_err(browser_error)
     })
 }
 
 pub fn history(action: History) -> Result<(), String> {
-    with_view(View::User, |view, session| {
+    with_view(&tabs::current(), View::User, |view, session| {
         session.require_user_input()?;
         let core = view.webview();
         // WebView2 is only accessed on the owning UI thread.
@@ -241,12 +285,13 @@ struct Extracted {
 }
 
 pub async fn page(
-    window: WebviewWindow,
+    request: Request,
     navigation_id: Option<u64>,
     view: View,
 ) -> Result<Page, String> {
+    let _render = request.render(view).await?;
     extract(
-        window,
+        &request,
         view,
         navigation_id,
         include_str!("../browser_page.js").into(),
@@ -265,11 +310,12 @@ pub async fn page(
 }
 
 pub async fn search_results(
-    window: WebviewWindow,
+    request: Request,
     navigation_id: u64,
 ) -> Result<Vec<SearchResult>, String> {
+    let _render = request.render(View::Research).await?;
     extract(
-        window,
+        &request,
         View::Research,
         Some(navigation_id),
         include_str!("../browser_search_results.js").into(),
@@ -308,64 +354,78 @@ pub async fn search_results(
 }
 
 async fn extract<T: Send + 'static>(
-    window: WebviewWindow,
+    request: &Request,
     view: View,
     navigation_id: Option<u64>,
     script: std::borrow::Cow<'static, str>,
     parse: impl Fn(&BrowserState, &str) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    extract_guarded(window, view, navigation_id, None, script, parse).await
+    extract_guarded(request, view, navigation_id, None, script, parse).await
+}
+
+enum ExtractGuard {
+    Screenshot(u64),
+    Interaction(u64),
 }
 
 async fn extract_guarded<T: Send + 'static>(
-    window: WebviewWindow,
+    request: &Request,
     view: View,
     navigation_id: Option<u64>,
-    screenshot_target: Option<u64>,
+    guard: Option<ExtractGuard>,
     script: std::borrow::Cow<'static, str>,
     parse: impl Fn(&BrowserState, &str) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = oneshot::channel();
-    on_main(window, move |_| {
-        with_view(view, |view, session| {
-            if let Some(target) = screenshot_target {
-                session.require_user_input()?;
-                if session.revision.load(Ordering::Relaxed) != target {
-                    return Err("The annotated screenshot is from a different page.".into());
+    request
+        .on_main(move |_, project| {
+            with_view(project, view, |view, session| {
+                let expected = session.revision.load(Ordering::Relaxed);
+                match guard {
+                    Some(ExtractGuard::Screenshot(target)) => {
+                        session.require_user_input()?;
+                        if expected != target {
+                            return Err("The annotated screenshot is from a different page.".into());
+                        }
+                    }
+                    Some(ExtractGuard::Interaction(target)) if expected != target => {
+                        return Err(
+                            "The page changed while performing the action. Try again.".into()
+                        );
+                    }
+                    _ => {}
                 }
-            }
-            let state = session.state.borrow().clone();
-            if state.loading {
-                return Err("Wait for a page to finish loading before reading it.".into());
-            }
-            if let Some(error) = state.error {
-                return Err(error);
-            }
-            if state.url.is_empty() {
-                return Err("Open a page in the browser before reading it.".into());
-            }
-            if navigation_id.is_some() && navigation_id != state.navigation_id {
-                return Err("The browser moved to a different page.".into());
-            }
-            let revision = session.revision.clone();
-            let expected = revision.load(Ordering::Relaxed);
-            let tx = Cell::new(Some(tx));
-            view.evaluate_script_with_callback(&script, move |raw| {
-                let result = if revision.load(Ordering::Relaxed) != expected {
-                    Err("The page changed while it was being read. Try again.".into())
-                } else if raw.len() > 2_000_000 {
-                    Err("The page returned too much content.".into())
-                } else {
-                    parse(&state, &raw)
-                };
-                if let Some(tx) = tx.take() {
-                    let _ = tx.send(result);
+                let state = session.state.borrow().clone();
+                if state.loading {
+                    return Err("Wait for a page to finish loading before reading it.".into());
                 }
+                if let Some(error) = state.error {
+                    return Err(error);
+                }
+                if state.url.is_empty() {
+                    return Err("Open a page in the browser before reading it.".into());
+                }
+                if navigation_id.is_some() && navigation_id != state.navigation_id {
+                    return Err("The browser moved to a different page.".into());
+                }
+                let revision = session.revision.clone();
+                let tx = Cell::new(Some(tx));
+                view.evaluate_script_with_callback(&script, move |raw| {
+                    let result = if revision.load(Ordering::Relaxed) != expected {
+                        Err("The page changed while it was being read. Try again.".into())
+                    } else if raw.len() > 2_000_000 {
+                        Err("The page returned too much content.".into())
+                    } else {
+                        parse(&state, &raw)
+                    };
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(result);
+                    }
+                })
+                .map_err(browser_error)
             })
-            .map_err(browser_error)
         })
-    })
-    .await?;
+        .await?;
     tokio::time::timeout(Duration::from_secs(10), rx)
         .await
         .map_err(|_| "Reading the page timed out.".to_string())?
@@ -391,23 +451,78 @@ fn set_input_enabled(view: &WebView, enabled: bool) -> Result<(), String> {
 }
 
 impl Browser {
+    fn shown(&self) -> bool {
+        self.placement.get().is_some_and(|p| p.position.is_some())
+    }
+
+    fn refresh_placement(&self) -> Result<(), String> {
+        if let Some(placement) = self.placement.get() {
+            self.place(placement.position, placement.size)?;
+        }
+        Ok(())
+    }
+
+    fn rendering(&self) -> bool {
+        self.placement.get().is_some_and(|p| p.rendering)
+    }
+
+    fn place(&self, position: Option<(f64, f64)>, size: (f64, f64)) -> Result<(), String> {
+        let shown = position.is_some();
+        let (width, height) = match (position, self.session.viewport.get()) {
+            (None, Some(viewport)) => (f64::from(viewport.width), f64::from(viewport.height)),
+            _ => size,
+        };
+        // Hiding WebView2 stops animation frames. Keep it painting left of the client area.
+        let (x, y) = position.unwrap_or((-width - 1.0, 0.0));
+        // Keep the agent's target live between actions, including while its project is parked.
+        // Only on-screen tabs receive input; other idle tabs can still stop painting.
+        let rendering = shown
+            || self
+                .research_owner
+                .borrow()
+                .as_deref()
+                .is_some_and(tabs::running)
+            || self
+                .session
+                .project
+                .upgrade()
+                .is_some_and(|project| project.renders_for_agent(self.session.id));
+        let placement = Placement {
+            rendering,
+            position,
+            size: (width, height),
+        };
+        if self.placement.get() == Some(placement) {
+            return Ok(());
+        }
+        if !self.session.research {
+            let enabled = shown && self.session.lock_owner.borrow().is_none();
+            set_input_enabled(&self.view, enabled)?;
+        }
+        self.view
+            .set_bounds(Rect {
+                position: LogicalPosition::new(x, y).into(),
+                size: LogicalSize::new(width, height).into(),
+            })
+            .map_err(browser_error)?;
+        if self.rendering() != rendering && self.render_users.get() == 0 {
+            self.view.set_visible(rendering).map_err(browser_error)?;
+        }
+        self.placement.set(Some(placement));
+        Ok(())
+    }
+
     fn new(
         window: &WebviewWindow,
-        research: bool,
         id: u32,
         dedicated: bool,
+        project: Option<&Rc<tabs::Project>>,
     ) -> Result<Self, String> {
-        let data = window
-            .app_handle()
-            .path()
-            .app_data_dir()
-            .map_err(browser_error)?
-            .join("webview");
-        // The user's browser keeps sign-ins per project; research browsing stays private.
-        let data = if research {
-            data.join("research-browser")
-        } else {
-            data.join("browser-profiles").join(tabs::profile_dir())
+        let research = project.is_none();
+        let data = crate::app_data(window.app_handle())?.join("webview");
+        let data = match project {
+            None => data.join("research-browser"),
+            Some(project) => profile_path(&data, &tabs::profile_dir(&project.key)),
         };
         let mut context = wry::WebContext::new(Some(data));
         // A raw child has no Tauri IPC, command permissions, host objects or application storage.
@@ -427,6 +542,7 @@ impl Browser {
         }
         let session = Rc::new(Session {
             app: window.app_handle().clone(),
+            project: project.map_or_else(Weak::new, Rc::downgrade),
             id,
             state: RefCell::new(BrowserState::default()),
             // Each tab counts from its own base, so a check never mistakes another tab for this one.
@@ -462,8 +578,13 @@ impl Browser {
                     .map_err(browser_error)?;
                 research_restrictions(&core).map_err(browser_error)?;
             }
-            register_restrictions(&core, research, id, window.app_handle())
-                .map_err(browser_error)?;
+            register_restrictions(
+                &core,
+                project.map(|project| project.key.clone()),
+                id,
+                window.app_handle(),
+            )
+            .map_err(browser_error)?;
             register_status_events(&core, &session).map_err(browser_error)?;
             downloads::register(&core, &session).map_err(browser_error)?;
             if !research {
@@ -472,13 +593,19 @@ impl Browser {
                 let _ = find::wire_shortcut(&view.controller(), &session);
             }
         }
-        Ok(Self { view, session })
+        Ok(Self {
+            view,
+            session,
+            placement: Cell::new(None),
+            render_users: Cell::new(0),
+            research_owner: RefCell::new(None),
+        })
     }
 }
 
 unsafe fn register_restrictions(
     core: &ICoreWebView2,
-    research: bool,
+    profile: Option<String>,
     opener: u32,
     app: &tauri::AppHandle,
 ) -> windows_core::Result<()> {
@@ -495,7 +622,7 @@ unsafe fn register_restrictions(
                     args.IsUserInitiated(&mut user)?;
                     // Sites often open a fetched PDF as a blob after an await, which drops the user gesture.
                     let target = Url::parse(&uri).ok().filter(|url| {
-                        !research
+                        profile.is_some()
                             && url.scheme() != "file"
                             && downloads::viewable(url, false)
                             && (user.as_bool() || url.scheme() == "blob")
@@ -503,7 +630,7 @@ unsafe fn register_restrictions(
                     // A blob belongs to its page, so it stays in this tab; other links open a new tab.
                     if let Some(url) = target.as_ref().filter(|url| url.scheme() == "blob") {
                         core.Navigate(&HSTRING::from(url.as_str()))?;
-                    } else if let Some(url) = target {
+                    } else if let (Some(url), Some(profile)) = (target, profile.clone()) {
                         let app = app.clone();
                         // Building a WebView inside another's event handler would re-enter it,
                         // so the tab opens from a later main-thread task.
@@ -513,7 +640,7 @@ unsafe fn register_restrictions(
                                 let Some(window) = app.get_webview_window("main") else {
                                     return;
                                 };
-                                let _ = tabs::popup(&window, opener, &url);
+                                let _ = tabs::popup(&window, &profile, opener, &url);
                             });
                         });
                     }

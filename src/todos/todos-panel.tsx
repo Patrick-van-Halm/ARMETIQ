@@ -187,7 +187,7 @@ export function TodosPanel({
   return (
     <aside
       aria-labelledby="todos-heading"
-      className="flex min-h-0 w-[min(18rem,40%)] shrink-0 flex-col border-l border-border"
+      className="flex min-h-0 min-w-0 flex-1 flex-col"
     >
       {groupTodo && (
         <WorktreeDialog

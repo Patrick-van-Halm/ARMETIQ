@@ -6,7 +6,8 @@ import { type CSSProperties, type ReactNode, useRef, useState } from "react";
 const inset = { x: 9, y: 5 };
 
 /** Single-line text that truncates, and extends in place to its full length on
- * hover when it is cut off. Use instead of `title` on truncated labels. */
+ * hover when it is cut off. Use instead of `title` on truncated labels.
+ * The extended label ignores the pointer so clicks reach the control beneath. */
 export function ExtendingText({
   className,
   children,
@@ -42,13 +43,14 @@ export function ExtendingText({
         </Tooltip.Trigger>
         <Tooltip.Portal>
           <Tooltip.Content
+            data-hover-card
             side="bottom"
             align="start"
             sideOffset={-((open?.height ?? 0) + inset.y)}
             alignOffset={-inset.x}
             collisionPadding={8}
             style={open?.style}
-            className="z-50 max-w-[min(40rem,calc(100vw-1rem))] animate-extend rounded-md border border-border bg-popover px-2 py-1 wrap-anywhere shadow-md motion-reduce:animate-none"
+            className="pointer-events-none z-50 max-w-[min(40rem,calc(100vw-1rem))] animate-extend rounded-md border border-border bg-popover px-2 py-1 wrap-anywhere shadow-md motion-reduce:animate-none"
           >
             {children}
           </Tooltip.Content>

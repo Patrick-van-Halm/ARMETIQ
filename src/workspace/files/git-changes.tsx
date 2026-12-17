@@ -134,24 +134,36 @@ export function ChangeSummary({
           type="button"
           aria-expanded={open}
           aria-controls={listId}
-          className="-ml-1 flex max-w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 whitespace-nowrap hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className={cn(
+            "flex max-w-full min-w-0 items-center whitespace-nowrap rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            reply
+              ? "min-h-8 w-full gap-2 px-2 hover:bg-accent/60 focus-visible:ring-inset"
+              : "-ml-1 gap-1.5 px-1 py-0.5 hover:bg-muted/60 hover:text-foreground",
+          )}
           onClick={() => setOpen((value) => !value)}
         >
           <ChevronRight
             aria-hidden="true"
             className={cn("size-3.5 transition-transform", open && "rotate-90")}
           />
-          <span className="min-w-0 truncate">
+          {reply && (
+            <span className="shrink-0 font-medium text-foreground">
+              Changes
+            </span>
+          )}
+          <span className={cn("min-w-0 truncate", reply && "flex-1 text-left")}>
             {files.length}
             {moreFiles ? "+" : ""}{" "}
             {reply
-              ? `${files.length === 1 ? "file" : "files"} edited in this reply`
+              ? files.length === 1
+                ? "file"
+                : "files"
               : `uncommitted ${files.length === 1 ? "file" : "files"}`}
           </span>
           <DiffStat
             added={added}
             deleted={deleted}
-            separator=" / "
+            separator={reply ? " " : " / "}
             partial={partial}
           />
         </button>
@@ -160,7 +172,7 @@ export function ChangeSummary({
         <ul
           id={listId}
           aria-label="Changed files"
-          className="mt-1 max-h-48 overflow-y-auto"
+          className={cn("max-h-48 overflow-y-auto", reply ? "pb-1" : "mt-1")}
         >
           {files.map((file) => (
             <li key={file.path}>
@@ -168,7 +180,11 @@ export function ChangeSummary({
                 type="button"
                 disabled={!onOpenFile}
                 aria-label={onOpenFile ? `Open ${file.path}` : undefined}
-                className="flex h-6 w-full min-w-0 items-center gap-2 rounded-md pr-1 pl-6 text-left enabled:hover:bg-muted/60 enabled:hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                className={cn(
+                  "flex h-6 w-full min-w-0 items-center gap-2 rounded-md text-left",
+                  "enabled:hover:bg-muted/60 enabled:hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                  reply ? "pr-2 pl-7.5" : "pr-1 pl-6",
+                )}
                 onClick={() => onOpenFile?.(file.path)}
               >
                 <span className="min-w-0 flex-1" dir="rtl">

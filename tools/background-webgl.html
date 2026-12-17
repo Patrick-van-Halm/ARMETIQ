@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Waiting for a WebGL frame</title>
+<canvas width="320" height="180"></canvas>
+<output>Open this as the agent's background tab. Without interacting, check that the frame count keeps increasing between captures. Finish or cancel the run and check that the title stays paused. Resume the agent or show the tab and check that frames advance from the paused count without a reload.</output>
+<script>
+  const canvas = document.querySelector('canvas');
+  const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+  if (!gl) {
+    document.title = 'WebGL unavailable';
+    throw new Error(document.title);
+  }
+  const pixel = new Uint8Array(4);
+  let frames = 0, last = 0, gap = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) document.title = `Paused at ${frames} frames`;
+    last = 0;
+  });
+  function draw(now) {
+    const red = frames % 2;
+    gl.clearColor(0, 0.5, 1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    // Alternate only the sampled pixel, not the whole visible canvas.
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(0, 0, 1, 1);
+    gl.clearColor(red, 0, 1 - red, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    if (pixel[0] !== red * 255 || pixel[2] !== (1 - red) * 255) {
+      document.title = 'Wrong WebGL pixel';
+      return;
+    }
+    if (last) gap = Math.max(gap, now - last);
+    last = now;
+    if (++frames % 30 === 0) {
+      document.title = `${frames} frames, max gap ${Math.round(gap)} ms`;
+      gap = 0;
+    }
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+</script>

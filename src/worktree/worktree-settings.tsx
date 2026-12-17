@@ -1,7 +1,10 @@
 import { useId, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { InlineError } from "../components/ui/inline-error";
+import type { Workspace } from "../engine/pi-events";
 import { desktopPreferences } from "../settings/desktop-preferences";
+
+import { ProjectWorktreeSettings } from "./project-worktree-settings";
 
 const defaultPrefix = "armetiq/";
 const prefixKey = "armetiq:worktree-branch-prefix";
@@ -52,7 +55,11 @@ export function saveWorktreeLabel(root: string, label: string, folder: string) {
   );
 }
 
-export function WorktreeSettings() {
+export function WorktreeSettings({
+  workspace,
+}: {
+  workspace: Workspace | null;
+}) {
   const id = useId();
   const [value, setValue] = useState(branchPrefix);
   const error = prefixError(value);
@@ -90,6 +97,7 @@ export function WorktreeSettings() {
         </code>
       </p>
       {error && <InlineError className="mt-3" message={error} />}
+      <ProjectWorktreeSettings workspace={workspace} />
     </section>
   );
 }

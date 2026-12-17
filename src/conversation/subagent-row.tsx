@@ -8,6 +8,7 @@ import {
 import { ExtendingText } from "@/components/ui/extending-text";
 import type { SubagentRun } from "../engine/pi-events";
 import { formatEffort } from "../engine/pi-workspace-state";
+import { modelText } from "./agent-flow-view";
 
 const compactTokens = new Intl.NumberFormat(undefined, { notation: "compact" });
 const speedLabels = {
@@ -20,9 +21,33 @@ export function subagentLabel(id: string | null | undefined, name?: string) {
   return id ? `Subagent ${id}${name ? `: ${name}` : ""}` : name || "Subagent";
 }
 
-export function subagentDetails(run: SubagentRun | undefined) {
+/** A repo worker by its repo, a flow or profile case by its case name, others by number and name. */
+export function workerLabel(
+  run: Pick<SubagentRun, "id" | "name" | "repo" | "flow" | "caseName">,
+) {
+  return (
+    run.repo ??
+    run.flow?.name ??
+    run.caseName ??
+    subagentLabel(run.id, run.name)
+  );
+}
+
+/** A case worker's task title, when it adds something to the case-name label. */
+export function caseTaskTitle(
+  run: Pick<SubagentRun, "name" | "repo" | "flow" | "caseName"> | undefined,
+) {
+  if (!run || run.repo) return undefined;
+  const label = run.flow?.name ?? run.caseName;
+  return label && run.name && run.name !== label ? run.name : undefined;
+}
+
+/** `task` is the summary line already shown, so a title it starts with is left out. */
+export function subagentDetails(run: SubagentRun | undefined, task = "") {
+  const title = caseTaskTitle(run);
   return [
-    run?.model,
+    title && !task.startsWith(title) && title,
+    run && modelText(run),
     run?.effort && `${formatEffort(run.effort)} effort`,
     run?.speed && `${speedLabels[run.speed]} speed`,
     run?.tokens !== undefined && `${compactTokens.format(run.tokens)} tokens`,

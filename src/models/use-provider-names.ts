@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
 import type { ProviderEntry } from "../engine/pi-workspace-state";
 
-/** Display names for provider IDs; falls back to the ID until the catalog loads. */
-export function useProviderNames(
+export function useProviderCatalog(
   ready: boolean,
-  providerCount: number,
+  modelCount: number,
   listProviders: () => Promise<ProviderEntry[]>,
+  revision = 0,
 ) {
   const [catalog, setCatalog] = useState<ProviderEntry[]>([]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reload names when connected providers change
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refresh when models or the provider connection change
   useEffect(() => {
     if (!ready) return;
     let current = true;
@@ -16,12 +16,28 @@ export function useProviderNames(
       (entries) => {
         if (current) setCatalog(entries);
       },
-      // Pickers keep showing provider IDs, which still identify each group.
-      () => undefined,
+      () => {
+        if (current) setCatalog([]);
+      },
     );
     return () => {
       current = false;
     };
-  }, [ready, providerCount, listProviders]);
+  }, [ready, modelCount, listProviders, revision]);
+  return catalog;
+}
+
+/** Display names for provider IDs; falls back to the ID until the catalog loads. */
+export function providerNameLookup(catalog: ProviderEntry[]) {
   return (id: string) => catalog.find((entry) => entry.id === id)?.name ?? id;
+}
+
+export function useProviderNames(
+  ready: boolean,
+  modelCount: number,
+  listProviders: () => Promise<ProviderEntry[]>,
+) {
+  return providerNameLookup(
+    useProviderCatalog(ready, modelCount, listProviders),
+  );
 }

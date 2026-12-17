@@ -16,12 +16,12 @@ export function browserSearchText(
 export async function readBrowserText(
   navigationId?: number,
   research = false,
-  agent = false,
+  profile?: string,
 ) {
   const { url, title, html, truncated } = await getBrowserPage(
     navigationId,
     research,
-    agent,
+    profile,
   );
   return { url, title, truncated, text: htmlToText(html, url).text };
 }

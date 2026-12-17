@@ -1,4 +1,4 @@
-import { Folder, Layers, Pencil, Star, X } from "lucide-react";
+import { Folder, Layers, ListChecks, Pencil, Star, X } from "lucide-react";
 import { useState } from "react";
 import {
   CommandGroup,
@@ -103,6 +103,7 @@ export function WorkspaceMenuList({
   onOpen,
   onToggleFavorite,
   onRemove,
+  onEdit,
   onRename,
 }: {
   rows: FolderRow[];
@@ -113,6 +114,7 @@ export function WorkspaceMenuList({
   onOpen: (folder: string) => void;
   onToggleFavorite: (folder: string) => void;
   onRemove: (folder: string) => void;
+  onEdit: (stack: Stack) => void;
   onRename: (stack: Stack) => void;
 }) {
   // Relative ages are measured from when the menu opened.
@@ -169,7 +171,7 @@ export function WorkspaceMenuList({
         value={folder}
         disabled={busy}
         aria-current={current ? "true" : undefined}
-        aria-keyshortcuts={`Control+D${recent && !favorite ? " Shift+Delete" : ""}${stack ? " F2" : ""}`}
+        aria-keyshortcuts={`Control+D${recent && !favorite ? " Shift+Delete" : ""}${stack ? " F2 Alt+E" : ""}`}
         className="gap-2.5 py-1.5 pr-1"
         onSelect={() => onOpen(folder)}
       >
@@ -222,6 +224,10 @@ export function WorkspaceMenuList({
             </HoverCard>
           )
         )}
+        {stack &&
+          rowAction("Edit repositories", "Alt+E", ListChecks, () =>
+            onEdit(stack),
+          )}
         {stack &&
           // Keyboard users rename the active stack with F2.
           rowAction("Rename stack", "F2", Pencil, () => onRename(stack))}

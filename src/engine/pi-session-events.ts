@@ -1,3 +1,10 @@
+import {
+  chatQuotaNotice,
+  confirmChatQuota,
+  disableQuotaRecovery,
+  readChatQuota,
+  readHistoricalChatQuota,
+} from "./chat-quota";
 import { applyCompactionEvent, readTokenCount } from "./pi-compaction";
 import {
   chatMessage,
@@ -84,6 +91,7 @@ export function failPrompt(state: SessionView, detail: unknown): SessionView {
   return {
     ...finishRun(state),
     ...recoverPrompt(state),
+    chatQuota: null,
     error: `Could not send prompt: ${errorText(detail, "The prompt wasn’t accepted.")}`,
   };
 }
@@ -156,6 +164,10 @@ export function applyEvent(
         ? state.session
         : { ...state.session, ready: true },
       items,
+      chatQuota:
+        messages && !state.run && event.busy !== true
+          ? readHistoricalChatQuota(messages)
+          : state.chatQuota,
       subagents: messages
         ? restoreStackExecution(messages, items, state.subagents)
         : state.subagents,
@@ -184,6 +196,7 @@ export function applyEvent(
       ...state,
       modelSettings: null,
       modelSettingsError: null,
+      chatQuota: null,
       subagents: interruptWorkers(state.subagents),
     };
   }
@@ -193,6 +206,7 @@ export function applyEvent(
     const finished = finishRun(state);
     return {
       ...finished,
+      chatQuota: null,
       subagents: interruptWorkers(finished.subagents),
       historyParts: null,
       sessionTokens: null,
@@ -289,11 +303,31 @@ export function applyEvent(
       ),
       modelSettings: null,
       modelSettingsError: null,
+      chatQuota:
+        event.success && state.chatQuota
+          ? disableQuotaRecovery(state.chatQuota)
+          : state.chatQuota,
     };
   }
 
   if (event.type === "extension_ui_request") {
     if (!state.session?.connected) return state;
+    if (
+      event.method === "notify" &&
+      typeof event.message === "string" &&
+      event.message.startsWith(chatQuotaNotice)
+    ) {
+      if (!state.chatQuota || state.stopping) return state;
+      try {
+        const payload: unknown = JSON.parse(
+          event.message.slice(chatQuotaNotice.length),
+        );
+        const chatQuota = confirmChatQuota(state.chatQuota, payload);
+        return chatQuota === state.chatQuota ? state : { ...state, chatQuota };
+      } catch {
+        return state;
+      }
+    }
     if (
       event.method === "notify" &&
       typeof event.message === "string" &&
@@ -330,6 +364,7 @@ export function applyEvent(
     return {
       ...state,
       agentStarted: true,
+      chatQuota: null,
       run: state.run ?? { prompt: "", firstItem: state.items.length },
     };
   }
@@ -432,6 +467,7 @@ export function applyEvent(
         return {
           ...state,
           items: [...state.items, steered ? { ...entry, steered } : entry],
+          chatQuota: null,
           steered: steered
             ? takeSteer(state.steered, entry.text)
             : state.steered,
@@ -448,6 +484,13 @@ export function applyEvent(
         lastMessageAt: text ? lastMessageAt : state.lastMessageAt,
         unread: state.unread || (!viewing && Boolean(text?.trim())),
         items: entry ? [...state.items, entry] : state.items,
+        chatQuota: readChatQuota(
+          message,
+          text ?? "",
+          settings?.activeAgentId ?? null,
+          state.run.continuingQuota === true,
+          settings?.speed,
+        ),
         replyError:
           message.stopReason === "error"
             ? errorText(
@@ -504,6 +547,8 @@ export function applyEvent(
           state.unread ||
           (!viewing && Boolean(streamText(state.blocks).trim())),
         error: event.aborted === true ? null : state.replyError,
+        chatQuota:
+          event.aborted === true || state.stopping ? null : state.chatQuota,
         notice:
           state.run.loop && (event.aborted === true || state.run.loop.cancelled)
             ? { message: "Loop stopped.", urgent: false, loop: true }

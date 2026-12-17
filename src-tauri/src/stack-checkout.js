@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { setWorkspacePathGuard } from "./code-navigation.js";
-import { PiWorker } from "./pi-rpc-worker.js";
+import { PiWorker, startWorker, workerCommand } from "./pi-rpc-worker.js";
 import { checkoutLogPath } from "./run-output.js";
 import { nestedMemberBlock } from "./stack-worker-scope.js";
 
@@ -127,7 +127,7 @@ async function respondToUi(worker, { id, method, title, message, options, placeh
   }
 }
 
-async function startCheckout(start, slot, config, address) {
+async function startCheckout(start, slot, config, address, signal) {
   const worker = start({ ...config.launch, onRecord(record) {
     const call = slot.call;
     if (record.type === "extension_ui_request") {
@@ -139,12 +139,13 @@ async function startCheckout(start, slot, config, address) {
     if (record.type === "tool_execution_update") call.onUpdate?.(record.partialResult);
   } });
   slot.worker = worker;
-  await worker.request({ type: "set_model", provider: runtimeName, modelId: runtimeName });
-  const state = await worker.request({ type: "get_state" });
-  if (state?.model?.provider !== runtimeName || state.model.id !== runtimeName) throw new Error("Could not select the offline checkout dispatcher.");
-  await worker.request({ type: "set_auto_compaction", enabled: false });
-  const initialized = await worker.request({ type: "prompt", message: `/armetiq-checkout-init ${JSON.stringify(config.scope)}` });
-  if (initialized?.disposition !== "handled") throw new Error("The checkout worker rejected its scope.");
+  await startWorker(worker, signal, async () => {
+    await worker.request({ type: "set_model", provider: runtimeName, modelId: runtimeName });
+    const state = await worker.request({ type: "get_state" });
+    if (state?.model?.provider !== runtimeName || state.model.id !== runtimeName) throw new Error("Could not select the offline checkout dispatcher.");
+    await worker.request({ type: "set_auto_compaction", enabled: false });
+    await workerCommand(worker, `/armetiq-checkout-init ${JSON.stringify(config.scope)}`, "The checkout worker rejected its scope.");
+  });
   slot.config = config;
 }
 
@@ -168,14 +169,15 @@ export function checkoutRouter({ members, addresses, skills, prepare, start = (o
         slot.worker?.close();
         slot.worker = undefined;
       }
-      if (!slot.worker) await startCheckout(start, slot, config, addresses[index]);
+      if (!slot.worker) await startCheckout(start, slot, config, addresses[index], active);
       const worker = slot.worker;
       const id = String(++nextCall);
       const call = { id, onUpdate, result: undefined, ctx, signal: active };
       slot.call = call;
-      const staged = await worker.request({ type: "prompt", message: `/armetiq-checkout-call ${JSON.stringify({ id, toolName, args })}` });
-      if (staged?.disposition !== "handled") throw new Error("The checkout worker rejected its tool call.");
-      await worker.prompt("Dispatch checkout tool.");
+      // Staging only records arguments; the tool doesn't run until the following prompt.
+      await startWorker(worker, active, () => workerCommand(worker,
+        `/armetiq-checkout-call ${JSON.stringify({ id, toolName, args })}`, "The checkout worker rejected its tool call."));
+      await worker.prompt("Dispatch checkout tool.", undefined, active);
       if (!call.result) throw new Error("The checkout worker returned no tool result.");
       return call.result;
     } catch (error) {

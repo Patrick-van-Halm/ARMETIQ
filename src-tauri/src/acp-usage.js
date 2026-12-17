@@ -1,16 +1,22 @@
 // Token usage from an ACP agent's prompt result, mapped onto Pi's usage record.
-export const tokenCount = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
+const isTokenCount = (value) => Number.isSafeInteger(value) && value >= 0;
+export const tokenCount = (value) => (isTokenCount(value) ? value : 0);
 
-// The prompt result sums every model call in the agent's turn. Its breakdown goes on the reply that
-// ends the turn, so Pi's totals match the agent's; totalTokens keeps the last reply's occupancy,
-// which Pi reads as the context size. Pi also reads a finished reply's input + cacheRead as its
-// context for the overflow check, so a turn whose reads pass the window keeps the occupancy.
+// The prompt result sums every model call in the turn. Keep a complete breakdown separately;
+// Pi reads totalTokens as context occupancy and input + cacheRead for the overflow check.
 export function applyTurnUsage(usage, reported, contextWindow) {
-  const input = tokenCount(reported?.inputTokens);
-  const cacheRead = tokenCount(reported?.cachedReadTokens);
+  const { inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens } = reported ?? {};
+  const counts = [inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens];
+  usage.armetiqTurnUsage = counts.every(isTokenCount)
+    ? { input: inputTokens, output: outputTokens, cacheRead: cachedReadTokens, cacheWrite: cachedWriteTokens }
+    : null;
+
+  // Keep Pi's existing overflow fallback for a turn whose reads exceed the window.
+  const input = tokenCount(inputTokens);
+  const cacheRead = tokenCount(cachedReadTokens);
   if (!reported || (contextWindow && input + cacheRead >= contextWindow)) {
     usage.input = usage.totalTokens;
     return;
   }
-  Object.assign(usage, { input, output: tokenCount(reported.outputTokens), cacheRead, cacheWrite: tokenCount(reported.cachedWriteTokens) });
+  Object.assign(usage, { input, output: tokenCount(outputTokens), cacheRead, cacheWrite: tokenCount(cachedWriteTokens) });
 }

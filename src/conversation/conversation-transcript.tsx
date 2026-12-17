@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import { Button } from "@/components/ui/button";
+import { pendingDialogActivity } from "../browser/browser-request";
 import { useToast } from "../components/ui/toast";
 import type { ToolActivity } from "../engine/pi-events";
 import { isStackReportPending } from "../engine/stack-execution";
@@ -117,14 +118,15 @@ export function ConversationTranscript({
           item.kind === "tool" && item.status === "Running",
       )
       .at(-1);
+  const dialogActivity = pendingDialogActivity(state.dialogs[0], true);
   const activity = connecting
     ? "Connecting to Pi engine…"
     : !run
       ? ""
       : state.stopping
         ? "Stopping run…"
-        : state.dialogs.length
-          ? "Waiting for your answer"
+        : dialogActivity
+          ? dialogActivity.label
           : repoWorking
             ? "Repository tasks are still working…"
             : reportsPending
@@ -150,13 +152,6 @@ export function ConversationTranscript({
       : null);
   const blocks = useMemo(() => toBlocks(state.items), [state.items]);
   const anchors = useMemo(() => readingKeys(blocks), [blocks]);
-  const lastBlock = blocks.at(-1);
-  const runningReply =
-    run &&
-    lastBlock?.kind === "assistant" &&
-    state.items.slice(run.firstItem).some(({ id }) => id === lastBlock.id)
-      ? anchors.at(-1)
-      : undefined;
   const thinkingSince = useMemo(
     () => state.items.reduce<number | undefined>(idleAfter, undefined),
     [state.items],
@@ -275,10 +270,6 @@ export function ConversationTranscript({
     () => readConversationSetting("timestamps") === true,
   );
   const [toolEpoch, setToolEpoch] = useState(0);
-  const [shownMessage, setShownMessage] = useState<{
-    session: string | null;
-    id: string;
-  }>();
   const [draftOffer, setDraftOffer] = useState<{
     session: string | null;
     text: string;
@@ -411,43 +402,17 @@ export function ConversationTranscript({
                   key={readingId}
                   entries={entries}
                   bookmarks={bookmarks.ids}
-                  reveal={(entry, focus) => {
-                    setShownMessage({ session: readingId, id: entry.id });
-                    reveal(entry.index, entry.id, true, focus);
-                  }}
+                  reveal={(entry, focus) =>
+                    reveal(entry.index, entry.id, true, focus)
+                  }
                   currentAnchor={currentAnchor}
-                  runningReply={runningReply}
                   jumpLatest={jumpLatest}
-                  showTimestamps={showTimestamps}
                   toggleTimestamps={() => {
                     setShowTimestamps(!showTimestamps);
                     writeConversationSetting("timestamps", !showTimestamps);
                   }}
                   collapseTools={() => setToolEpoch(toolEpoch + 1)}
-                >
-                  {!following && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      className="shrink-0"
-                      aria-label={`Jump to latest${unread.length > 0 ? `, ${unread.length} new` : ""}`}
-                      aria-keyshortcuts="Control+End"
-                      onClick={jumpLatest}
-                    >
-                      <ArrowDown aria-hidden="true" />
-                      <span className="hidden @md:inline">Jump to latest</span>
-                      {unread.length > 0 && (
-                        <>
-                          <span className="@md:hidden">{unread.length}</span>
-                          <span className="hidden @md:inline">
-                            · {unread.length} new
-                          </span>
-                        </>
-                      )}
-                    </Button>
-                  )}
-                </TranscriptControls>
+                />
                 {selection?.sessionId === readingId && canDraft && (
                   <div className="flex flex-wrap gap-1 bg-background px-1 py-1">
                     <Button
@@ -562,10 +527,6 @@ export function ConversationTranscript({
                       kind={entry.kind}
                       showTimestamps={showTimestamps}
                       text={replyText}
-                      searchTarget={
-                        shownMessage?.session === readingId &&
-                        shownMessage.id === entry.id
-                      }
                       bookmarked={bookmarks.ids.includes(entry.id)}
                       toggleBookmark={() => bookmarks.toggle(entry.id)}
                       onDraft={canDraft ? stageDraft : undefined}
@@ -618,7 +579,6 @@ export function ConversationTranscript({
                   <SessionResume
                     key={session.id}
                     running={Boolean(run)}
-                    latestInView={following}
                     items={state.items}
                     workers={state.subagents}
                     checkout={workspace.root}
@@ -679,6 +639,24 @@ export function ConversationTranscript({
                 </div>
               )}
             </div>
+            {!following && (
+              // Zero height keeps the button out of the flow; it floats above the composer.
+              <div className="pointer-events-none sticky bottom-3 z-10 mx-auto flex h-0 max-w-3xl items-end justify-end px-4 sm:px-6">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  className="pointer-events-auto rounded-full bg-card shadow-float"
+                  aria-label={`Jump to latest${unread.length > 0 ? `, ${unread.length} new` : ""}`}
+                  aria-keyshortcuts="Control+End"
+                  onClick={jumpLatest}
+                >
+                  <ArrowDown aria-hidden="true" />
+                  Latest
+                  {unread.length > 0 && <span>· {unread.length} new</span>}
+                </Button>
+              </div>
+            )}
           </WorkerStatesProvider>
         </ImageViewerProvider>
       )}

@@ -1,6 +1,13 @@
-use std::{collections::HashMap, fs, io::ErrorKind, path::Path, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{ErrorKind, Write},
+    path::Path,
+    sync::LazyLock,
+};
 
 pub(crate) mod agents;
+mod switching;
 use agents::Profile;
 use reqwest::Url;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -20,7 +27,7 @@ pub enum Change {
     },
     #[serde(rename = "saveAgent")]
     SaveAgent {
-        agent: Profile,
+        agent: Box<Profile>,
     },
     #[serde(rename = "deleteAgent")]
     DeleteAgent {
@@ -68,7 +75,7 @@ pub(crate) async fn provider_settings_action(
     .await
 }
 
-#[derive(Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct ModelId {
     provider: String,
     id: String,
@@ -253,6 +260,8 @@ pub struct Settings {
     supports_images: bool,
     #[serde(rename = "activeContextWindow")]
     active_context_window: Option<u64>,
+    #[serde(rename = "ultrafastUnverified")]
+    ultrafast_unverified: bool,
     efforts: Vec<String>,
     effort: String,
     speed: String,
@@ -335,14 +344,18 @@ pub fn load(
     }) {
         session.ultrafast_models()
     } else {
-        Vec::new()
+        Some(Vec::new())
     };
+    let ultrafast_unverified = ultrafast_models.is_none();
+    let ultrafast_models = ultrafast_models.unwrap_or_default();
     let profiles_path = app_data.join("agent-profiles.json");
     let selected_path = path.with_file_name(agents::SESSION_FILE);
     let mut profiles: Vec<Profile> = agents::read(&profiles_path)?.unwrap_or_default();
     let mut selected: Option<Profile> = agents::read(&selected_path)?;
+    let explicit_profile = matches!(change, Some(Change::Agent { .. }));
     let mut change = match change {
-        Some(Change::SaveAgent { mut agent }) => {
+        Some(Change::SaveAgent { agent }) => {
+            let mut agent = *agent;
             agent.validate(&catalog, &ultrafast_models)?;
             let _guard = PROFILES_LOCK.lock().map_err(|e| e.to_string())?;
             profiles = agents::read(&profiles_path)?.unwrap_or_default();
@@ -364,15 +377,25 @@ pub fn load(
         }
         other => other,
     };
+    // Leave the session snapshot untouched so a legacy selection is refreshed below.
+    for profile in &mut profiles {
+        profile.migrate_routes()?;
+    }
     if change.is_none()
         && let Some(previous) = &selected
+        // A temporary catalog failure must not erase a saved profile.
+        && !(ultrafast_unverified && previous.orchestrator.target.speed == "ultrafast")
     {
         if let Some(profile) = profiles.iter().find(|p| {
-            p.id == previous.id && p.orchestrator.validate(&catalog, &ultrafast_models).is_ok()
+            p.id == previous.id
+                && p.orchestrator
+                    .target
+                    .validate(&catalog, &ultrafast_models)
+                    .is_ok()
         }) {
             // Pi may have started fresh when reopening an empty conversation.
             let state: PiState = request(&session, "get_state")?;
-            let target = &profile.orchestrator;
+            let target = &profile.orchestrator.target;
             if profile != previous
                 || state.thinking_level != target.effort
                 || !state
@@ -390,23 +413,27 @@ pub fn load(
     }
     let mut next_profile = None;
     if let Some(Change::Agent { id }) = &change {
-        let profile = profiles
-            .iter()
-            .find(|p| &p.id == id)
-            .ok_or("This agent no longer exists.")?;
-        let target = &profile.orchestrator;
-        target.validate(&catalog, &ultrafast_models)?;
-        next_profile = Some(profile.clone());
+        let profile = switching::preflight_profile(
+            &profiles,
+            id,
+            &catalog,
+            &ultrafast_models,
+            explicit_profile,
+        )?;
+        let target = &profile.orchestrator.target;
         change = Some(Change::Model {
             provider: target.provider.clone(),
             id: target.id.clone(),
             effort: Some(target.effort.clone()),
             speed: Some(target.speed.clone()),
         });
+        next_profile = Some(profile);
     }
     if selected.is_some() && matches!(change, Some(Change::Effort { .. } | Change::Speed { .. })) {
         return Err("Edit the agent to change its effort or speed.".into());
     }
+    let mut model_state = None;
+    let mut context_saved = false;
     match change {
         Some(Change::Agent { .. } | Change::SaveAgent { .. } | Change::DeleteAgent { .. }) => {
             unreachable!()
@@ -431,37 +458,24 @@ pub fn load(
             {
                 return Err("This model is no longer available.".into());
             }
-            // Keep Pi's existing compaction summary and retained messages in this session.
-            session.request(json!({"type": "set_model", "provider": provider, "modelId": id}))?;
-            if selected.take().is_some() {
-                agents::select(&selected_path, None)?;
-            }
-            // Never carry premium speed to a newly selected model.
-            clear_speed(path)?;
-            if let Some(level) = effort {
-                // A saved default can outlive a model's support for that level.
-                let choices: Levels = request(&session, "get_available_thinking_levels")?;
-                if choices.levels.contains(&level) {
-                    session.request(json!({"type": "set_thinking_level", "level": level}))?;
-                } else if next_profile.is_some() {
-                    return Err("The orchestrator no longer supports the configured effort.".into());
+            let key = ModelId { provider, id };
+            model_state = Some(
+                switching::Switch {
+                    session: &session,
+                    catalog: &catalog,
+                    limits: &limits,
+                    ultrafast_models: &ultrafast_models,
+                    selected_path: &selected_path,
                 }
-            }
-            if let Some(speed) = speed.filter(|speed| speed != "default") {
-                // A saved default can outlive a model's support for that speed.
-                let state: PiState = request(&session, "get_state")?;
-                if state.model.is_some_and(|model| {
-                    supported_speeds(&model, &ultrafast_models).contains(&speed)
-                }) {
-                    set_speed(&session, path, &speed, &ultrafast_models)?;
-                } else if next_profile.is_some() {
-                    return Err("The orchestrator no longer supports the configured speed.".into());
-                }
-            }
-            if let Some(profile) = next_profile {
-                agents::select(&selected_path, Some(&profile))?;
-                selected = Some(profile);
-            }
+                .apply(
+                    &key,
+                    effort.as_deref(),
+                    speed.as_deref(),
+                    selected.as_ref(),
+                    next_profile.as_ref(),
+                )?,
+            );
+            selected = next_profile;
         }
         Some(Change::Effort { level }) => {
             let choices: Levels = request(&session, "get_available_thinking_levels")?;
@@ -482,35 +496,21 @@ pub fn load(
                 .find(|model| model.key.provider == provider && model.key.id == id)
                 .ok_or("This model is no longer available.")?;
             limits.set(provider, id, tokens, model.context_window)?;
+            context_saved = true;
         }
         None => {}
     }
 
-    let mut state: PiState = request(&session, "get_state")?;
-    if let Some((active, model)) = state.model.as_ref().and_then(|active| {
-        catalog
-            .models
-            .iter()
-            .find(|model| model.key == active.key)
-            .map(|base| (active, base))
-    }) {
-        let expected = limits
-            .get(&model.key.provider, &model.key.id, model.context_window)
-            .unwrap_or(model.context_window);
-        if active.context_window != expected {
-            session.apply_context_limit()?;
-            state = request(&session, "get_state")?;
-        }
-    }
-    let levels: Levels = request(&session, "get_available_thinking_levels")?;
-    let preferred = match fs::read(path) {
-        Ok(contents) => Some(
-            serde_json::from_slice::<SpeedPreference>(&contents)
-                .map_err(|_| "The speed preference is invalid.")?,
-        ),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(format!("Could not read the speed preference: {err}")),
+    let state = match model_state {
+        Some(state) => state,
+        None => switching::read_context(&session, &catalog, &limits, context_saved)?,
     };
+    let levels: Levels = request(&session, "get_available_thinking_levels")?;
+    let preferred = read_speed(path)?
+        .as_deref()
+        .map(serde_json::from_slice::<SpeedPreference>)
+        .transpose()
+        .map_err(|_| "The speed preference is invalid.")?;
     let speed = state
         .model
         .as_ref()
@@ -524,6 +524,7 @@ pub fn load(
             |(_, preference)| preference.speed.clone(),
         );
     Ok(Settings {
+        ultrafast_unverified,
         agents: profiles,
         active_agent_id: selected.map(|p| p.id),
         skills: session.load_skills().ok(),
@@ -568,26 +569,56 @@ fn set_speed(
                 .any(|tier| tier == speed)
         })
         .ok_or("This speed is not available for this model and endpoint.")?;
+    write_speed(path, model.key, speed)
+}
+
+fn write_speed(path: &Path, key: ModelId, speed: &str) -> Result<(), String> {
     let preference = SpeedPreference {
-        key: model.key,
+        key,
         speed: speed.to_owned(),
     };
-    let directory = path
-        .parent()
-        .ok_or("The speed preference path is invalid.")?;
-    let file = tempfile::NamedTempFile::new_in(directory)
-        .map_err(|err| format!("Could not change speed: {err}"))?;
-    serde_json::to_writer(file.as_file(), &preference).map_err(|err| err.to_string())?;
-    file.persist(path)
-        .map_err(|err| format!("Could not change speed: {err}"))?;
-    crate::remote_server::sync_session_file(path)
+    let bytes = serde_json::to_vec(&preference).map_err(|err| err.to_string())?;
+    save_speed(path, Some(&bytes))
 }
 
 fn clear_speed(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => (),
-        Err(err) if err.kind() == ErrorKind::NotFound => (),
-        Err(err) => return Err(format!("Could not reset the speed preference: {err}")),
+    save_speed(path, None)
+}
+
+fn read_speed(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("Could not read the speed preference: {err}")),
     }
-    crate::remote_server::sync_session_file(path)
+}
+
+fn save_speed(path: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
+    let previous = read_speed(path)?;
+    replace_speed(path, bytes).map_err(|err| format!("Could not change speed: {err}"))?;
+    if let Err(error) = crate::remote_server::sync_session_file(path) {
+        let restore = replace_speed(path, previous.as_deref())
+            .map_err(|err| err.to_string())
+            .and_then(|()| crate::remote_server::sync_session_file(path));
+        let message = format!("Could not sync the speed preference: {error}");
+        return Err(match restore {
+            Ok(()) => message,
+            Err(restore) => format!("{message} Could not restore the previous speed: {restore}"),
+        });
+    }
+    Ok(())
+}
+
+fn replace_speed(path: &Path, bytes: Option<&[u8]>) -> std::io::Result<()> {
+    if let Some(bytes) = bytes {
+        let directory = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(bytes)?;
+        file.persist(path).map_err(|error| error.error)?;
+    } else if let Err(error) = fs::remove_file(path)
+        && error.kind() != ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    Ok(())
 }

@@ -123,6 +123,19 @@ pub fn git(root: &Path, args: &[&str]) -> Result<Output, String> {
     connection.exec("git", args, Some(&path))
 }
 
+pub(crate) fn run_worktree(
+    root: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<Output, String> {
+    let (target, path) = target_for(root)?.ok_or("This is not an SSH folder.")?;
+    let runner = crate::stack_target::Runner {
+        target: &target,
+        trust_dir: &data()?.join("ssh"),
+    };
+    runner.run_at_with_timeout(&path, args, timeout)
+}
+
 const RESOLVE: &str = r#"
 cd -P -- "$1" 2>/dev/null || exit 3
 export LC_ALL=C GIT_DISCOVERY_ACROSS_FILESYSTEM=1

@@ -12,7 +12,7 @@ import { ChangeSummary } from "../workspace/files/git-changes";
 import { Markdown } from "./lazy-markdown";
 import { MessageMeta } from "./message-meta";
 import { replyActivity } from "./reply-changes";
-import { checkVerdict, ReplyChecks } from "./reply-checks";
+import { ReplyChecks } from "./reply-checks";
 import { formatDuration } from "./reply-stats";
 import { SubagentGroup } from "./subagent-group";
 import { ToolGroup } from "./tool-calls";
@@ -92,7 +92,7 @@ export function AssistantReply({
 }) {
   const start = stats?.since ?? stats?.firstAt ?? runningSince;
   const toast = useToast();
-  const { files, checks, lastEdit, failed, interrupted } = useMemo(() => {
+  const { files, checks, lastEdit } = useMemo(() => {
     const calls = segments.flatMap((segment): ToolActivity[] => {
       if (segment.kind === "tools") return segment.items;
       if (segment.kind === "subagents")
@@ -101,18 +101,7 @@ export function AssistantReply({
         );
       return [];
     });
-    const nested = (items: ToolActivity[]): ToolActivity[] =>
-      items.flatMap((item) => [item, ...nested(item.children ?? [])]);
-    const all = nested(calls);
-    return {
-      ...replyActivity(calls, root),
-      failed: all.filter(
-        (item) =>
-          item.status === "Failed" ||
-          (item.name === "check" && checkVerdict(item) === "Failed"),
-      ).length,
-      interrupted: all.filter(({ status }) => status === "Interrupted").length,
-    };
+    return replyActivity(calls, root);
   }, [segments, root]);
   return (
     <article className="group/message min-w-0 space-y-2 py-0.5">
@@ -171,44 +160,33 @@ export function AssistantReply({
           <Markdown text={liveText} />
         </div>
       )}
-      {!running && files.length + checks.length + failed + interrupted > 0 && (
-        <p className="text-xs text-muted-foreground opacity-0 transition-opacity group-focus-within/message:opacity-100 group-hover/message:opacity-100 motion-reduce:transition-none">
-          {[
-            files.length
-              ? `${files.length} ${files.length === 1 ? "file" : "files"} changed`
-              : "",
-            checks.length
-              ? `${checks.length} ${checks.length === 1 ? "check" : "checks"} recorded`
-              : "",
-            failed ? `${failed} failed` : "",
-            interrupted ? `${interrupted} interrupted` : "",
-          ]
-            .filter(Boolean)
-            .join(" · ")}
-        </p>
+      {/* One card for what the reply did: checks first, then the changed files. */}
+      {(files.length > 0 || (!running && checks.length > 0)) && (
+        <div className="divide-y divide-border rounded-lg border border-border bg-card p-1 text-xs">
+          {!running && (
+            <ReplyChecks
+              checks={checks}
+              lastEdit={lastEdit}
+              edited={files.length > 0}
+              root={root}
+            />
+          )}
+          <ChangeSummary
+            reply
+            files={files}
+            className=""
+            onOpenFile={(path) => {
+              const error = openFileLink(path);
+              if (error)
+                toast.show({
+                  id: `open-file:${path}`,
+                  tone: "error",
+                  message: error,
+                });
+            }}
+          />
+        </div>
       )}
-      {!running && (
-        <ReplyChecks
-          checks={checks}
-          lastEdit={lastEdit}
-          edited={files.length > 0}
-          root={root}
-        />
-      )}
-      <ChangeSummary
-        reply
-        files={files}
-        className=""
-        onOpenFile={(path) => {
-          const error = openFileLink(path);
-          if (error)
-            toast.show({
-              id: `open-file:${path}`,
-              tone: "error",
-              message: error,
-            });
-        }}
-      />
     </article>
   );
 }

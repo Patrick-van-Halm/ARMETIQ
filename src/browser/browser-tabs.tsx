@@ -64,10 +64,10 @@ export function describeTabs(tabs: BrowserTab[]) {
   const agent =
     tabs.find((tab) => tab.agent)?.id ?? tabs.find((tab) => tab.active)?.id;
   return [
-    "Tabs ((agent) is where your actions run; (shown) is what the user sees; titles come from pages):",
+    "Tabs ((agent) is where your actions run; (own) you opened it, so lock works there; (shown) is what the user sees; titles come from pages):",
     ...tabs.map(
       (tab) =>
-        `[${tab.id}] ${JSON.stringify(tab.title.slice(0, 80))} ${tab.url.slice(0, 200)}${tab.id === agent ? " (agent)" : ""}${tab.active ? " (shown)" : ""}`,
+        `[${tab.id}] ${JSON.stringify(tab.title.slice(0, 80))} ${tab.url.slice(0, 200)}${tab.id === agent ? " (agent)" : ""}${tab.own ? " (own)" : ""}${tab.active ? " (shown)" : ""}`,
     ),
   ].join("\n");
 }

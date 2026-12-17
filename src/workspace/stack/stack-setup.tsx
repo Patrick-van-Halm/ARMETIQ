@@ -36,10 +36,14 @@ function automaticName(repos: StackMember[]) {
 }
 
 export function StackSetup({
+  editing,
+  onEdit,
   initialFolder,
   onClose,
   onOpen,
 }: {
+  editing: Stack | null;
+  onEdit: (stack: Stack) => void;
   initialFolder: string | null;
   onClose: () => void;
   onOpen: (stack: Stack) => Promise<string | null>;
@@ -54,12 +58,18 @@ export function StackSetup({
     const members = new Map(
       paths.map(local).map((member) => [memberKey(member), member]),
     );
-    return [...members.values()];
+    if (!editing) return [...members.values()];
+    for (const repo of editing.members) members.delete(memberKey(repo));
+    return [...editing.members, ...members.values()];
   });
   const [selected, setSelected] = useState(
     () =>
       new Set(
-        initialFolder ? [memberKey(local(initialFolder))] : ([] as string[]),
+        editing
+          ? editing.members.map(memberKey)
+          : initialFolder
+            ? [memberKey(local(initialFolder))]
+            : [],
       ),
   );
   const [name, setName] = useState("");
@@ -78,6 +88,13 @@ export function StackSetup({
   const [copied, setCopied] = useState<string>();
   const [error, setError] = useState<string | null>(null);
   const chosen = repos.filter((repo) => selected.has(memberKey(repo)));
+  const unchanged =
+    editing &&
+    chosen.length === editing.members.length &&
+    editing.members.every((repo) => selected.has(memberKey(repo)));
+  const canSave = chosen.length >= 2 && !unchanged;
+  const saveLabel = editing ? "Save changes" : "Create stack";
+  const savingLabel = editing ? "Saving…" : "Creating…";
   const full = chosen.length >= maxRepos;
   const remotes: RemoteOption[] = [
     ...(distros ?? []).map((distro) => ({
@@ -111,7 +128,7 @@ export function StackSetup({
     setError(null);
     const known = new Set(repos.map(memberKey));
     const added = members.filter((member) => !known.has(memberKey(member)));
-    setRepos([...added, ...repos]);
+    setRepos(editing ? [...repos, ...added] : [...added, ...repos]);
     const next = new Set(selected);
     for (const member of members) {
       if (next.size >= maxRepos) {
@@ -171,14 +188,20 @@ export function StackSetup({
     if (pending) return;
     // A saved stack must not be saved again when only opening it failed.
     if (created) return open(created);
-    if (chosen.length < 2) return;
+    if (!canSave) return;
     setPending("save");
     setError(null);
     try {
-      const stack = await invoke<Stack>("save_stack", {
-        name: name.trim() || automaticName(chosen),
-        members: chosen,
-      });
+      const stack = editing
+        ? await invoke<Stack>("update_stack", {
+            id: editing.id,
+            expectedMembers: editing.members,
+            members: chosen,
+          })
+        : await invoke<Stack>("save_stack", {
+            name: name.trim() || automaticName(chosen),
+            members: chosen,
+          });
       setCreated(stack);
       await open(stack);
     } catch (failure) {
@@ -190,16 +213,27 @@ export function StackSetup({
 
   return (
     <Modal
-      title={catalog ? "Manage saved stacks" : "New stack"}
+      title={
+        editing
+          ? "Edit repositories"
+          : catalog
+            ? "Manage saved stacks"
+            : "New stack"
+      }
       open
       onClose={onClose}
       closeDisabled={pending !== null || catalogBusy}
-      initialFocus='[data-stack-repo][data-state="unchecked"], [data-stack-browse]'
+      initialFocus={
+        editing
+          ? "[data-stack-repo]"
+          : '[data-stack-repo][data-state="unchecked"], [data-stack-browse]'
+      }
       className="max-h-[min(40rem,calc(100dvh-2rem))] w-[min(32rem,calc(100vw-2rem))]"
     >
       {catalog ? (
         <>
           <StackCatalog
+            onEdit={onEdit}
             onBusy={setCatalogBusy}
             onCopy={(stack) => {
               const keys = new Set(stack.members.map(memberKey));
@@ -240,6 +274,17 @@ export function StackSetup({
           }}
         >
           <div className="min-h-0 flex-1 overflow-auto p-4 sm:p-6">
+            {editing && (
+              <div className="mb-4 space-y-1">
+                <h3 className="break-words text-sm font-medium">
+                  {editing.name}
+                </h3>
+                <p className="text-sm text-muted-foreground">
+                  Uncheck a repository to remove it from this stack. Its files
+                  stay in place.
+                </p>
+              </div>
+            )}
             {copied && (
               <p className="mb-3 text-sm text-muted-foreground">
                 Copied repositories from {copied}. Creating this stack won’t
@@ -309,55 +354,69 @@ export function StackSetup({
                   </p>
                 ))}
 
-              <div className="block space-y-1">
-                <Label htmlFor="stack-stack-name">Stack name</Label>
-                <Input
-                  id="stack-stack-name"
-                  value={name}
-                  maxLength={80}
-                  placeholder={
-                    automaticName(chosen) || "Named after its repositories"
-                  }
-                  autoComplete="off"
-                  onChange={(event) => {
-                    setError(null);
-                    setName(event.target.value);
-                  }}
-                />
-              </div>
+              {!editing && (
+                <div className="block space-y-1">
+                  <Label htmlFor="stack-stack-name">Stack name</Label>
+                  <Input
+                    id="stack-stack-name"
+                    value={name}
+                    maxLength={80}
+                    placeholder={
+                      automaticName(chosen) || "Named after its repositories"
+                    }
+                    autoComplete="off"
+                    onChange={(event) => {
+                      setError(null);
+                      setName(event.target.value);
+                    }}
+                  />
+                </div>
+              )}
             </fieldset>
           </div>
           <div className="shrink-0 space-y-2 border-t border-border p-3 sm:px-6">
             {error && <InlineError compact message={error} />}
             <span role="status" className="sr-only">
               {pending === "save"
-                ? "Creating stack…"
+                ? editing
+                  ? "Saving changes…"
+                  : "Creating stack…"
                 : pending === "open"
                   ? "Opening stack…"
                   : ""}
             </span>
             <div className="flex items-center justify-between gap-3">
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={pending !== null || !!created}
-                onClick={() => setCatalog(true)}
-              >
-                Manage saved stacks
-              </Button>
+              {editing ? (
+                <Button
+                  variant="ghost"
+                  disabled={pending !== null}
+                  onClick={onClose}
+                >
+                  {created ? "Close" : "Cancel"}
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={pending !== null || !!created}
+                  onClick={() => setCatalog(true)}
+                >
+                  Manage saved stacks
+                </Button>
+              )}
               <Button
                 ref={submitButton}
                 type="submit"
                 aria-keyshortcuts="Control+Enter"
-                disabled={pending !== null || (!created && chosen.length < 2)}
+                disabled={pending !== null || (!created && !canSave)}
               >
                 {pending === "save"
-                  ? "Creating…"
+                  ? savingLabel
                   : pending === "open"
                     ? "Opening…"
                     : created
                       ? "Try opening again"
-                      : "Create stack"}
+                      : saveLabel}
                 <Kbd className="border-primary-foreground/20 bg-primary-foreground/10 text-current/70">
                   Ctrl+Enter
                 </Kbd>

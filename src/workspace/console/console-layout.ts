@@ -80,7 +80,7 @@ export function readConsoleLayout(
     return {
       tabs: layout.tabs
         .slice(0, MAX_TABS)
-        .filter(isLayout)
+        .filter((tab) => isLayout(tab) && !tab.task)
         .map((tab) => ({
           ...tab,
           id: crypto.randomUUID(),
@@ -104,14 +104,15 @@ export function writeConsoleLayout(
   selected: string,
 ) {
   const key = layoutKey(root);
+  // Task tabs ran a one-off script; restore only shell tabs.
+  const shells = tabs.filter((tab) => !tab.task);
   const value = JSON.stringify({
-    selected: tabs.findIndex((tab) => tab.id === selected),
-    tabs: tabs.map(({ cwd, profile, number, name, task }) => ({
+    selected: shells.findIndex((tab) => tab.id === selected),
+    tabs: shells.map(({ cwd, profile, number, name }) => ({
       cwd,
       profile,
       number,
       name,
-      task,
     })),
   });
   if (desktopPreferences.read(key) !== value)

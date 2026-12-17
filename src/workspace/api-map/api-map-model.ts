@@ -98,6 +98,24 @@ export function buildContracts(repos: Repo[]): Contract[] {
     }
     for (const group of matches) group.providers.push(site);
   }
+  for (const group of groups.values()) {
+    if (
+      group.kind !== "http" ||
+      group.providers.length ||
+      group.name.startsWith("/api/")
+    )
+      continue;
+    const path = `/api${group.name}`;
+    const candidate =
+      groups.get(`http ${group.method} ${path}`) ??
+      groups.get(`http ANY ${path}`);
+    if (candidate?.providers.length !== 1) continue;
+    for (const site of group.consumers) {
+      if (site.baseMayIncludeApi) candidate.consumers.push(site);
+    }
+    group.consumers = group.consumers.filter((site) => !site.baseMayIncludeApi);
+    if (!group.consumers.length) groups.delete(group.id);
+  }
   return [...groups.values()]
     .map((group) => {
       const sites = [...group.providers, ...group.consumers];

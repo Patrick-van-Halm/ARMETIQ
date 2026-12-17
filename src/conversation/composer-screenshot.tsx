@@ -125,29 +125,37 @@ export function useScreenshotPaste(
   };
 }
 
+const overlayButton =
+  "bg-background/85 text-muted-foreground shadow-sm backdrop-blur-sm hover:bg-accent hover:text-foreground";
+
 function Thumbnail({
   image,
   label,
   onRemove,
+  move,
 }: {
   image: ChatImage;
   label: string;
   onRemove: () => void;
+  move:
+    | { first: boolean; last: boolean; onMove: (direction: -1 | 1) => void }
+    | undefined;
 }) {
   const source = imageSource(image);
+  const name = label.toLowerCase();
   return (
-    <div className="relative">
+    <div className="group relative">
       <Tooltip.Root>
         <Tooltip.Trigger asChild>
           <button
             type="button"
-            aria-label={`Preview ${label.toLowerCase()}`}
-            className="block rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+            aria-label={`Preview ${name}`}
+            className="block w-full rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
           >
             <img
               src={source}
               alt={label}
-              className="size-14 rounded-md border border-border bg-muted object-cover"
+              className="h-20 w-full rounded-md border border-border bg-muted object-cover"
             />
           </button>
         </Tooltip.Trigger>
@@ -166,20 +174,44 @@ function Thumbnail({
           </Tooltip.Content>
         </Tooltip.Portal>
       </Tooltip.Root>
-      <HoverCard
-        content={`Remove ${label.toLowerCase()}`}
-        side="top"
-        align="end"
-      >
-        <button
+      <HoverCard content={`Remove ${name}`} side="top" align="end">
+        <Button
           type="button"
-          aria-label={`Remove ${label.toLowerCase()}`}
+          size="icon-xs"
+          variant="ghost"
+          aria-label={`Remove ${name}`}
           onClick={onRemove}
-          className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-sm transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+          className={`absolute top-1 right-1 ${overlayButton}`}
         >
-          <X aria-hidden="true" className="size-3" />
-        </button>
+          <X aria-hidden="true" />
+        </Button>
       </HoverCard>
+      {move && (
+        <div className="absolute bottom-1 left-1 flex gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            aria-label={`Move ${name} earlier`}
+            disabled={move.first}
+            onClick={() => move.onMove(-1)}
+            className={overlayButton}
+          >
+            <ArrowLeft aria-hidden="true" />
+          </Button>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            aria-label={`Move ${name} later`}
+            disabled={move.last}
+            onClick={() => move.onMove(1)}
+            className={overlayButton}
+          >
+            <ArrowRight aria-hidden="true" />
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
@@ -210,52 +242,35 @@ export function ComposerScreenshots({
         <Tooltip.Provider delayDuration={250} skipDelayDuration={100}>
           <ul
             aria-label="Attached screenshots"
-            className="flex flex-wrap gap-2.5 pt-1.5 pr-1.5"
+            className="flex flex-wrap gap-3"
           >
             {images.map((image, index) => (
               <li
                 // biome-ignore lint/suspicious/noArrayIndexKey: attachment slots have no independent identity; captions are controlled by image
                 key={index}
-                className="flex min-w-0 flex-wrap items-center gap-2"
+                className="flex w-32 flex-col gap-1.5"
               >
                 <Thumbnail
                   image={image}
                   label={`Screenshot ${index + 1}`}
                   onRemove={() => onRemove(index)}
+                  move={
+                    images.length > 1
+                      ? {
+                          first: index === 0,
+                          last: index === images.length - 1,
+                          onMove: (direction) => onMove(index, direction),
+                        }
+                      : undefined
+                  }
                 />
-                <div className="flex min-w-0 flex-col gap-1">
-                  <Input
-                    className="w-28 text-xs"
-                    aria-label={`Caption for screenshot ${index + 1}`}
-                    placeholder="Add caption"
-                    value={image.caption ?? ""}
-                    onChange={(event) => onCaption(image, event.target.value)}
-                  />
-                  {images.length > 1 && (
-                    <div className="flex">
-                      <Button
-                        type="button"
-                        size="icon-xs"
-                        variant="ghost"
-                        aria-label={`Move screenshot ${index + 1} earlier`}
-                        disabled={index === 0}
-                        onClick={() => onMove(index, -1)}
-                      >
-                        <ArrowLeft aria-hidden="true" />
-                      </Button>
-                      <Button
-                        type="button"
-                        size="icon-xs"
-                        variant="ghost"
-                        aria-label={`Move screenshot ${index + 1} later`}
-                        disabled={index === images.length - 1}
-                        onClick={() => onMove(index, 1)}
-                      >
-                        <ArrowRight aria-hidden="true" />
-                      </Button>
-                    </div>
-                  )}
-                </div>
+                <Input
+                  className="text-xs"
+                  aria-label={`Caption for screenshot ${index + 1}`}
+                  placeholder="Add caption"
+                  value={image.caption ?? ""}
+                  onChange={(event) => onCaption(image, event.target.value)}
+                />
               </li>
             ))}
           </ul>

@@ -25,12 +25,14 @@ export function setBrowserPreview(tabId: number, preview: Selection) {
 }
 
 export async function applyAgentBrowserPreview({
+  profile,
   tabId,
   url,
   navigationId,
   viewport,
   userAgent,
 }: {
+  profile: string;
   tabId: number;
   url: string;
   navigationId: number;
@@ -38,6 +40,7 @@ export async function applyAgentBrowserPreview({
   userAgent: UserAgentPreset | null;
 }) {
   await emulateAgentBrowser({
+    profile,
     tabId,
     url,
     navigationId,

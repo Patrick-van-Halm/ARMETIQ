@@ -6,6 +6,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 const MIN_WINDOW: u64 = 40_000;
+pub(crate) const FILE_NAME: &str = "model-context-limits.json";
 
 #[derive(Deserialize, Serialize)]
 struct Entry {
@@ -20,7 +21,7 @@ pub struct Limits {
 }
 
 pub fn path(app_data: &Path) -> PathBuf {
-    app_data.join("model-context-limits.json")
+    app_data.join(FILE_NAME)
 }
 
 impl Limits {
@@ -33,6 +34,10 @@ impl Limits {
             Err(err) => return Err(format!("Could not read the context limits: {err}")),
         };
         Ok(Self { path, entries })
+    }
+
+    pub(crate) fn sync(&self) -> Result<(), String> {
+        crate::remote_server::sync_context_limits(&self.path)
     }
 
     pub fn get(&self, provider: &str, id: &str, window: u64) -> Option<u64> {

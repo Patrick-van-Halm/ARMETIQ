@@ -1,11 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import {
-  useCallback,
-  useEffect,
-  useEffectEvent,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 type Preview = {
   text: string | null;
@@ -13,8 +7,18 @@ type Preview = {
   truncated: boolean;
   editable: boolean;
   media?: string;
+  revision?: string;
 };
-type Loaded = { preview?: Preview; error?: string };
+type Loaded = { preview?: Preview; error?: string; diskChanges?: number };
+
+function contentChanged(previous: Preview, next: Preview) {
+  return (
+    previous.text !== next.text ||
+    previous.revision !== next.revision ||
+    ((previous.revision !== undefined || next.revision !== undefined) &&
+      previous.size !== next.size)
+  );
+}
 
 export function useFilePreview(
   workspaceRoot: string,
@@ -28,7 +32,15 @@ export function useFilePreview(
     const request = ++sequence.current.value;
     void invoke<Preview>("read_workspace_file", { workspaceRoot, path }).then(
       (preview) => {
-        if (sequence.current.value === request) setLoaded({ preview });
+        if (sequence.current.value !== request) return;
+        setLoaded((previous) => ({
+          preview,
+          diskChanges:
+            (previous?.diskChanges ?? 0) +
+            (previous?.preview && contentChanged(previous.preview, preview)
+              ? 1
+              : 0),
+        }));
       },
       (error: unknown) => {
         if (sequence.current.value === request)
@@ -47,19 +59,17 @@ export function useFilePreview(
     };
   }, [reload, refresh]);
 
-  const checkActive = useEffectEvent(() => {
-    if (loaded?.preview?.editable && document.visibilityState === "visible")
-      reload();
-  });
   useEffect(() => {
-    const timer = window.setInterval(() => checkActive(), 4000);
-    const focus = () => checkActive();
-    window.addEventListener("focus", focus);
+    const checkActive = () => {
+      if (document.visibilityState === "visible") reload();
+    };
+    const timer = window.setInterval(checkActive, 4000);
+    window.addEventListener("focus", checkActive);
     return () => {
       window.clearInterval(timer);
-      window.removeEventListener("focus", focus);
+      window.removeEventListener("focus", checkActive);
     };
-  }, []);
+  }, [reload]);
 
   return {
     ...loaded,
@@ -67,7 +77,12 @@ export function useFilePreview(
     saved(text: string) {
       sequence.current.value++;
       setLoaded((current) =>
-        current?.preview ? { preview: { ...current.preview, text } } : current,
+        current?.preview
+          ? {
+              diskChanges: current.diskChanges ?? 0,
+              preview: { ...current.preview, text },
+            }
+          : current,
       );
     },
   };

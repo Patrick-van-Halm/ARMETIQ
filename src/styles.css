@@ -7,30 +7,35 @@
 
 :root {
   color-scheme: dark;
-  --background: oklch(0.165 0.006 255);
+  /* Layered near-black surfaces with hairline borders: the sidebar sits
+     darkest, the main surface above it and raised cards above that. */
+  --background: oklch(0.155 0.005 255);
   --foreground: oklch(0.93 0.005 250);
-  --card: oklch(0.2 0.007 255);
+  --card: oklch(0.19 0.006 255);
   --card-foreground: var(--foreground);
   --primary: oklch(0.82 0.13 200);
   --primary-foreground: oklch(0.18 0.02 220);
-  --secondary: oklch(0.25 0.008 255);
+  --secondary: oklch(0.235 0.007 255);
   --secondary-foreground: var(--foreground);
-  --muted: oklch(0.215 0.007 255);
+  --muted: oklch(0.205 0.006 255);
   --muted-foreground: oklch(0.67 0.012 255);
-  --accent: oklch(0.26 0.01 255);
+  --accent: oklch(0.245 0.008 255);
   --accent-foreground: var(--foreground);
   --destructive: oklch(0.7 0.17 25);
   --success: oklch(0.78 0.15 155);
   --warning: oklch(0.82 0.14 80);
   /* Pairs with --primary in two-part meters, such as the 5-hour usage ring. */
   --secondary-accent: oklch(0.74 0.15 295);
-  --border: oklch(0.27 0.008 255);
-  --input: oklch(0.32 0.01 255);
+  --border: oklch(0.245 0.007 255);
+  --input: oklch(0.3 0.009 255);
   --ring: oklch(0.82 0.13 200);
-  --sidebar: oklch(0.14 0.006 255);
+  --sidebar: oklch(0.13 0.005 255);
   --popover: var(--card);
   --popover-foreground: var(--foreground);
-  --radius: 0.5rem;
+  --radius: 0.625rem;
+  /* Soft drop shadow for surfaces that float over content, like the composer. */
+  --float-shadow:
+    0 10px 30px -12px oklch(0 0 0 / 0.65), 0 1px 0 0 oklch(1 0 0 / 0.03) inset;
 }
 
 @theme inline {
@@ -57,6 +62,7 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-sidebar: var(--sidebar);
+  --shadow-float: var(--float-shadow);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
   --radius-sm: calc(var(--radius) - 4px);

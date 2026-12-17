@@ -1,4 +1,4 @@
-import { memo, type ReactNode, useMemo, useRef } from "react";
+import { isValidElement, memo, type ReactNode, useMemo, useRef } from "react";
 import ReactMarkdown, {
   type Components,
   defaultUrlTransform,
@@ -12,11 +12,27 @@ import { LocalImage } from "./image-viewer";
 import type { MentionContext } from "./mention-editor";
 import { maskMentions, remarkUserText } from "./mention-markdown";
 import { MentionChip } from "./mention-text";
+import { MermaidBlock } from "./mermaid-block";
 import { isLocalImage } from "./transcript-images";
 import { CopyConversationText } from "./transcript-message";
 
 function CopyableCode({ children }: { children: ReactNode }) {
   const code = useRef<HTMLPreElement>(null);
+  const pre = (
+    <pre
+      ref={code}
+      className="overflow-x-auto rounded-md bg-muted/60 p-3 font-mono text-[0.8rem] leading-5 [&>code]:bg-transparent [&>code]:p-0"
+    >
+      {children}
+    </pre>
+  );
+  if (
+    isValidElement<{ className?: string; children?: ReactNode }>(children) &&
+    children.props.className?.toLowerCase() === "language-mermaid" &&
+    typeof children.props.children === "string"
+  ) {
+    return <MermaidBlock source={children.props.children}>{pre}</MermaidBlock>;
+  }
   return (
     <div className="relative my-2">
       <div className="flex justify-end">
@@ -25,12 +41,7 @@ function CopyableCode({ children }: { children: ReactNode }) {
           label="Copy code"
         />
       </div>
-      <pre
-        ref={code}
-        className="overflow-x-auto rounded-md bg-muted/60 p-3 font-mono text-[0.8rem] leading-5 [&>code]:bg-transparent [&>code]:p-0"
-      >
-        {children}
-      </pre>
+      {pre}
     </div>
   );
 }
@@ -122,10 +133,15 @@ const components: Components = {
   ),
   p: ({ children }) => <p className="my-2 first:mt-0 last:mb-0">{children}</p>,
   ul: ({ children }) => (
-    <ul className="my-2 list-disc space-y-1 pl-5">{children}</ul>
+    <ul className="my-2 list-disc space-y-0.5 pl-5 [li>&]:my-0.5">
+      {children}
+    </ul>
   ),
   ol: ({ children, start }) => (
-    <ol start={start} className="my-2 list-decimal space-y-1 pl-5">
+    <ol
+      start={start}
+      className="my-2 list-decimal space-y-0.5 pl-5 [li>&]:my-0.5"
+    >
       {children}
     </ol>
   ),
@@ -189,7 +205,7 @@ const urlTransform = (url: string) =>
  * line breaks are kept and mentions show as chips. Raw HTML is never rendered. */
 export const Markdown = memo(function Markdown({
   text,
-  className = "text-sm leading-6",
+  className = "text-sm leading-relaxed",
   mentions,
 }: {
   text: string;

@@ -4,6 +4,7 @@ import { desktopPreferences } from "../settings/desktop-preferences";
 import { favoriteFolders, recentFolders } from "../workspace/recent-folders";
 import type { CheckoutSessions, Workspace } from "./pi-events";
 import type { Model, SessionView } from "./pi-workspace-state";
+import { backgroundSessionTitle } from "./session-list-cache";
 
 type OtherWorkspaceSession = {
   id: string;
@@ -14,7 +15,7 @@ type OtherWorkspaceSession = {
 
 export type OtherWorkspace = {
   workspace: Workspace;
-  sessions: OtherWorkspaceSession[];
+  sessions: (OtherWorkspaceSession & { workspace: Workspace })[];
 };
 
 export function canCloseOneOff(view: SessionView): boolean {
@@ -59,20 +60,20 @@ export function otherWorkspaceSessions(
     }
     if (workspace.mainRoot === state.workspace?.mainRoot) continue;
     if (!view.run && !view.unread && !view.dialogs.length) continue;
-    const title =
-      checkoutLists
-        .get(workspace.mainRoot)
-        ?.find(({ root }) => root === workspace.root)
-        ?.sessions.find(({ id }) => id === session.id)
-        ?.title.trim() || "Untitled session";
-    const group = groups.get(workspace.root) ?? { workspace, sessions: [] };
+    const title = backgroundSessionTitle(
+      checkoutLists.get(workspace.mainRoot),
+      workspace.root,
+      view,
+    );
+    const group = groups.get(workspace.mainRoot) ?? { workspace, sessions: [] };
     group.sessions.push({
+      workspace,
       id: session.id,
       processId: session.processId,
       title,
       view,
     });
-    groups.set(workspace.root, group);
+    groups.set(workspace.mainRoot, group);
   }
   return { groups: [...groups.values()], oneOffs };
 }

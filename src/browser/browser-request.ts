@@ -215,16 +215,28 @@ export function readBrowserRequest(
   return null;
 }
 
+export function pendingDialogActivity(
+  dialog: PiDialog | undefined,
+  active: boolean,
+) {
+  if (!dialog) return undefined;
+  if (readBrowserRequest(dialog)) {
+    return active || !dialog.browserWaiting
+      ? { label: "Using the browser…", waiting: false }
+      : {
+          label: "Open this chat to continue the browser request",
+          waiting: true,
+        };
+  }
+  return { label: "Waiting for your answer", waiting: true };
+}
+
 export function browserRequestAutoApproves(
   request: BrowserRequest,
   alwaysAllow: boolean,
 ) {
   return (
-    request.action === "show" ||
-    isBrowserTabLock(request.action) ||
-    (alwaysAllow &&
-      request.action !== "emulate" &&
-      !isBrowserDiagnostic(request.action))
+    alwaysAllow || request.action === "show" || isBrowserTabLock(request.action)
   );
 }
 
@@ -235,11 +247,8 @@ export function browserRequestNeedsInitialAttention(
   const request = readBrowserRequest(dialog);
   if (!request) return true;
   // Preview requests notify only once there is a usable page and valid options.
-  if (
-    request.action === "emulate" ||
-    browserRequestAutoApproves(request, alwaysAllow)
-  )
-    return false;
-  // With Always allow on, the browser prompt notifies only once diagnostics can be read.
-  return !(alwaysAllow && isBrowserDiagnostic(request.action));
+  return (
+    request.action !== "emulate" &&
+    !browserRequestAutoApproves(request, alwaysAllow)
+  );
 }

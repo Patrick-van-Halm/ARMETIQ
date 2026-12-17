@@ -121,10 +121,7 @@ async function callJson(url, { signal, ...init }) {
   return response.json();
 }
 
-// A remote stack worker reaches the Windows host's browser through the coordinator's UI.
-const hostBrowser = process.platform === "win32" || process.env.ARMETIQ_HOST_BROWSER === "1";
-const browserAvailable = (ctx) => hostBrowser && ctx.hasUI;
-
+// The desktop UI owns the browser, even when the engine runs in WSL or over SSH.
 async function requestBrowser(ctx, signal, action, input, research = false) {
   const mode = research ? "research" : "browser";
   const raw = await ctx.ui.input(`armetiq-${mode}:${action}:${input}`, undefined, { signal });
@@ -184,11 +181,11 @@ export default function (pi) {
       try {
         response = await directFetch(url, signal);
       } catch (cause) {
-        if (signal?.aborted || cause instanceof BlockedError || !browserAvailable(ctx)) throw cause;
+        if (signal?.aborted || cause instanceof BlockedError || !ctx.hasUI) throw cause;
       }
-      if (response && (!browserAvailable(ctx) || (response.text && ![401, 403, 429, 503].includes(response.status)))) return response;
+      if (response && (!ctx.hasUI || (response.text && ![401, 403, 429, 503].includes(response.status)))) return response;
     }
-    if (!browserAvailable(ctx)) throw new Error("Rendered extraction requires the ARMETIQ Research Browser on Windows.");
+    if (!ctx.hasUI) throw new Error("Rendered extraction requires the ARMETIQ Research Browser on Windows.");
     const target = new URL(url);
     requireWebUrl(target);
     const result = await requestBrowser(ctx, signal, "scrape", target.href, true);
@@ -257,12 +254,12 @@ export default function (pi) {
     },
   });
 
-  if (hostBrowser) pi.registerTool({
+  pi.registerTool({
     name: "browser_use",
     exposure: exposure("browser_use"),
     label: "Use built-in browser",
-    description: "For the current ARMETIQ Browser tab, call read, screenshot, or the requested diagnostic directly; list tabs only to find a different tab. Use the live tab: screenshot it to show the page in chat, read its text and numbered controls, search DuckDuckGo, open a URL (including localhost) in this or a new tab, list, switch or close tabs, or click, type, press keys, scroll and choose dropdown options. Read diagnostics from the selected tab with fresh approval: console (recent messages and uncaught script errors), network (a bounded list of HTTP responses and failed requests, without credentials, URL queries, headers or bodies), memory (JavaScript heap usage), sources (loaded scripts and stylesheets, not their contents), or performance (a metrics snapshot). Diagnostics cannot run JavaScript or arbitrary DevTools commands. Use emulate to preview a different device in the current tab with fresh approval. Supply a viewportPreset name or ID, or width and height in CSS pixels and optional mobile; optionally supply a userAgentPreset name or ID. Omitted settings return to defaults; emulate alone clears both. Changing the user agent reloads the page. Use read, screenshot, or diagnostics afterward. You work in your own tab, hidden from the user, so their tab is left alone; open and search start one. When you need to keep control of your tab for a sequence of actions, call lock (only works on your own tab). Call release before asking the user for input, and before starting a known sign-in flow. Release unlocks and reveals your tab to the user; show alone does not release it. Any remaining lock clears when the run ends. Use show to bring your tab, or a tab number, into the user's view, optionally highlighting an element by index or target, e.g. a sign-in form they must fill in. Interactions reply with the current numbered controls; prefer index from the latest list. Actions may ask for approval. Use web_search or web_fetch when a live page is not needed.",
-    promptSnippet: "Interact with, preview devices in, or read diagnostics from the ARMETIQ browser with user approval",
+    description: "For the current ARMETIQ Browser tab, call read, screenshot, or the requested diagnostic directly; list tabs only to find a different tab. Use the live tab: screenshot it to show the page in chat, read its text and numbered controls (also to find text on the page), search DuckDuckGo, open a URL (including localhost) in this or a new tab, list tabs (action tabs), switch_tab or close_tab, or click, type, press keys, scroll and choose dropdown options. Read diagnostics from the selected tab: console (recent messages and uncaught script errors), network (a bounded list of HTTP responses and failed requests, without credentials, URL queries, headers or bodies), memory (JavaScript heap usage), sources (loaded scripts and stylesheets, not their contents), or performance (a metrics snapshot). Diagnostics cannot run JavaScript or arbitrary DevTools commands. Use emulate to preview a different device in the current tab. Supply a viewportPreset name or ID, or width and height in CSS pixels and optional mobile; optionally supply a userAgentPreset name or ID. Omitted settings return to defaults; emulate alone clears both. Changing the user agent reloads the page. Use read, screenshot, or diagnostics afterward. You work in a tab hidden from the user, so their tab is left alone; open and search reuse it or start one. To keep control for a sequence of actions, call lock; it works only on a tab marked (own) in tabs, so call new_tab first if yours is not. Call release before asking the user for input, and before starting a known sign-in flow. Release unlocks and reveals your tab to the user; show alone does not release it. Any remaining lock clears when the run ends. Use show to bring your tab, or a tab number, into the user's view, optionally highlighting an element by index or target, e.g. a sign-in form they must fill in. Interactions reply with the current numbered controls; prefer index from the latest list. Browser permissions govern actions, including diagnostics and emulate. Detected sign-ins are handed to the user; wait for them to finish instead of retrying. Use web_search or web_fetch when a live page is not needed.",
+    promptSnippet: "Use the ARMETIQ browser, including device preview and diagnostics, subject to browser permissions",
     parameters: Type.Object({
       action: Type.Union(["search", "open", "new_tab", "tabs", "switch_tab", "close_tab", "show", "lock", "release", "read", "console", "network", "memory", "sources", "performance", "emulate", "screenshot", "click", "type", "press", "scroll", "select"].map((name) => Type.Literal(name))),
       query: Type.Optional(Type.String({ minLength: 1, maxLength: 400, description: "Required for search" })),
@@ -348,7 +345,7 @@ export default function (pi) {
       query = query.trim();
       if (!query) return error("Enter a search query.");
       const failures = [];
-      if (browserAvailable(ctx)) {
+      if (ctx.hasUI) {
         const result = await requestBrowser(ctx, signal, "lookup", `${count}:${query}`, true);
         if (!result) return error("Research browser search was cancelled.");
         const text = Array.isArray(result.results) ? formatResults(result.results.slice(0, count)) : "";

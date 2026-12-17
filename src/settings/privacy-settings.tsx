@@ -13,7 +13,9 @@ import {
 } from "../engine/run-trace";
 import {
   getConfirmOneOffClose,
+  getUnrestrictedAccess,
   setConfirmOneOffClose,
+  setUnrestrictedAccess,
   subscribeDesktopPreferences,
 } from "./desktop-preferences";
 
@@ -25,6 +27,10 @@ export function PrivacySettings({
   const enabled = useSyncExternalStore(subscribeTrace, getTraceEnabled);
   const [mode, setMode] = useState(false);
   const [clearFailed, setClearFailed] = useState(false);
+  const unrestricted = useSyncExternalStore(
+    subscribeDesktopPreferences,
+    getUnrestrictedAccess,
+  );
   const confirmClose = useSyncExternalStore(
     subscribeDesktopPreferences,
     getConfirmOneOffClose,
@@ -87,6 +93,25 @@ export function PrivacySettings({
 
   return (
     <div className="space-y-6">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <Label htmlFor="unrestricted-access">Unrestricted access</Label>
+          <p
+            id="unrestricted-access-help"
+            className="mt-1 text-sm text-muted-foreground"
+          >
+            Automatically approve agent confirmations, including destructive
+            actions. Code intelligence setup and project trust still require
+            your approval. Browser permissions are separate.
+          </p>
+        </div>
+        <Switch
+          id="unrestricted-access"
+          aria-describedby="unrestricted-access-help"
+          checked={unrestricted}
+          onCheckedChange={setUnrestrictedAccess}
+        />
+      </div>
       <BrowserAlwaysAllowSetting />
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">

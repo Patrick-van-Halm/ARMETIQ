@@ -1,13 +1,11 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { ExtendingText } from "@/components/ui/extending-text";
 import type { LiveSubagent, TimelineItem } from "../engine/pi-events";
 import { resumeEvidence } from "./session-resume-evidence";
 
 export function SessionResume({
   items,
   running,
-  latestInView,
   workers,
   checkout,
   onDraft,
@@ -15,8 +13,6 @@ export function SessionResume({
 }: {
   items: readonly TimelineItem[];
   running: boolean;
-  /** The end of the transcript is on screen, so the latest reply is too. */
-  latestInView: boolean;
   workers: readonly LiveSubagent[];
   checkout: string;
   onDraft?: ((text: string) => void) | undefined;
@@ -27,9 +23,7 @@ export function SessionResume({
   if (continued || running) return null;
   const evidence = resumeEvidence(items, workers);
   const { unresolved, interrupted, waiting, stackItemId } = evidence;
-  const result = latestInView ? undefined : evidence.result;
-  if (!result && !unresolved && !interrupted.length && !waiting.length)
-    return null;
+  if (!unresolved && !interrupted.length && !waiting.length) return null;
 
   const draft =
     unresolved &&
@@ -54,24 +48,6 @@ export function SessionResume({
       aria-label="Where you left off"
       className="space-y-0.5 border-b border-border pb-2 text-xs"
     >
-      {result && (
-        <div className="flex items-center gap-x-2">
-          <p className="min-w-0 flex-1 text-muted-foreground">
-            <ExtendingText>
-              {result.label}: {result.text}
-            </ExtendingText>
-          </p>
-          <Button
-            type="button"
-            size="xs"
-            variant="link"
-            className="shrink-0"
-            onClick={() => onJump(result.id)}
-          >
-            Jump to {result.label === "Latest reply" ? "reply" : "report"}
-          </Button>
-        </div>
-      )}
       {unresolved && (
         <div className="flex flex-wrap items-center gap-x-2">
           <p className="min-w-0 flex-1 basis-44 truncate text-warning">
@@ -107,7 +83,7 @@ export function SessionResume({
               .join(" · ")}
             . See Repository work for next steps.
           </p>
-          {stackItemId && stackItemId !== result?.id && (
+          {stackItemId && (
             <Button
               type="button"
               size="xs"

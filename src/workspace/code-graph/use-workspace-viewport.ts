@@ -1,7 +1,7 @@
 import { type OnMove, useReactFlow, type Viewport } from "@xyflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CodeNode } from "./code-graph-model";
-import { COLUMN_WIDTH, ROW_HEIGHT } from "./graph-paths";
+import { CARD_WIDTH, COLUMN_WIDTH, ROW_HEIGHT } from "./graph-paths";
 import type { CameraLocation } from "./graph-view-state";
 
 export const OVERVIEW_MIN_FIT = 0.8;
@@ -11,7 +11,7 @@ const FOCUS_ZOOM = 1.12;
 const OVERVIEW_ZOOM = 0.88;
 const ITEM_ZOOM = 1; // Between both thresholds, so the level stays put.
 // The project card plus an edge chip on each side, in flow units.
-const PROJECT_ROW_WIDTH = 380;
+const PROJECT_ROW_WIDTH = CARD_WIDTH + 220;
 // Narrow panes zoom out to fit that row, but stay above OVERVIEW_ZOOM.
 const NARROW_FOCUS_ZOOM = 0.9;
 const FADE_MS = 150; // Matches the frame's duration-150.
@@ -46,7 +46,7 @@ const reduceMotion = () =>
   window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 const center = (node: CodeNode) => ({
-  x: node.column * COLUMN_WIDTH + 80,
+  x: node.column * COLUMN_WIDTH + CARD_WIDTH / 2,
   y: node.row * ROW_HEIGHT + 30,
 });
 
@@ -77,7 +77,7 @@ function overviewCenter(
   let bottom = -Infinity;
   for (const node of nodes) {
     left = Math.min(left, node.column * COLUMN_WIDTH);
-    right = Math.max(right, node.column * COLUMN_WIDTH + 160);
+    right = Math.max(right, node.column * COLUMN_WIDTH + CARD_WIDTH);
     top = Math.min(top, node.row * ROW_HEIGHT);
     bottom = Math.max(bottom, node.row * ROW_HEIGHT + 64);
   }
@@ -95,6 +95,27 @@ function overviewCenter(
     y: Math.min((top + bottom) / 2, top + Math.max(0, height / 2 - 24) / zoom),
     zoom,
   };
+}
+
+/** The zoom at which every card of a level fits the pane. */
+function fitZoom(nodes: CodeNode[], width: number, height: number) {
+  const cards = nodes.filter(({ kind }) => kind !== "boundary");
+  if (!cards.length || !width || !height) return Infinity;
+  const columns = cards.map(({ column }) => column * COLUMN_WIDTH);
+  const rows = cards.map(({ row }) => row * ROW_HEIGHT);
+  return Math.min(
+    (width - 72) / (Math.max(...columns) + CARD_WIDTH - Math.min(...columns)),
+    (height - 72) / (Math.max(...rows) + 64 - Math.min(...rows)),
+  );
+}
+
+/** `0:src/app` → `0:src` → `0:` → the overview (""). */
+function parentLevel(focus: string) {
+  const colon = focus.indexOf(":") + 1;
+  const path = focus.slice(colon);
+  if (!path) return "";
+  const slash = path.lastIndexOf("/");
+  return focus.slice(0, colon) + (slash < 0 ? "" : path.slice(0, slash));
 }
 
 // Leave space for files without pushing the project card above a short canvas.
@@ -312,17 +333,43 @@ export function useWorkspaceViewport(
     );
   }
 
-  const onMoveEnd: OnMove = (event, next) => {
+  /** `level` is the cards on screen; zooming out past their fit goes up one level. */
+  const onMoveEnd = (
+    event: Parameters<OnMove>[0],
+    next: Viewport,
+    level: CodeNode[],
+  ) => {
     if (transition.current) return;
     setViewport(next);
     // Buttons set the semantic level directly; do not infer it from their camera event.
     if (!event && cameraMove.current) return;
     if (event) fitted.current = false;
     if (viewport?.zoom === next.zoom) return;
-    if (next.zoom <= OVERVIEW_ZOOM) {
-      if (focusRef.current) void transitionTo("", undefined, "none");
+    const zoomedOut = (viewport?.zoom ?? next.zoom) > next.zoom;
+    // Large levels can be zoomed out until all their cards show; only then go up.
+    const leaveAt = Math.min(
+      OVERVIEW_ZOOM,
+      fitZoom(level, width, height) * 0.8,
+    );
+    if (focusRef.current && zoomedOut && next.zoom <= leaveAt) {
+      const parent = parentLevel(focusRef.current);
+      if (!parent) {
+        showOverview(nodes);
+        return;
+      }
+      // Arrive at the usual zoom, so the next scroll doesn't skip another level.
+      void transitionTo(
+        parent,
+        {
+          x: (width / 2 - next.x) / next.zoom,
+          y: (height / 2 - next.y) / next.zoom,
+          zoom: Math.max(next.zoom, ITEM_ZOOM),
+        },
+        "out",
+      );
       return;
     }
+    if (next.zoom <= OVERVIEW_ZOOM) return;
     if (focusRef.current || next.zoom < FOCUS_ZOOM) return;
     const rect = frame.current?.getBoundingClientRect();
     const pointer = event instanceof WheelEvent && rect;
@@ -338,9 +385,14 @@ export function useWorkspaceViewport(
     if (nearest) showProject(nearest, next.zoom, "none");
   };
 
-  function showOverview(overviewNodes: CodeNode[]) {
+  function showOverview(overviewNodes: CodeNode[], onArrive?: () => void) {
     fitted.current = true;
-    void transitionTo("", overviewCenter(overviewNodes, width, height), "out");
+    void transitionTo(
+      "",
+      overviewCenter(overviewNodes, width, height),
+      "out",
+      onArrive,
+    );
   }
 
   function fit(nodesToFit: CodeNode[]) {

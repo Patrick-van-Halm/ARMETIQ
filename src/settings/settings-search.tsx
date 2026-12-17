@@ -18,6 +18,11 @@ const results: Result[] = [
       "quiet hours input needed failure finished text size scale zoom appearance restore project windows",
   },
   {
+    name: "Unrestricted access",
+    tab: "privacy",
+    terms: "agent confirmations automatic approval permissions",
+  },
+  {
     name: "Browser permissions",
     tab: "privacy",
     terms: "permissions allow browser actions sign in privacy approvals",
@@ -65,6 +70,13 @@ const results: Result[] = [
     name: "Worktrees",
     tab: "worktrees",
     terms: "git branch workspace checkout folder parallel work",
+  },
+  {
+    name: "Worktree project setup",
+    tab: "worktrees",
+    target: "worktree-project-setup",
+    terms:
+      "ignored files copy commands hooks after creation before removal stack",
   },
   { name: "Todos", tab: "todos", terms: "issues tasks sync tracker" },
   {

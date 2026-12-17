@@ -21,6 +21,7 @@ mod tunnel;
 pub(crate) use engine::spawn_remote;
 pub use engine::{EngineChild, EngineStdin, spawn_engine, wsl_location};
 pub use mcp::{RUNS_ON as MCP_RUNS_ON, RemoteMcp, SERVERS_ENV as MCP_SERVERS_ENV};
+pub(crate) use relay::sync_context_limits;
 pub use relay::sync_session_file;
 pub use ssh_workspace::{
     git as ssh_git, init, list_dir as ssh_list_dir, member_root as ssh_member_root,

@@ -245,10 +245,6 @@ fn relay() -> Result<(), String> {
             )
             .env("ARMETIQ_STACK_NATIVE", "lead");
     }
-    // Browser requests reach this PC's in-app browser through the coordinator.
-    if cfg!(windows) {
-        command.env("ARMETIQ_HOST_BROWSER", "1");
-    }
     // WSL reads this PC's store in place; the SSH launcher substitutes its own remote store.
     command.env("ARMETIQ_MEMORY_DIR", app_data.join("memory"));
     if let Some(speed_file) = env::var_os("ARMETIQ_SPEED_FILE") {

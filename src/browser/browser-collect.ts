@@ -8,13 +8,20 @@ export async function collectBrowserPage(
   input: string,
   count: number | undefined,
   isActive: () => boolean,
+  profile: string,
 ) {
   const assertActive = () => {
     if (!isActive()) throw new Error("Research was cancelled.");
   };
   const before = await getBrowserStatus(true);
   assertActive();
-  const expected = await navigateBrowser(input, count !== undefined, true);
+  const expected = await navigateBrowser(
+    input,
+    count !== undefined,
+    true,
+    false,
+    profile,
+  );
   const deadline = Date.now() + 15_000;
   let navigationId: number | undefined;
   do {

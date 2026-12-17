@@ -1,4 +1,5 @@
 import {
+  type FlowStage,
   type LiveSubagent,
   readDuration,
   readTimestamp,
@@ -55,6 +56,48 @@ function readNestedSubagentCall(value: unknown): SubagentEntry["nested"] {
   };
 }
 
+const stageNumber = (value: unknown) =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? value
+    : undefined;
+
+function readFlowStage(value: unknown): FlowStage | undefined {
+  const flow = record(value);
+  const stage = stageNumber(flow?.stage);
+  const stages = stageNumber(flow?.stages);
+  const name = typeof flow?.name === "string" ? flow.name.trim() : "";
+  if (
+    typeof flow?.runId !== "string" ||
+    !flow.runId ||
+    !stage ||
+    !stages ||
+    stage > stages ||
+    !name
+  )
+    return undefined;
+  const { agent, handoff, provider, fallbackFrom } = flow;
+  const waitUntil = stageNumber(flow.waitUntil);
+  const validates = Array.isArray(flow.validates)
+    ? flow.validates.flatMap((target: unknown) =>
+        typeof target === "string" && target.trim() ? [target.trim()] : [],
+      )
+    : [];
+  return {
+    runId: flow.runId,
+    ...(typeof agent === "string" && agent.trim() && { agent: agent.trim() }),
+    stage,
+    stages,
+    name,
+    ...(typeof provider === "string" &&
+      provider.trim() && { provider: provider.trim() }),
+    ...(validates.length > 0 && { validates }),
+    ...(waitUntil && { waitUntil }),
+    ...(typeof fallbackFrom === "string" &&
+      fallbackFrom.trim() && { fallbackFrom: fallbackFrom.trim() }),
+    ...((handoff === "finished" || handoff === "interrupted") && { handoff }),
+  };
+}
+
 export function readWorkerRun(value: unknown): SubagentRun | undefined {
   const run = record(value);
   if (
@@ -88,7 +131,8 @@ export function readWorkerRun(value: unknown): SubagentRun | undefined {
       },
     ];
   });
-  const { effort, name, repo, speed, tokens } = run;
+  const { caseName, effort, name, repo, speed, tokens } = run;
+  const flow = readFlowStage(run.flow);
   return {
     id: run.id,
     ...(typeof name === "string" && name.trim() && { name: name.trim() }),
@@ -101,6 +145,9 @@ export function readWorkerRun(value: unknown): SubagentRun | undefined {
       Number.isSafeInteger(tokens) &&
       tokens >= 0 && { tokens }),
     ...(typeof repo === "string" && repo && { repo }),
+    ...(typeof caseName === "string" &&
+      caseName.trim() && { caseName: caseName.trim() }),
+    ...(flow && { flow }),
     transcript,
   };
 }
@@ -205,9 +252,12 @@ export function applySubagentNotice(
   const data = record(value);
   const status = readSubagentStatus(data?.status);
   if (!run || !status) return subagents;
-  const previous = run.repo
-    ? subagents.find(({ id }) => id === run.id)
-    : undefined;
+  const previous =
+    run.repo || run.flow
+      ? subagents.find(
+          ({ id, flow }) => id === run.id && flow?.runId === run.flow?.runId,
+        )
+      : undefined;
   if (
     previous &&
     (previous.status === "Finished" ||

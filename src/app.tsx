@@ -4,6 +4,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { AppHeader } from "./app-header";
 import { setBrowserProfile } from "./browser/browser-client";
 import { BrowserPermission } from "./browser/browser-permission";
+import { sessionBrowserProfile } from "./browser/browser-profile";
 import { readBrowserRequest } from "./browser/browser-request";
 import { useBrowserDevUrls } from "./browser/browser-workspace";
 import {
@@ -68,7 +69,9 @@ import { rememberFolder } from "./workspace/recent-folders";
 import { SidePane } from "./workspace/side-pane";
 import {
   lastStackMember,
+  memberKey,
   rememberStackMember,
+  type Stack,
 } from "./workspace/stack/stack-members";
 import { useFolderMenu } from "./workspace/use-folder-menu";
 import { WorkspaceMenu } from "./workspace/workspace-menu";
@@ -96,6 +99,7 @@ export function App() {
     setBrowserOpen,
     setConsoleOpen,
     showFiles,
+    showPreview,
     closeFiles,
     toggleFiles,
     toggleBrowser,
@@ -113,13 +117,15 @@ export function App() {
   const files = useWorkspaceFiles(fileWorkspace);
   const { path: openFile, open: openPath } = files;
   const [openQuick, setOpenQuick] = useState(0);
+  // The file preview covers the chat column until the user shows the chat again.
+  const [previewExpanded, setPreviewExpanded] = useState(false);
   const [filesRefresh, setFilesRefresh] = useState(0);
   const openLinkedFile = useCallback(
     (...args: Parameters<typeof openPath>) => {
-      showFiles();
+      showPreview();
       openPath(...args);
     },
-    [openPath, showFiles],
+    [openPath, showPreview],
   );
   function captureTodo(source: TodoCapture) {
     setTodoCapture(source);
@@ -142,7 +148,7 @@ export function App() {
     setSettingsTab(tab);
     setSettingsVisibility("open");
   }, []);
-  const [stackSetupOpen, setStackSetupOpen] = useState(false);
+  const [stackSetup, setStackSetup] = useState<Stack | "new" | null>(null);
   const [workspaceDialog, setWorkspaceDialog] = useState({
     open: false,
     id: 0,
@@ -159,8 +165,7 @@ export function App() {
     exited: folderMenuExited,
   } = useFolderMenu();
   const [page, setPage] = useState<DesktopPage | null>(null);
-  const conversationVisible =
-    !page && !settingsOpen && !(filesOpen && openFile && !files.alongside);
+  const conversationVisible = !page && !settingsOpen;
   const refreshFiles = useCallback(() => setFilesRefresh((n) => n + 1), []);
   const pi = usePiWorkspace(conversationVisible, refreshFiles);
   const { state } = pi;
@@ -170,15 +175,26 @@ export function App() {
   useEffect(() => {
     if (openedFolder) rememberFolder(openedFolder);
   }, [openedFolder]);
-  usePanePersistence(state.workspace?.root, layout);
-  // Each project gets its own browser sign-ins and page; agents use the active project's.
-  const browserProfile = state.workspace?.mainRoot ?? "";
+  const browserProfile = sessionBrowserProfile(
+    state.workspace?.mainRoot,
+    state.session?.setup ? undefined : state.session?.id,
+  );
+  usePanePersistence(state.workspace?.root, browserProfile, layout);
+  // A stable membership key avoids native calls for every streamed token.
+  const runningProfiles = JSON.stringify(
+    pi.runningProfiles(state, browserProfile),
+  );
   useBrowserDevUrls(browserProfile);
   useWindowLifecycle(pi);
-  const [readyProfile, setReadyProfile] = useState<string>();
-  const browserReady = browserOpen && readyProfile === browserProfile;
+  const [selection, setSelection] = useState<{
+    profile: string;
+    ready: boolean;
+  }>();
+  if (selection && selection.profile !== browserProfile)
+    setSelection(undefined);
+  const browserReady = browserOpen && selection?.ready;
   const browserMarks = usePageAnnotations(
-    readyProfile === browserProfile
+    selection?.ready
       ? JSON.stringify([browserProfile, state.session?.processId])
       : null,
   );
@@ -187,17 +203,19 @@ export function App() {
     : undefined;
   useEffect(() => {
     let current = true;
-    void setBrowserProfile(browserProfile)
-      .catch((error: unknown) => {
+    void setBrowserProfile(browserProfile, JSON.parse(runningProfiles)).then(
+      () => {
+        if (current) setSelection({ profile: browserProfile, ready: true });
+      },
+      (error: unknown) => {
         console.error("Could not switch the browser profile:", error);
-      })
-      .finally(() => {
-        if (current) setReadyProfile(browserProfile);
-      });
+        if (current) setSelection({ profile: browserProfile, ready: false });
+      },
+    );
     return () => {
       current = false;
     };
-  }, [browserProfile]);
+  }, [browserProfile, runningProfiles]);
   const closeSettings = useCallback(() => {
     setSettingsVisibility((visibility) =>
       visibility === "open" ? "closed" : visibility,
@@ -254,27 +272,47 @@ export function App() {
   const modalOpen = Boolean(blockingDialog || providerAuth);
   const webLink = useWebLinks();
   const browserRequest = readBrowserRequest(blockingDialog);
-  const sessionPrompt =
-    !providerAuth &&
-    blockingDialog &&
-    (browserRequest && state.session ? (
-      <BrowserPermission
-        profile={browserProfile}
-        key={blockingDialog.id}
-        request={browserRequest}
-        dialog={blockingDialog}
-        owner={state.session.processId}
-        onAnswer={pi.answerDialog}
-        onShow={showBrowser}
-      />
-    ) : (
-      <PiDialogPrompt
-        key={blockingDialog.id}
-        request={blockingDialog}
-        onAnswer={pi.answerDialog}
-        onExpire={pi.dismissDialog}
-      />
-    ));
+  // Keep the same request mounted across switches, including while a click is in flight.
+  const pending = pi.backgroundDialogs();
+  if (browserRequest && blockingDialog && state.session) {
+    pending.push({
+      owner: state.session.processId,
+      profile: browserProfile,
+      dialog: blockingDialog,
+    });
+  }
+  const sessionPrompt = (
+    <>
+      {!providerAuth && blockingDialog && !browserRequest && (
+        <PiDialogPrompt
+          key={blockingDialog.id}
+          request={blockingDialog}
+          onAnswer={pi.answerDialog}
+          onExpire={pi.dismissDialog}
+        />
+      )}
+      {pending.map(({ owner, profile, dialog }) => {
+        const request = readBrowserRequest(dialog);
+        return (
+          request && (
+            <BrowserPermission
+              key={JSON.stringify([owner, dialog.id])}
+              profile={profile}
+              request={request}
+              dialog={dialog}
+              owner={owner}
+              foreground={dialog === blockingDialog && !providerAuth}
+              onWaiting={pi.setBrowserWaiting}
+              onAnswer={pi.answerDialog}
+              onShow={() => {
+                if (pi.readState().session?.processId === owner) showBrowser();
+              }}
+            />
+          )
+        );
+      })}
+    </>
+  );
   function draftText(text: string, mode?: "replace" | "append") {
     const draft = pi.readState().draft.trimEnd();
     if (mode === "replace") pi.setDraft(text);
@@ -283,8 +321,8 @@ export function App() {
     requestAnimationFrame(() => document.getElementById("prompt")?.focus());
   }
   function showChat() {
-    if (!files.alongside) closeFiles();
     closeSettings();
+    setPreviewExpanded(false);
   }
   const navigate = useDesktopEvents(
     pi,
@@ -308,6 +346,9 @@ export function App() {
     toggleBrowser,
     toggleApiMap,
     toggleFiles,
+    toggleFileExpand: openFile
+      ? () => setPreviewExpanded((expanded) => !expanded)
+      : undefined,
     toggleConsole: consoleToggle,
     toggleSettings: () => {
       closeFolderMenu();
@@ -388,8 +429,17 @@ export function App() {
   );
 
   const graphOpen = apiMapOpen && Boolean(workspace);
-  const viewedFile = filesOpen && workspace ? openFile : null;
+  const viewedFile =
+    !browserOpen &&
+    !graphOpen &&
+    !todosOpen &&
+    fileWorkspace === workspace?.root
+      ? openFile
+      : null;
   if (!graphOpen && graphItems.length) setGraphItems([]);
+  // Closing or collapsing the preview gives the chat its space back.
+  if (previewExpanded && !(viewedFile && workspace)) setPreviewExpanded(false);
+  const fileExpanded = previewExpanded && Boolean(viewedFile && workspace);
   const graphAttachment = graphOpen
     ? graphSelectionAttachment(graphItems, () => {
         setGraphItems([]);
@@ -397,22 +447,35 @@ export function App() {
       })
     : undefined;
   const attachment = graphAttachment ?? browserAttachment;
-  const openingBrowser = <Opening what="browser" />;
+  const openingBrowser =
+    selection?.ready === false ? (
+      <p role="alert" className="p-4 text-sm">
+        Could not open this session’s browser.
+      </p>
+    ) : (
+      <Opening what="browser" />
+    );
 
   return (
-    <div className="grid h-full grid-cols-[minmax(10rem,32%)_minmax(0,1fr)] overflow-clip sm:grid-cols-[15rem_minmax(0,1fr)] lg:grid-cols-[17rem_minmax(0,1fr)]">
+    <div className="h-full overflow-clip">
       {splash && <ProjectSplash {...splash} />}
-      <div className="contents" inert={Boolean(splash)}>
-        <WorkspaceSidebar
-          pi={pi}
-          checkouts={checkouts}
-          settingsOpen={settingsOpen}
-          onOpenSettings={openSettings}
-          onOpenWorkspace={toggleFolderMenu}
-          workspaceMenuOpen={folderMenu?.id === "workspace-button"}
-          navigationBlocked={Boolean(folderMenu || settingsOpen || modalOpen)}
-        />
-        <main className="flex min-h-0 min-w-0">
+      <div className="flex h-full" inert={Boolean(splash)}>
+        <SidePane
+          label="Resize workspace sidebar"
+          widthKey="armetiq:sidebar-width"
+          left
+        >
+          <WorkspaceSidebar
+            pi={pi}
+            checkouts={checkouts}
+            settingsOpen={settingsOpen}
+            onOpenSettings={openSettings}
+            onOpenWorkspace={toggleFolderMenu}
+            workspaceMenuOpen={folderMenu?.id === "workspace-button"}
+            navigationBlocked={Boolean(folderMenu || settingsOpen || modalOpen)}
+          />
+        </SidePane>
+        <main className="flex min-h-0 min-w-0 flex-1 has-[>[data-stacked]]:flex-col">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <AppHeader
               onCommands={() => setPage("commands")}
@@ -425,98 +488,60 @@ export function App() {
               commandRoot={consoleRoot}
               refresh={filesRefresh}
             />
-            <div className="flex min-h-0 flex-1">
-              <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-                <div
-                  className={
-                    viewedFile && files.alongside
-                      ? "flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row"
-                      : "flex min-h-0 flex-1 flex-col"
+            <div className="flex min-h-0 flex-1 has-[>[data-stacked]]:flex-col">
+              <div
+                className={`min-h-0 min-w-0 flex-1 flex-col ${fileExpanded ? "hidden" : "flex"}`}
+              >
+                <ConversationTranscript
+                  state={state}
+                  liveText={liveText}
+                  emptyConversation={emptyConversation}
+                  needsProvider={needsProvider}
+                  workspaceButton={workspaceButton}
+                  newButton={newButton}
+                  oneOffButton={oneOffButton}
+                  connectButton={connectButton}
+                  tour={
+                    tourStep && (
+                      <TourProgress step={tourStep} onSkip={finishTour} />
+                    )
                   }
-                >
-                  {viewedFile && workspace && (
-                    <Suspense fallback={<Opening what="file" />}>
-                      <FileViewer
-                        files={files}
-                        key={workspace.root}
-                        workspaceRoot={workspace.root}
-                        onCaptureTodo={captureTodo}
-                        canMention={Boolean(session)}
-                        readOnly={isSshFolder(workspace.root)}
-                        path={viewedFile}
-                        refresh={filesRefresh}
-                        onSaved={() => setFilesRefresh((n) => n + 1)}
-                        onClose={() => files.close()}
-                      />
-                    </Suspense>
-                  )}
-                  <div
-                    className={
-                      viewedFile && files.alongside
-                        ? "flex min-h-0 min-w-0 flex-1 flex-col border-l"
-                        : "contents"
-                    }
+                  mentionCheckouts={pi.mentionCheckouts()}
+                  onDraft={draftText}
+                  onOpenSession={pi.openSavedSession}
+                  onEditSteer={pi.editSteer}
+                  onSendSteersNow={pi.sendSteersNow}
+                  onOpenFile={workspace && session ? openLinkedFile : undefined}
+                />
+                <ConversationError
+                  pi={pi}
+                  session={session}
+                  canSwitch={canSwitch}
+                />
+                {state.recoveredQueue.length > 0 && (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => setPage("recovery")}
                   >
-                    <div
-                      className={
-                        viewedFile && !files.alongside ? "hidden" : "contents"
-                      }
-                    >
-                      <ConversationTranscript
-                        state={state}
-                        liveText={liveText}
-                        emptyConversation={emptyConversation}
-                        needsProvider={needsProvider}
-                        workspaceButton={workspaceButton}
-                        newButton={newButton}
-                        oneOffButton={oneOffButton}
-                        connectButton={connectButton}
-                        tour={
-                          tourStep && (
-                            <TourProgress step={tourStep} onSkip={finishTour} />
-                          )
-                        }
-                        mentionCheckouts={pi.mentionCheckouts()}
-                        onDraft={draftText}
-                        onOpenSession={pi.openSavedSession}
-                        onEditSteer={pi.editSteer}
-                        onSendSteersNow={pi.sendSteersNow}
-                        onOpenFile={
-                          workspace && session ? openLinkedFile : undefined
-                        }
-                      />
-                      <ConversationError
-                        pi={pi}
-                        session={session}
-                        canSwitch={canSwitch}
-                      />
-                    </div>
-                    {state.recoveredQueue.length > 0 && (
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        onClick={() => setPage("recovery")}
-                      >
-                        Review {state.recoveredQueue.length} paused{" "}
-                        {state.recoveredQueue.length === 1
-                          ? "follow-up"
-                          : "follow-ups"}
-                      </Button>
-                    )}
-                    {session && (
-                      <ConversationComposer
-                        pi={pi}
-                        needsProvider={needsProvider}
-                        emptyConversation={emptyConversation}
-                        connectButton={connectButton}
-                        changes={gitChanges.files}
-                        stackMember={stackMember}
-                        onOpenFile={workspace ? openLinkedFile : undefined}
-                        {...(attachment && { attach: attachment })}
-                      />
-                    )}
-                  </div>
-                </div>
+                    Review {state.recoveredQueue.length} paused{" "}
+                    {state.recoveredQueue.length === 1
+                      ? "follow-up"
+                      : "follow-ups"}
+                  </Button>
+                )}
+                {session && (
+                  <ConversationComposer
+                    pi={pi}
+                    needsProvider={needsProvider}
+                    emptyConversation={emptyConversation}
+                    connectButton={connectButton}
+                    changes={gitChanges.files}
+                    stackMember={stackMember}
+                    onOpenFile={workspace ? openLinkedFile : undefined}
+                    {...(attachment && { attach: attachment })}
+                  />
+                )}
                 <div className="shrink-0 px-4 pb-2 sm:px-6">
                   <div className="mx-auto max-w-3xl">
                     <PaneBar
@@ -542,6 +567,31 @@ export function App() {
                   </div>
                 </div>
               </div>
+              {viewedFile && workspace && (
+                <SidePane
+                  label="Resize file preview"
+                  widthKey="armetiq:preview-pane-width"
+                  defaultWidth={480}
+                  expanded={fileExpanded}
+                >
+                  <Suspense fallback={<Opening what="file" />}>
+                    <FileViewer
+                      files={files}
+                      key={workspace.root}
+                      workspaceRoot={workspace.root}
+                      onCaptureTodo={captureTodo}
+                      canMention={Boolean(session)}
+                      readOnly={isSshFolder(workspace.root)}
+                      path={viewedFile}
+                      refresh={filesRefresh}
+                      onSaved={() => setFilesRefresh((n) => n + 1)}
+                      onClose={() => files.close()}
+                      expanded={fileExpanded}
+                      onToggleExpand={() => setPreviewExpanded(!fileExpanded)}
+                    />
+                  </Suspense>
+                </SidePane>
+              )}
               {graphOpen && workspace && (
                 <SidePane
                   label="Resize Code Graph"
@@ -566,7 +616,7 @@ export function App() {
                   widthKey="armetiq:browser-pane-width"
                 >
                   <Suspense fallback={openingBrowser}>
-                    {readyProfile !== browserProfile ? (
+                    {!selection?.ready ? (
                       openingBrowser
                     ) : (
                       <BrowserPane
@@ -577,14 +627,15 @@ export function App() {
                         onManagePresets={() => openSettings("browser")}
                         marks={browserMarks}
                         blocked={Boolean(
-                          settingsOpen ||
+                          splash ||
+                            settingsOpen ||
                             providerAuth ||
                             // Browser permission overlays are detected by the viewport only when rendered.
                             (blockingDialog && !browserRequest) ||
                             webLink.pending ||
                             shownFolderMenu ||
                             workspaceDialog.open ||
-                            stackSetupOpen,
+                            stackSetup,
                         )}
                       />
                     )}
@@ -602,41 +653,53 @@ export function App() {
             />
           </div>
           {filesOpen && workspace && (
-            <Suspense fallback={<Opening what="files" />}>
-              <FilesPane
-                key={workspace.root}
-                workspaceRoot={workspace.root}
-                openFile={openFile}
-                openQuick={openQuick}
-                onQuickOpenHandled={() => setOpenQuick(0)}
-                onOpenFile={files.open}
-                readOnly={isSshFolder(workspace.root)}
-                onChange={(change) => {
-                  if (change) files.change(change);
-                  setFilesRefresh((n) => n + 1);
-                }}
-                refresh={filesRefresh}
-                onRefresh={() => setFilesRefresh((n) => n + 1)}
-                onClose={closeFiles}
-                changes={gitChanges}
-                stack={Boolean(workspace.stackName)}
-                stackMember={stackMember}
-              />
-            </Suspense>
+            <SidePane
+              label="Resize Files"
+              widthKey="armetiq:files-pane-width"
+              defaultWidth={294}
+            >
+              <Suspense fallback={<Opening what="files" />}>
+                <FilesPane
+                  key={workspace.root}
+                  workspaceRoot={workspace.root}
+                  openFile={openFile}
+                  openQuick={openQuick}
+                  onQuickOpenHandled={() => setOpenQuick(0)}
+                  onOpenFile={files.open}
+                  readOnly={isSshFolder(workspace.root)}
+                  onChange={(change) => {
+                    if (change) files.change(change);
+                    setFilesRefresh((n) => n + 1);
+                  }}
+                  refresh={filesRefresh}
+                  onRefresh={() => setFilesRefresh((n) => n + 1)}
+                  onClose={closeFiles}
+                  changes={gitChanges}
+                  stack={Boolean(workspace.stackName)}
+                  stackMember={stackMember}
+                />
+              </Suspense>
+            </SidePane>
           )}
           {todosOpen && (
-            <TodosPanel
-              pi={pi}
-              stackMember={stackMember}
-              capture={todoCapture}
-              onClearCapture={() => setTodoCapture(null)}
-              focusRequest={todosFocus}
-              onLaunched={() => {
-                setBrowserOpen(false);
-                setApiMapOpen(false);
-              }}
-              onClose={toggleTodos}
-            />
+            <SidePane
+              label="Resize Todos"
+              widthKey="armetiq:todos-pane-width"
+              defaultWidth={294}
+            >
+              <TodosPanel
+                pi={pi}
+                stackMember={stackMember}
+                capture={todoCapture}
+                onClearCapture={() => setTodoCapture(null)}
+                focusRequest={todosFocus}
+                onLaunched={() => {
+                  setBrowserOpen(false);
+                  setApiMapOpen(false);
+                }}
+                onClose={toggleTodos}
+              />
+            </SidePane>
           )}
         </main>
       </div>
@@ -680,21 +743,42 @@ export function App() {
             void pi.startSession(undefined, undefined, { oneOff: true });
           }}
           onOpenRemote={showWorkspaceDialog}
-          onOpenStacks={() => setStackSetupOpen(true)}
+          onOpenStacks={setStackSetup}
           onOpenStack={(stackId) => pi.openWorkspace({ stackId })}
           onClose={closeFolderMenu}
           closing={!folderMenu}
           onExited={folderMenuExited}
         />
       )}
-      {stackSetupOpen && (
+      {stackSetup && (
         <DeferredDialog>
           <StackSetup
+            key={stackSetup === "new" ? "new" : stackSetup.id}
+            editing={stackSetup === "new" ? null : stackSetup}
+            onEdit={setStackSetup}
             initialFolder={openedFolder ?? null}
-            onClose={() => setStackSetupOpen(false)}
+            onClose={() => setStackSetup(null)}
             onOpen={async (stack) => {
-              const failure = await pi.openWorkspace({ stackId: stack.id });
-              if (!failure) setStackSetupOpen(false);
+              let failure: string | null = null;
+              if (stackSetup === "new") {
+                failure = await pi.openWorkspace({ stackId: stack.id });
+              } else if (
+                workspace?.stackName &&
+                folderName(workspace.mainRoot) === stack.id
+              ) {
+                if (!workspace.linked) {
+                  const kept = new Set(stack.members.map(memberKey));
+                  stackSetup.members.forEach((repo, index) => {
+                    const member = workspace.stackMembers?.[index];
+                    if (!member || kept.has(memberKey(repo))) return;
+                    files.change({ path: member.label, target: null });
+                    if (member.label === stackMember) changeStackMember(null);
+                  });
+                  refreshFiles();
+                }
+                failure = await pi.openWorkspace({ checkout: workspace.root });
+              }
+              if (!failure) setStackSetup(null);
               return failure;
             }}
           />

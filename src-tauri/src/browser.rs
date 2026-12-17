@@ -5,6 +5,17 @@ use tauri::WebviewWindow;
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::cleanup::{remove_session, retry_pending};
+
+#[cfg(not(windows))]
+pub(crate) fn remove_session(
+    _: &tauri::AppHandle,
+    _: &std::path::Path,
+    _: &std::path::Path,
+    _: &str,
+) {
+}
 
 #[derive(Clone, Serialize)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -15,6 +26,8 @@ pub struct TabInfo {
     loading: bool,
     active: bool,
     agent: bool,
+    /// The agent opened this tab, so it may lock it.
+    own: bool,
     locked: bool,
 }
 
@@ -161,9 +174,6 @@ pub struct Interaction {
     pages: Option<f64>,
     // For show: the tab to bring into view; the agent's tab when absent.
     tab: Option<u32>,
-    // Set only by the sign-in prompt after the user approves it; agent input never carries it.
-    #[serde(default)]
-    confirmed: bool,
 }
 
 #[cfg(not(windows))]
@@ -174,12 +184,12 @@ pub async fn browser_status(
     window: WebviewWindow,
     research: Option<bool>,
     agent: Option<bool>,
+    profile: Option<String>,
 ) -> Result<BrowserState, String> {
     #[cfg(windows)]
-    return windows::on_main(window, move |_| {
-        Ok(windows::status(View::of(research, agent)))
-    })
-    .await;
+    return windows::Request::new(window, profile)?
+        .on_main(move |_, project| Ok(windows::status(project, View::of(research, agent))))
+        .await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -207,21 +217,24 @@ pub async fn browser_navigate(
     research: Option<bool>,
     new_tab: Option<bool>,
     agent: Option<bool>,
+    profile: Option<String>,
 ) -> Result<String, String> {
     #[cfg(windows)]
     {
         let target = destination(&input, search.unwrap_or_default())?;
-        return windows::on_main(window, move |window| {
-            windows::navigate(
-                window,
-                &target,
-                research.unwrap_or_default(),
-                new_tab.unwrap_or_default(),
-                agent.unwrap_or_default(),
-            )?;
-            Ok(target.into())
-        })
-        .await;
+        return windows::Request::new(window, profile)?
+            .on_main(move |window, project| {
+                windows::navigate(
+                    window,
+                    project,
+                    &target,
+                    research.unwrap_or_default(),
+                    new_tab.unwrap_or_default(),
+                    agent.unwrap_or_default(),
+                )?;
+                Ok(target.into())
+            })
+            .await;
     }
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
@@ -244,7 +257,7 @@ pub async fn browser_emulate(
 ) -> Result<(), String> {
     #[cfg(windows)]
     return windows::emulation::apply(
-        window,
+        windows::Request::new(window, None)?,
         windows::emulation::Target::User(tab_id),
         viewport,
         user_agent,
@@ -262,10 +275,11 @@ pub async fn browser_emulate_agent(
     navigation_id: u64,
     viewport: Option<EmulatedViewport>,
     user_agent: Option<String>,
+    profile: Option<String>,
 ) -> Result<(), String> {
     #[cfg(windows)]
     return windows::emulation::apply(
-        window,
+        windows::Request::new(window, profile)?,
         windows::emulation::Target::Agent {
             tab_id,
             url,
@@ -303,9 +317,16 @@ pub async fn browser_diagnostics(
     url: String,
     navigation_id: u64,
     kind: DiagnosticsKind,
+    profile: Option<String>,
 ) -> Result<String, String> {
     #[cfg(windows)]
-    return windows::devtools::read(window, url, navigation_id, kind).await;
+    return windows::devtools::read(
+        windows::Request::new(window, profile)?,
+        url,
+        navigation_id,
+        kind,
+    )
+    .await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -316,9 +337,15 @@ pub async fn browser_page(
     navigation_id: Option<u64>,
     research: Option<bool>,
     agent: Option<bool>,
+    profile: Option<String>,
 ) -> Result<Page, String> {
     #[cfg(windows)]
-    return windows::page(window, navigation_id, View::of(research, agent)).await;
+    return windows::page(
+        windows::Request::new(window, profile)?,
+        navigation_id,
+        View::of(research, agent),
+    )
+    .await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -328,9 +355,14 @@ pub async fn browser_capture(
     window: WebviewWindow,
     research: bool,
     agent: Option<bool>,
+    profile: Option<String>,
 ) -> Result<BrowserCapture, String> {
     #[cfg(windows)]
-    return windows::annotate::capture(window, View::of(Some(research), agent)).await;
+    return windows::annotate::capture(
+        windows::Request::new(window, profile)?,
+        View::of(Some(research), agent),
+    )
+    .await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -343,20 +375,40 @@ pub async fn browser_inspect(
     target: String,
 ) -> Result<Vec<Option<InspectedElement>>, String> {
     #[cfg(windows)]
-    return windows::annotate::inspect(window, View::of(Some(research), None), boxes, target).await;
+    return windows::annotate::inspect(
+        windows::Request::new(window, None)?,
+        View::of(Some(research), None),
+        boxes,
+        target,
+    )
+    .await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
 
-/// Selects the project whose browser profile, sign-ins and open page the Browser tab uses.
-#[tauri::command]
-pub async fn browser_profile(window: WebviewWindow, key: String) -> Result<(), String> {
+fn validate_profile(key: &str) -> Result<(), String> {
     if key.len() > 4096 || key.chars().any(char::is_control) {
         return Err("The browser profile name is invalid.".into());
     }
+    Ok(())
+}
+
+/// Selects the project whose browser profile, sign-ins and open page the Browser tab uses.
+#[tauri::command]
+pub async fn browser_profile(
+    window: WebviewWindow,
+    key: String,
+    running_profiles: Option<Vec<String>>,
+) -> Result<(), String> {
+    validate_profile(&key)?;
+    if let Some(running) = &running_profiles {
+        for profile in running {
+            validate_profile(profile)?;
+        }
+    }
     #[cfg(windows)]
     return windows::on_main(window, move |window| {
-        windows::tabs::select_profile(window, key)
+        windows::tabs::select_profile(window, key, running_profiles)
     })
     .await;
     #[cfg(not(windows))]
@@ -372,7 +424,7 @@ pub async fn browser_restore(
 ) -> Result<(), String> {
     #[cfg(windows)]
     return windows::on_main(window, move |window| {
-        windows::tabs::restore_session(window, &key, &fallback)
+        windows::tabs::current().restore_session(window, &key, &fallback)
     })
     .await;
     #[cfg(not(windows))]
@@ -383,7 +435,7 @@ pub async fn browser_restore(
 #[tauri::command]
 pub async fn browser_reopen(window: WebviewWindow) -> Result<bool, String> {
     #[cfg(windows)]
-    return windows::on_main(window, windows::tabs::reopen).await;
+    return windows::on_main(window, |window| windows::tabs::current().reopen(window)).await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -441,9 +493,14 @@ pub fn browser_open_external(url: String) -> Result<(), String> {
 
 /// Lists the user's Browser tabs for the current project.
 #[tauri::command]
-pub async fn browser_tabs(window: WebviewWindow) -> Result<Vec<TabInfo>, String> {
+pub async fn browser_tabs(
+    window: WebviewWindow,
+    profile: Option<String>,
+) -> Result<Vec<TabInfo>, String> {
     #[cfg(windows)]
-    return windows::on_main(window, move |_| Ok(windows::tabs::list())).await;
+    return windows::Request::new(window, profile)?
+        .on_main(|_, project| Ok(project.list()))
+        .await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -456,19 +513,22 @@ pub async fn browser_tab(
     action: TabAction,
     id: Option<u32>,
     agent: Option<bool>,
+    profile: Option<String>,
 ) -> Result<Vec<TabInfo>, String> {
     #[cfg(windows)]
-    return windows::on_main(window, move |window| {
-        let id = || id.ok_or_else(|| "Name the tab by its number.".to_string());
-        let agent = agent.unwrap_or_default();
-        match action {
-            TabAction::New => windows::tabs::open(window, None, true).map(drop),
-            TabAction::Switch => windows::tabs::switch(window, id()?, agent),
-            TabAction::Close => windows::tabs::close(window, id()?, agent),
-        }?;
-        Ok(windows::tabs::list())
-    })
-    .await;
+    return windows::Request::new(window, profile)?
+        .on_main(move |window, project| {
+            let id = || id.ok_or_else(|| "Name the tab by its number.".to_string());
+            let agent = agent.unwrap_or_default();
+            match action {
+                TabAction::New if agent => project.agent_open(window, None, true).map(drop),
+                TabAction::New => project.open(window, None, true).map(drop),
+                TabAction::Switch => project.switch(window, id()?, agent),
+                TabAction::Close => project.close(window, id()?, agent),
+            }?;
+            Ok(project.list())
+        })
+        .await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -479,21 +539,27 @@ pub async fn browser_tab_lock(
     window: WebviewWindow,
     action: TabLockAction,
     owner: Option<String>,
+    profile: Option<String>,
 ) -> Result<(), String> {
     #[cfg(windows)]
-    return windows::on_main(window, move |window| {
-        windows::tabs::set_lock(window, action, owner)
-    })
-    .await;
+    {
+        let scoped = profile.is_some();
+        return windows::Request::new(window, profile)?
+            .on_main(move |window, project| project.set_lock(window, action, owner, scoped))
+            .await;
+    }
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
 
 /// Numbers the interactive elements in view so the agent can name them by index.
 #[tauri::command]
-pub async fn browser_elements(window: WebviewWindow) -> Result<String, String> {
+pub async fn browser_elements(
+    window: WebviewWindow,
+    profile: Option<String>,
+) -> Result<String, String> {
     #[cfg(windows)]
-    return windows::interact::elements(window).await;
+    return windows::interact::elements(&windows::Request::new(window, profile)?).await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -502,9 +568,10 @@ pub async fn browser_elements(window: WebviewWindow) -> Result<String, String> {
 pub async fn browser_interact(
     window: WebviewWindow,
     interaction: Interaction,
+    profile: Option<String>,
 ) -> Result<String, String> {
     #[cfg(windows)]
-    return windows::interact::run(window, interaction).await;
+    return windows::interact::run(windows::Request::new(window, profile)?, interaction).await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }
@@ -513,9 +580,10 @@ pub async fn browser_interact(
 pub async fn browser_search_results(
     window: WebviewWindow,
     navigation_id: u64,
+    profile: Option<String>,
 ) -> Result<Vec<SearchResult>, String> {
     #[cfg(windows)]
-    return windows::search_results(window, navigation_id).await;
+    return windows::search_results(windows::Request::new(window, profile)?, navigation_id).await;
     #[cfg(not(windows))]
     Err(UNAVAILABLE.into())
 }

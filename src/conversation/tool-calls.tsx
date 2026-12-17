@@ -127,22 +127,16 @@ function ToolCall({
 function ToolEntry({
   item,
   expanded,
-  failureId,
 }: {
   item: ToolActivity;
   expanded: boolean;
-  failureId: string | undefined;
 }) {
   return (
     <li className="min-w-0">
       {item.name === "subagent" ? (
         <SubagentRow item={item} />
       ) : (
-        <ToolCall
-          key={failureId === item.id ? `${item.id}:failure` : item.id}
-          item={item}
-          expanded={expanded || failureId === item.id}
-        />
+        <ToolCall item={item} expanded={expanded} />
       )}
       {item.children?.length ? (
         <ul
@@ -150,12 +144,7 @@ function ToolEntry({
           className="mb-2 ml-4 min-w-0 divide-y divide-border border-l border-border pl-1"
         >
           {item.children.map((child) => (
-            <ToolEntry
-              key={child.id}
-              item={child}
-              expanded={expanded}
-              failureId={failureId}
-            />
+            <ToolEntry key={child.id} item={child} expanded={expanded} />
           ))}
         </ul>
       ) : null}
@@ -173,6 +162,62 @@ function flattenCalls(items: ToolActivity[]): ToolActivity[] {
   return items.flatMap((item) => [item, ...flattenCalls(item.children ?? [])]);
 }
 
+function isFailure({ status, checkExit }: ToolActivity) {
+  return status === "Failed" || (checkExit !== undefined && checkExit !== 0);
+}
+
+/** Failed calls only, with each run of skipped calls summarized as one row. */
+function FailureList({
+  calls,
+  onShowAll,
+}: {
+  calls: ToolActivity[];
+  onShowAll: () => void;
+}) {
+  const rows: { skipped: number; failure?: ToolActivity }[] = [];
+  let skipped = 0;
+  for (const call of calls) {
+    if (!isFailure(call)) {
+      skipped++;
+      continue;
+    }
+    rows.push({ skipped, failure: call });
+    skipped = 0;
+  }
+  if (skipped) rows.push({ skipped });
+  return (
+    <ul
+      aria-label="Failed tool calls"
+      className="divide-y divide-border border-t border-border"
+    >
+      {rows.flatMap(({ skipped, failure }, index) => [
+        skipped > 0 && (
+          <li key={`skipped-${failure?.id ?? index}`}>
+            <button
+              type="button"
+              className={`${summaryClass} text-muted-foreground`}
+              onClick={onShowAll}
+            >
+              <span className="size-3.5 shrink-0" aria-hidden="true" />
+              {skipped} {skipped === 1 ? "tool call" : "tool calls"}{" "}
+              {failure ? "prior" : "after"}
+            </button>
+          </li>
+        ),
+        failure && (
+          <li key={failure.id} className="min-w-0">
+            {failure.name === "subagent" ? (
+              <SubagentRow item={failure} />
+            ) : (
+              <ToolCall item={failure} expanded />
+            )}
+          </li>
+        ),
+      ])}
+    </ul>
+  );
+}
+
 export function ToolGroup({
   items,
   defaultOpen = false,
@@ -181,24 +226,23 @@ export function ToolGroup({
   defaultOpen?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const [failureId, setFailureId] = useState<string>();
+  const [failuresOnly, setFailuresOnly] = useState(false);
   if (items.length === 0) return null;
   const running = items.filter(({ status }) => status === "Running").length;
   const active = activeCall(items);
   const activeTarget = active && toolTarget(active);
   const calls = flattenCalls(items);
-  const failures = calls.filter(
-    ({ status, checkExit }) =>
-      status === "Failed" || (checkExit !== undefined && checkExit !== 0),
-  );
-  const failed = failures.length;
+  const failed = calls.filter(isFailure).length;
   const interrupted = calls.filter(
     ({ status }) => status === "Interrupted",
   ).length;
   return (
     <Collapsible
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) setFailuresOnly(false);
+      }}
       className="group/batch min-w-0 overflow-hidden rounded-lg border border-border bg-card text-xs"
     >
       <CollapsibleTrigger className={`${summaryClass} flex-wrap`}>
@@ -237,7 +281,7 @@ export function ToolGroup({
           </span>
         )}
       </CollapsibleTrigger>
-      {failures[0] && (
+      {failed > 0 && !failuresOnly && (
         <Button
           type="button"
           size="xs"
@@ -245,26 +289,25 @@ export function ToolGroup({
           className="ml-2 mb-1 text-destructive"
           onClick={() => {
             setOpen(true);
-            setFailureId(failures[0]?.id);
+            setFailuresOnly(true);
           }}
         >
-          Show failure
+          {failed === 1 ? "Show failure" : "Show failures"}
         </Button>
       )}
       <CollapsibleContent>
-        <ul
-          aria-label="Tool calls"
-          className="divide-y divide-border border-t border-border"
-        >
-          {items.map((item) => (
-            <ToolEntry
-              key={item.id}
-              item={item}
-              expanded={defaultOpen}
-              failureId={failureId}
-            />
-          ))}
-        </ul>
+        {failuresOnly ? (
+          <FailureList calls={calls} onShowAll={() => setFailuresOnly(false)} />
+        ) : (
+          <ul
+            aria-label="Tool calls"
+            className="divide-y divide-border border-t border-border"
+          >
+            {items.map((item) => (
+              <ToolEntry key={item.id} item={item} expanded={defaultOpen} />
+            ))}
+          </ul>
+        )}
       </CollapsibleContent>
     </Collapsible>
   );

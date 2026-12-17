@@ -16,7 +16,7 @@ function words(text) {
 // Match the memory store's identity rule without changing literal titles or cues that quote code.
 const identity = (text) => /["'`]/.test(text) ? text : text.normalize("NFC").replace(/\p{Zs}+/gu, " ");
 
-function ambiguousBodies(notes) {
+export function ambiguousBodies(notes) {
   const titles = new Map();
   const cues = new Map();
   const conflicts = new Set();

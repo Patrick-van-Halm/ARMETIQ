@@ -3,13 +3,13 @@
 // every model turn, so descriptions say only what changes the model's choice or call.
 
 const ruleParts = [
-  ["code", "code for symbols, references and call sites (include the defining file); a complete rename preview shows affected code, so review it then apply without separate lookups"], [null, "grep first for logs, text and regex"], [null, "find for globs"], [null, "ls for directory entries"],
+  ["code", "code for symbols, references and call sites (include the defining file); a complete rename preview shows affected code, so review it then apply without separate lookups"], [null, "grep first for logs, text and regex (context 0–2, limit 1–50)"], [null, "find for globs"], [null, "ls for directory entries"],
   [null, "read for file contents (pattern for matching blocks of one known file)"], ["project_info", "project_info for languages, scripts and the test command"],
-  ["git", "git for status, diff, log and show (never shell lookups)"], ["check", process.env.ARMETIQ_SUBAGENT_ROLE === "worker"
+  ["git", "git for status, diff (inspect uncommitted patches), log and show (never shell lookups)"], ["check", process.env.ARMETIQ_SUBAGENT_ROLE === "worker"
     ? "check for configured tests, builds, lint or literal argv (program + args); never guess a checker"
     : "check for scripts needing exit status, tests, builds and lint (program + args); never guess a checker"],
 ];
-export const readRule = (active = []) => `Choose by evidence: ${ruleParts.filter(([tool]) => !tool || active.includes(tool)).map(([, part]) => part).join(", ")}, bash for shell commands requiring exact stdout. Never list, search or view files through the shell. Reuse search results; refine the scope or pattern only if needed.`;
+export const readRule = (active = []) => `Choose by evidence: ${ruleParts.filter(([tool]) => !tool || active.includes(tool)).map(([, part]) => part).join(", ")}, bash for shell commands requiring exact stdout. Never list, search or view files through the shell. Reuse unchanged results in context; read only missing ranges.`;
 export const scopeRule = "Read affected code first. Fix the cause with the smallest complete change. Prefer existing code, standard libraries, native features, then installed dependencies. Preserve validation, security, accessibility and unrelated work.";
 export const testRule = "Run required checks. For a bug fix, first ask: would any existing test fail on the original code? If yes, leave test files unchanged, even for extra edge cases. If no, add the smallest useful regression test. Honor explicit test requests.";
 // Each model turn resends the whole context, so fewer turns cost fewer tokens and less time.

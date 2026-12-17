@@ -27,11 +27,43 @@ pub struct SettingsSession {
     pub(super) speed: Arc<tempfile::TempDir>,
     pub(super) remote_extension_dir: Option<String>,
     pub(super) speed_file: PathBuf,
+    stack: bool,
+}
+
+impl super::PiProcess {
+    pub fn usage_updates(&self) -> Result<Vec<Value>, String> {
+        Ok(lock(&self.connection)?
+            .usage_updates
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    pub fn begin_settings(&self) -> Result<SettingsSession, String> {
+        let mut state = lock(&self.connection)?;
+        if !state.idle_for_restart() {
+            return Err("The session must be ready and idle to change model settings.".into());
+        }
+        state.configuring = true;
+        Ok(SettingsSession {
+            stdin: self.stdin.clone(),
+            connection: self.connection.clone(),
+            speed: self.speed.clone(),
+            remote_extension_dir: self.child.remote_extension_dir().map(str::to_owned),
+            speed_file: self.speed_file.clone(),
+            stack: self.stack_manifest.is_some(),
+        })
+    }
 }
 
 impl SettingsSession {
     pub fn load_skills(&self) -> Result<Vec<crate::prompt_targets::SkillCommand>, String> {
-        let skills = crate::prompt_targets::load_skills(self)?;
+        let skills = if self.stack {
+            let snapshot = self.speed.path().join(crate::tool_settings::STACK_SKILLS);
+            crate::prompt_targets::stack_skills(&snapshot)?
+        } else {
+            crate::prompt_targets::load_skills(self)?
+        };
         lock(&self.connection)?.skills.clone_from(&skills);
         Ok(skills)
     }
@@ -103,22 +135,22 @@ impl SettingsSession {
     }
 
     pub fn list_providers(&self) -> Result<Value, String> {
-        self.settings_probe("/armetiq-providers")
+        self.settings_probe("")
     }
 
     pub fn refresh_models(&self) -> Result<(), String> {
-        self.settings_action("/armetiq-providers refresh")
+        self.settings_action("refresh")
     }
 
     pub fn disconnect_provider(&self, provider: &str) -> Result<(), String> {
         if !valid_argument(provider) {
             return Err("Invalid provider.".into());
         }
-        self.settings_action(&format!("/armetiq-providers disconnect {provider}"))
+        self.settings_action(&format!("disconnect {provider}"))
     }
 
     pub fn mcp_status(&self) -> Result<Value, String> {
-        self.settings_probe("/armetiq-providers mcp-status")
+        self.settings_probe("mcp-status")
     }
 
     fn settings_action(&self, message: &str) -> Result<(), String> {
@@ -133,26 +165,15 @@ impl SettingsSession {
         }
     }
 
-    fn settings_probe(&self, message: &str) -> Result<Value, String> {
+    fn settings_probe(&self, action: &str) -> Result<Value, String> {
         self.check_auth_extension(&[PROVIDERS_REQUEST])?;
-        let (sender, receiver) = mpsc::channel();
-        {
-            let mut state = lock(&self.connection)?;
-            if state.closed || state.busy || !state.dialogs.is_empty() {
-                return Err("The session must be idle to check settings.".into());
-            }
-            state.provider_list = Some(sender);
-            write_command(
-                &self.stdin,
-                &json!({"type": "prompt", "id": PROVIDERS_REQUEST, "message": message}),
-            )?;
-        }
-        receiver
-            .recv_timeout(Duration::from_secs(8))
-            .map_err(|_| "The settings request timed out.".to_owned())?
+        self.request_with_id(|id| {
+            let message = format!("/{PROVIDERS_REQUEST} {id} {action}");
+            json!({"type": "prompt", "message": message.trim_end()})
+        })
     }
 
-    pub fn ultrafast_models(&self) -> Vec<String> {
+    pub fn ultrafast_models(&self) -> Option<Vec<String>> {
         let result = self
             .check_extension("model-speed.js", &["armetiq-ultrafast"])
             .and_then(|()| {
@@ -163,16 +184,28 @@ impl SettingsSession {
         result
             .ok()
             .and_then(|models| serde_json::from_value(models).ok())
-            .unwrap_or_default()
     }
 
-    /// Asks the engine to read every connected provider's usage again; readings arrive as events.
-    pub fn refresh_usage(&self) -> Result<(), String> {
+    /// Refreshes the requested providers, or all connected providers when none are specified.
+    pub fn refresh_usage(&self, providers: Option<&[String]>) -> Result<Value, String> {
+        if providers.is_some_and(|providers| {
+            providers.is_empty()
+                || providers.iter().any(|id| {
+                    id.is_empty()
+                        || id.len() > 256
+                        || !id
+                            .bytes()
+                            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
+                })
+        }) {
+            return Err("Invalid usage provider selection.".into());
+        }
         self.check_extension("provider-usage.js", &["armetiq-usage"])?;
-        self.request_with_id(
-            |id| json!({"type": "prompt", "message": format!("/armetiq-usage {id}")}),
-        )?;
-        Ok(())
+        self.request_with_id(|id| {
+            let providers = providers.unwrap_or_default().join(" ");
+            let message = format!("/armetiq-usage {id} {providers}");
+            json!({"type": "prompt", "message": message.trim_end()})
+        })
     }
 
     /// Spends one banked usage reset and returns `{ ok, message }`.
@@ -247,8 +280,29 @@ impl Drop for SettingsSession {
     fn drop(&mut self) {
         if let Ok(mut state) = lock(&self.connection) {
             state.pending = None;
-            state.provider_list = None;
             state.configuring = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_settings_reply_does_not_consume_the_next_request() {
+        let (sender, receiver) = mpsc::channel();
+        let mut state = Connection {
+            pending: Some(("second".into(), sender)),
+            ..Connection::default()
+        };
+        assert!(state.take_settings_reply("first").is_none());
+        let value = json!({"ok": true});
+        state
+            .take_settings_reply("second")
+            .unwrap()
+            .send(Ok(value.clone()))
+            .unwrap();
+        assert_eq!(receiver.try_recv().unwrap().unwrap(), value);
     }
 }

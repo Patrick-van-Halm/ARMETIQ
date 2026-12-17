@@ -23,7 +23,12 @@ impl ManagedCheckout<'_> {
         )
     }
 
-    fn verify(&self, reference: &str, allow_removed: bool) -> Result<Option<Vec<u8>>, String> {
+    fn verify(
+        &self,
+        reference: &str,
+        allow_removed: bool,
+        clean: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
         let registrations = self.registrations()?;
         let mut found = false;
         // Porcelain entries are separated by an empty NUL-terminated field.
@@ -92,13 +97,15 @@ impl ManagedCheckout<'_> {
                 return Err("A Git operation is in progress; finish it before continuing".into());
             }
         }
-        require_clean(self.target, self.path)?;
+        if clean {
+            require_clean(self.target, self.path)?;
+        }
         Ok(Some(directory))
     }
 
     fn verify_again(&self, branch: &str, expected: &[u8]) -> Result<(), String> {
         if self
-            .verify(&format!("refs/heads/{branch}"), false)?
+            .verify(&format!("refs/heads/{branch}"), false, true)?
             .as_deref()
             != Some(expected)
         {
@@ -143,7 +150,7 @@ pub(crate) fn rename_group(
                 &member.registrations()?,
             )?;
             member
-                .verify(&format!("refs/heads/{old}"), false)?
+                .verify(&format!("refs/heads/{old}"), false, true)?
                 .ok_or_else(|| "Worktree is missing".into())
         })()
         .map_err(|error| member.at(error))?;
@@ -176,17 +183,29 @@ pub(crate) fn rename_group(
     })
 }
 
-pub(crate) fn remove_group(members: &[ManagedCheckout<'_>], branch: &str) -> Result<(), String> {
+pub(crate) fn remove_group(
+    members: &[ManagedCheckout<'_>],
+    branch: &str,
+    mut before_remove: impl FnMut(usize) -> Result<(), String>,
+) -> Result<(), String> {
     let mut ready = Vec::new();
-    for member in members {
+    for (index, member) in members.iter().enumerate() {
         if let Some(directory) = member
-            .verify(&format!("refs/heads/{branch}"), true)
+            .verify(&format!("refs/heads/{branch}"), true, false)
             .map_err(|error| member.at(error))?
         {
-            ready.push((member, directory));
+            ready.push((index, member, directory));
         }
     }
-    for (member, directory) in ready {
+    for (index, member, _) in &ready {
+        before_remove(*index).map_err(|error| member.at(error))?;
+    }
+    for (_, member, directory) in &ready {
+        member
+            .verify_again(branch, directory)
+            .map_err(|error| member.at(error))?;
+    }
+    for (_, member, directory) in ready {
         let result = (|| {
             member.verify_again(branch, &directory)?;
             // Never force and never delete a branch, even for an unpublished commit.

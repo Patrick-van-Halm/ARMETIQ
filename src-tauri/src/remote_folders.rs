@@ -227,6 +227,14 @@ pub async fn create_remote_folder(
 }
 
 pub fn distros() -> Vec<String> {
+    list_distros(false)
+}
+
+pub(crate) fn running_distros() -> Vec<String> {
+    list_distros(true)
+}
+
+fn list_distros(running_only: bool) -> Vec<String> {
     if !cfg!(windows) {
         return Vec::new();
     }
@@ -234,6 +242,9 @@ pub fn distros() -> Vec<String> {
         return Vec::new();
     };
     command.args(["--list", "--quiet"]);
+    if running_only {
+        command.arg("--running");
+    }
     let Ok(bytes) = output(command, "Could not detect WSL distributions.") else {
         return Vec::new();
     };

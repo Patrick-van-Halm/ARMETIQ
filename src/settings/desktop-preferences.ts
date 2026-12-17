@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
+const unrestrictedKey = "armetiq:unrestricted-access";
 const confirmOneOffCloseKey = "confirm-one-off-close";
 const portablePreferenceKeys = [
   "desktop:attention",
@@ -95,6 +96,14 @@ export async function loadDesktopPreferences(): Promise<void> {
   );
   for (const [key, value] of Object.entries(values))
     preferences.set(key, value);
+}
+
+export function getUnrestrictedAccess(): boolean {
+  return (desktopPreferences.read(unrestrictedKey) ?? "true") === "true";
+}
+
+export function setUnrestrictedAccess(value: boolean): void {
+  desktopPreferences.write(unrestrictedKey, String(value));
 }
 
 export function getConfirmOneOffClose(): boolean {

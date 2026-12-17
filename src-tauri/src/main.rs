@@ -7,6 +7,7 @@ mod api_map;
 mod api_map_watch;
 mod armetiq_sessions;
 mod armetiq_settings;
+mod branch_switch;
 mod branch_watch;
 mod browser;
 mod builtin_skills;
@@ -54,6 +55,7 @@ mod updates;
 mod web_search_keys;
 mod window_lifecycle;
 mod workspace;
+mod worktree_lifecycle;
 mod worktree_preview;
 
 use std::{
@@ -285,6 +287,7 @@ async fn create_worktree(
     let host = host.inner().clone();
     let data = app_data(&app)?;
     run_blocking(move || {
+        let projects = desktop_preferences::worktree_projects(app)?;
         let state = host.lock()?;
         let workspace = state.workspace()?.clone();
         if workspace.stack_name.is_some() {
@@ -295,6 +298,7 @@ async fn create_worktree(
                 &branch,
                 &prefix,
                 stack_selection,
+                &projects,
             );
         }
         drop(state);
@@ -302,7 +306,7 @@ async fn create_worktree(
             return Err("The stack checkout has changed. Open New worktree again.".into());
         }
         let directory = worktrees_directory(&data, &workspace)?;
-        workspace::create_worktree(&workspace, &directory, &name, &branch, &prefix)
+        workspace::create_worktree(&workspace, &directory, &name, &branch, &prefix, &projects)
     })
     .await
 }
@@ -360,6 +364,7 @@ async fn remove_worktree(
     let host = host.inner().clone();
     let data = app_data(&app)?;
     run_blocking(move || {
+        let projects = desktop_preferences::worktree_projects(app)?;
         let mut state = host.lock()?;
         let stack = state.workspace()?.stack_name.is_some();
         // The pre-started engine runs inside the checkout and would block its removal.
@@ -380,7 +385,7 @@ async fn remove_worktree(
                 return Err("The saved group branch has changed. Open Delete worktree again.".into());
             }
             group.require_idle(&data, &state)?;
-            group.remove(&data)?;
+            group.remove(&data, &projects)?;
         } else {
             for session in state.sessions.values().filter(|session| session.root == root) {
                 if session.process.is_open()? {
@@ -390,7 +395,7 @@ async fn remove_worktree(
             let directory = worktrees_directory(&data, workspace)?;
             let action = if cleanup { workspace::WorktreeAction::Cleanup } else { workspace::WorktreeAction::Delete };
             if let workspace::WorktreeRemoval::NeedsForce(message) =
-                workspace::remove_worktree(workspace, &directory, &root, action, force)?
+                workspace::remove_worktree(workspace, &directory, &root, action, force, &projects)?
             {
                 return Ok(WorktreeRemovalOutcome::NeedsForce { message });
             }
@@ -456,10 +461,13 @@ async fn list_sessions(
                         // Holding the lock keeps a session that is starting from being pruned.
                         let state = host.lock()?;
                         let spare = state.spare.as_ref();
-                        prune_unused_sessions(&dir, |path| {
+                        let removed = prune_unused_sessions(&dir, |path| {
                             state.sessions.values().any(|session| session.dir == path)
                                 || spare.is_some_and(|spare| spare.dir() == path)
                         });
+                        for id in removed {
+                            browser::remove_session(&app, &data, &workspace.main_root, &id);
+                        }
                         let mut sessions = load_sessions(&dir)?;
                         // The pre-started session stays hidden until it is opened.
                         let hidden = spare.and_then(session_pool::Spare::hidden_id);
@@ -511,6 +519,7 @@ async fn change_session_history(
         if !session_exists(&dir) {
             return Err("This session no longer exists in this checkout.".into());
         }
+        let main_root = workspace.main_root.clone();
         if matches!(action, SessionAction::DiscardEmpty) {
             let Some(session) = state.sessions.get(&session_id) else {
                 return Ok(false);
@@ -524,6 +533,7 @@ async fn change_session_history(
                 return Ok(false);
             }
             state.sessions.remove(&session_id);
+            browser::remove_session(&app, &data, &main_root, &session_id);
             return Ok(true);
         }
         let marker = archive_marker(&dir);
@@ -566,6 +576,9 @@ async fn change_session_history(
                 );
             }
             return Err(format!("Could not delete the session: {err}"));
+        }
+        if matches!(action, SessionAction::Delete) {
+            browser::remove_session(&app, &data, &main_root, &session_id);
         }
         Ok(true)
     })
@@ -661,23 +674,42 @@ async fn provider_catalog(
     .await
 }
 
-/// The last usage readings any engine saved, so the UI has them before an engine starts.
+/// Check the destination after the WebView's async model refresh, in case the user switched sessions.
+fn usage_process<'a>(host: &'a HostState, process_id: &str) -> Result<&'a PiProcess, String> {
+    let active = host
+        .active
+        .as_ref()
+        .and_then(|id| host.sessions.get(id))
+        .map(|session| session.process_id.as_str())
+        .or_else(|| host.provider_setup.as_ref().map(|(id, _)| id.as_str()));
+    if active != Some(process_id) {
+        return Err("The session changed. Try again in the active session.".into());
+    }
+    host.active()
+}
+
+/// Only return readings already checked by the active engine, never an unverified disk snapshot.
 #[tauri::command]
-fn provider_usage(app: AppHandle) -> serde_json::Value {
-    app_data(&app)
-        .ok()
-        .and_then(|dir| std::fs::read_to_string(dir.join("provider-usage.json")).ok())
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}))
+fn provider_usage(
+    host: State<'_, Host>,
+    process_id: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    usage_process(&*host.lock()?, &process_id)?.usage_updates()
 }
 
 #[tauri::command]
-async fn refresh_provider_usage(host: State<'_, Host>) -> Result<(), String> {
+async fn refresh_provider_usage(
+    host: State<'_, Host>,
+    process_id: String,
+    providers: Option<Vec<String>>,
+) -> Result<(), String> {
     let host = host.inner().clone();
     run_blocking(move || {
-        let session = host.lock()?.active()?.begin_settings()?;
-        session.refresh_usage()
+        if providers.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(());
+        }
+        let session = usage_process(&*host.lock()?, &process_id)?.begin_settings()?;
+        session.refresh_usage(providers.as_deref()).map(|_| ())
     })
     .await
 }
@@ -685,12 +717,13 @@ async fn refresh_provider_usage(host: State<'_, Host>) -> Result<(), String> {
 #[tauri::command]
 async fn redeem_usage_reset(
     host: State<'_, Host>,
+    process_id: String,
     provider: String,
     credit: String,
 ) -> Result<serde_json::Value, String> {
     let host = host.inner().clone();
     run_blocking(move || {
-        let session = host.lock()?.active()?.begin_settings()?;
+        let session = usage_process(&*host.lock()?, &process_id)?.begin_settings()?;
         session.redeem_usage_reset(&provider, &credit)
     })
     .await
@@ -880,6 +913,7 @@ fn main() {
             stack_catalog::list_archived_stacks,
             stack_catalog::set_stack_archived,
             save_stack,
+            stack::membership::update_stack,
             stack_catalog::rename_stack,
             api_map::scan_api_map,
             issue_tracker::detect_issue_sources,
@@ -895,11 +929,14 @@ fn main() {
             api_map_watch::unwatch_api_map,
             branch_watch::watch_branch,
             branch_watch::workspace_branch,
+            branch_switch::workspace_branches,
+            branch_switch::switch_workspace_branch,
             open_workspace,
             create_worktree,
             rename_worktree,
             remove_worktree,
             list_sessions,
+            session_store::list_checkout_sessions,
             mention_sessions::list_mention_sessions,
             session_history::read_session_preview,
             session_history::session_transcript_path,

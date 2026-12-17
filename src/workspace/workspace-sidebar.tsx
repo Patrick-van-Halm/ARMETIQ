@@ -124,7 +124,7 @@ export function WorkspaceSidebar({
   return (
     <aside
       aria-label="Workspace and sessions"
-      className="flex min-h-0 flex-col border-r border-border bg-sidebar"
+      className="flex min-h-0 flex-1 flex-col bg-sidebar"
     >
       <div className="flex h-12 min-w-0 shrink-0 items-center gap-2 border-b border-border px-3">
         <img src={logo} alt="" className="size-7 shrink-0" />

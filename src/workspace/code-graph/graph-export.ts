@@ -1,6 +1,8 @@
 import type { CodeNode } from "./code-graph-model";
 import {
+  CARD_WIDTH,
   COLUMN_WIDTH,
+  cardLines,
   ROW_HEIGHT,
   traceGraph,
   type VisibleGraph,
@@ -20,7 +22,7 @@ function position(node: CodeNode) {
   return {
     x: node.column * COLUMN_WIDTH,
     y: node.row * ROW_HEIGHT,
-    width: node.boundary?.width ?? 160,
+    width: node.boundary?.width ?? CARD_WIDTH,
     height: node.boundary
       ? 28
       : node.subtitle || node.kind === "folder"
@@ -82,10 +84,26 @@ export function exportGraphImage(
       fill: color("background"),
     }),
   );
-  for (const edge of edges) {
+  for (const edge of cardLines(edges)) {
     const source = cards.get(edge.source);
     const target = cards.get(edge.target);
     if (!source || !target) continue;
+    if (edge.kind === "contains") {
+      const x = source.x + source.width / 2;
+      const fromY = source.y + source.height;
+      const endX = target.x + target.width / 2;
+      const bend = fromY + 14;
+      svg.append(
+        svgElement("path", {
+          d: `M${x},${fromY} V${bend} H${endX} V${target.y}`,
+          fill: "none",
+          stroke: muted,
+          "stroke-opacity": 0.35,
+          "stroke-dasharray": "3 4",
+        }),
+      );
+      continue;
+    }
     const direction = target.x < source.x ? -1 : 1;
     const x = source.x + (direction === 1 ? source.width : 0);
     const y = source.y + source.height / 2;

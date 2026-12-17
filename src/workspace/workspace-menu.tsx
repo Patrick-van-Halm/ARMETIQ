@@ -56,7 +56,7 @@ export function WorkspaceMenu({
   openFolder: (folder: string, initGit?: boolean) => Promise<string | null>;
   onOneOff: () => void;
   onOpenRemote: () => void;
-  onOpenStacks: () => void;
+  onOpenStacks: (stack: Stack | "new") => void;
   onOpenStack: (id: string) => Promise<string | null>;
   onClose: () => void;
   closing: boolean;
@@ -227,10 +227,10 @@ export function WorkspaceMenu({
     onOpenRemote();
   }
 
-  function newStack() {
+  function setupStack(stack: Stack | "new") {
     if (busy) return;
     onClose();
-    onOpenStacks();
+    onOpenStacks(stack);
   }
 
   function startRename(stack: Stack) {
@@ -322,6 +322,12 @@ export function WorkspaceMenu({
       }
       return;
     }
+    if (key === "e" && event.altKey && !busy && activeRow?.stack) {
+      event.preventDefault();
+      event.stopPropagation();
+      setupStack(activeRow.stack);
+      return;
+    }
     if (key === "f2" && !busy && activeRow?.stack) {
       event.preventDefault();
       event.stopPropagation();
@@ -354,7 +360,7 @@ export function WorkspaceMenu({
         event.preventDefault();
         if (key === "l") void browseLocal();
         else if (key === "r") openRemote();
-        else newStack();
+        else setupStack("new");
         return;
       }
     }
@@ -427,7 +433,7 @@ export function WorkspaceMenu({
           <CommandInput
             ref={search}
             aria-label="Search folders and stacks"
-            aria-keyshortcuts="Control+D Shift+Delete F2"
+            aria-keyshortcuts="Control+D Shift+Delete F2 Alt+E"
             placeholder="Search folders and stacks…"
             readOnly={busy}
             value={query}
@@ -446,6 +452,7 @@ export function WorkspaceMenu({
               onOpen={(folder) => void open(folder)}
               onToggleFavorite={toggleActiveFavorite}
               onRemove={removeRecent}
+              onEdit={setupStack}
               onRename={startRename}
             />
           ) : (
@@ -504,7 +511,7 @@ export function WorkspaceMenu({
           onLocal={() => void browseLocal()}
           onRemote={openRemote}
           onOneOff={onOneOff}
-          onNewStack={newStack}
+          onNewStack={() => setupStack("new")}
         />
       )}
     </div>

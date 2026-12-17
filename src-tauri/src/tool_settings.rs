@@ -11,8 +11,9 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
 const SKILLS: &str = "skill-settings.json";
+pub(crate) const STACK_SKILLS: &str = "stack-skills.json";
 const MAX_CONFIG: usize = 1024 * 1024;
-static EDIT: Mutex<()> = Mutex::new(());
+pub(crate) static EDIT: Mutex<()> = Mutex::new(());
 
 #[derive(Default, Deserialize, Serialize)]
 struct Preferences {
@@ -172,6 +173,17 @@ pub fn stack_scope(id: &str, index: usize) -> String {
     format!("stack:{id}:{index}")
 }
 
+pub(crate) fn stack_scopes_have_settings(
+    data: &Path,
+    id: &str,
+    indices: impl Iterator<Item = usize>,
+) -> Result<bool, String> {
+    let prefs = preferences(data)?;
+    Ok(indices.map(|index| stack_scope(id, index)).any(|scope| {
+        prefs.overrides.contains_key(&scope) || prefs.project_skills.contains(&scope)
+    }))
+}
+
 fn enabled(prefs: &Preferences, scope: &str, inherits: Option<&str>, path: &Path) -> bool {
     prefs
         .overrides
@@ -201,7 +213,14 @@ pub fn apply_skills(
         let repos = crate::stack::worker_skill_repos(main, manifest)?;
         let files = inventory(&home, &data, &prefs);
         let trust = data.join("ssh");
-        let per_member: Vec<Vec<_>> = repos
+        #[derive(Serialize)]
+        struct StackSkill {
+            name: String,
+            path: PathBuf,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            share_with: Vec<usize>,
+        }
+        let mut per_member: Vec<Vec<_>> = repos
             .iter()
             .map(|(scope, member)| {
                 let mut selected = BTreeSet::new();
@@ -215,18 +234,36 @@ pub fn apply_skills(
                 selected.extend(files.iter().filter(|path| path.is_file()).cloned());
                 Ok(selected
                     .into_iter()
-                    .filter(|path| enabled(&prefs, &scope.id, scope.inherits.as_deref(), path))
-                    .map(|path| Skill {
+                    .map(|path| StackSkill {
                         name: name(&path),
                         path,
-                        added: false,
-                        builtin: false,
-                        enabled: true,
+                        share_with: Vec::new(),
                     })
                     .collect())
             })
             .collect::<Result<_, String>>()?;
-        let file = scratch.join("stack-skills.json");
+        // Check presence before filtering: a disabled copy is not a missing skill.
+        let installed: Vec<BTreeSet<_>> = per_member
+            .iter()
+            .map(|skills| skills.iter().map(|skill| skill.name.clone()).collect())
+            .collect();
+        for (skills, (scope, _)) in per_member.iter_mut().zip(&repos) {
+            skills
+                .retain(|skill| enabled(&prefs, &scope.id, scope.inherits.as_deref(), &skill.path));
+            for skill in skills
+                .iter_mut()
+                .filter(|skill| !files.contains(&skill.path))
+            {
+                for (index, (target, _)) in repos.iter().enumerate() {
+                    if !installed[index].contains(&skill.name)
+                        && enabled(&prefs, &target.id, target.inherits.as_deref(), &skill.path)
+                    {
+                        skill.share_with.push(index);
+                    }
+                }
+            }
+        }
+        let file = scratch.join(STACK_SKILLS);
         let bytes =
             serde_json::to_vec(&per_member).map_err(|_| "Could not encode stack skills.")?;
         fs::write(&file, bytes).map_err(|e| format!("Could not prepare stack skills: {e}"))?;

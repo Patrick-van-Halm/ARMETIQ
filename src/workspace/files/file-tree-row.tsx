@@ -3,18 +3,12 @@ import { ChevronRight, File, Folder, FolderOpen, Layers } from "lucide-react";
 import type { KeyboardEvent } from "react";
 import { HoverCard } from "@/components/ui/hover-card";
 import { FileActionMenu } from "./file-action-menu";
-import type { Actions } from "./file-actions";
+import type { Actions, Item } from "./file-actions";
 import type { useRowDrag } from "./file-tree-drag";
 import { DiffStat } from "./git-changes";
 
-/** `project` marks a stack repository listed at the top level. */
-export type Entry = {
-  name: string;
-  dir: boolean;
-  project?: boolean;
-  readOnly?: boolean;
-};
-export type Row = Entry & { path: string; depth: number };
+export type Entry = Omit<Item, "path" | "stackFile">;
+export type Row = Item & { depth: number };
 
 export function FileTreeRow({
   row,
@@ -57,7 +51,7 @@ export function FileTreeRow({
           type="button"
           data-tree-row=""
           aria-keyshortcuts={
-            row.readOnly
+            row.readOnly || row.stackFile
               ? "Shift+F10 M"
               : `Shift+F10 M F2 Control+C Meta+C Control+X Meta+X Delete${row.dir ? " Control+V Meta+V" : ""}`
           }

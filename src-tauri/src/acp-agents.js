@@ -31,9 +31,11 @@ function remoteInstalled(id) {
   const remote = remoteAgents();
   const spec = remote?.agents?.[id];
   if (!spec?.package) return null;
-  const folders = existsSync(remote.dir) ? readdirSync(remote.dir).filter((name) => name.startsWith(`${id}-v`)) : [];
-  // Prefer the version Windows runs; otherwise any complete install.
-  const preferred = spec.version ? [`${id}-v${spec.version}`] : folders.sort().reverse();
+  const prefix = `${id}-v`;
+  const folders = existsSync(remote.dir) ? readdirSync(remote.dir).filter((name) => name.startsWith(prefix)) : [];
+  // Prefer the version Windows runs; an unpinned engine uses the newest complete install.
+  const preferred = spec.version ? [`${prefix}${spec.version}`] :
+    folders.sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
   for (const folder of preferred) {
     const entry = join(remote.dir, folder, entryPath(spec));
     if (existsSync(entry)) return { node: process.execPath, entry, env: { BUN_BE_BUN: "1" } };
@@ -72,8 +74,8 @@ function bunInstall(spec, cwd) {
   });
 }
 
-// Installs the agent on this WSL or SSH machine, then removes older versions. Sessions share
-// one install, so it isn't cancelled when one of them stops waiting.
+// Installs the agent on this WSL or SSH machine. Other sessions can still be pinned to older
+// versions, so leave those installs in place.
 async function installRemote(id) {
   const remote = remoteAgents();
   const spec = remote.agents?.[id];
@@ -88,9 +90,6 @@ async function installRemote(id) {
     const folder = `${id}-v${version}`;
     // Another session may have finished the same install first.
     if (!existsSync(join(remote.dir, folder))) renameSync(stage, join(remote.dir, folder));
-    for (const old of readdirSync(remote.dir)) {
-      if (old.startsWith(`${id}-v`) && old !== folder) rmSync(join(remote.dir, old), { recursive: true, force: true });
-    }
   } finally {
     rmSync(stage, { recursive: true, force: true });
   }

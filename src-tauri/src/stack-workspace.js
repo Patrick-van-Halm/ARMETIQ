@@ -5,7 +5,7 @@ import { registerFileTools } from "./file-tools.js";
 import registerMemory from "./memory.js";
 import { registerSkillReader } from "./skill-reading.js";
 import coordinator from "./stack-coordinator.js";
-import { routeCheckout, stackRoots } from "./stack-routing.js";
+import { routeCheckout, sharedFileArgs, stackRoots } from "./stack-routing.js";
 import { createCheckoutRouter, instructionsLimit, invokeHelper, problem, toolResult } from "./stack-worker.js";
 import { registerAudit, registerDiscoveryTools } from "./token-tools.js";
 import { readRule, scopeRule, testRule, turnRule } from "./tool-declarations.js";
@@ -24,7 +24,7 @@ function declare(pi, execute) {
           ...(name === "check" && { program: Type.Optional(Type.String({ description: "Executable on the selected checkout's target; on Windows use npm or a native .exe/.com." })) }),
           repo: Type.Optional(Type.String({ minLength: 1 })),
         }),
-        execute: (_id, args, signal, update, ctx) => execute(name, args, signal, update, ctx),
+        execute: (id, args, signal, update, ctx) => execute(name, id, args, signal, update, ctx),
       });
     },
   };
@@ -62,13 +62,18 @@ export default function (pi) {
   // Restore only the stack tools enabled at startup, not arbitrary tools disabled by policy.
   let initial;
   pi.on("session_start", () => { initial = pi.getActiveTools(); });
-  function load(entries) {
+  const shared = new Map();
+  let stackRoot;
+  function load(entries, root) {
     const active = pi.getActiveTools();
     const missing = initial?.filter((name) => !active.includes(name) && ["repo_work", "repo_steer"].includes(name));
     if (missing?.length) pi.setActiveTools([...active, ...missing]);
     const identity = JSON.stringify([...entries]);
     if (identity === snapshot) return;
     if (snapshot) throw new Error("Stack membership changed. Reopen this workspace before continuing.");
+    stackRoot = root;
+    registerFileTools({ registerTool: tool => shared.set(tool.name, tool) }, root);
+    shared.set("write", createWriteToolDefinition(root));
     repos = entries;
     roots = stackRoots(repos);
     const values = [...repos.values()];
@@ -85,8 +90,9 @@ export default function (pi) {
     });
     return [
       `ARMETIQ multi-repository workspace: ${JSON.stringify(folders)}.`,
-      "Use normal tools directly, including code for the checkout's LSP. Set repo or prefix paths with the folder. One checkout per call. Unscoped grep/find/ls search all members. Use one codemode call for independent lookups (including read + git); use check for verification. Never run commands outside the selected checkout.",
-      "Apply checkout instructions and skills only to their own repo. For cross-project refactors inspect contracts and references in consumers separately; preview each edit, then validate each affected project. Track branches, commits and downstream validation separately. Do not equate a push with deployment.",
+      "Use normal tools directly. Set repo or prefix paths with the folder; one checkout per call. Unscoped grep/find/ls search all members. Read given paths directly; use scoped code references for symbol uses. Batch independent lookups in codemode. Run named verification with check from the checkout root; locate only if missing. Never run commands outside the selected checkout.",
+      "For existing shared stack files such as @AGENTS.md, use read, edit or write with the stack-relative path and no repo. Prefix member files with their repository folder.",
+      "Apply checkout instructions and skills only to their own repo, except user-selected skills supplied for named checkouts in this request. For cross-project refactors inspect contracts and references in consumers separately; preview each edit, then validate each affected project. Track branches, commits and downstream validation separately. Do not equate a push with deployment.",
       readRule(pi.getActiveTools()), scopeRule, testRule, turnRule,
     ].join("\n") + "\n";
   }
@@ -121,10 +127,18 @@ export default function (pi) {
       return call.finally(() => { if (pending.get(repo) === done) pending.delete(repo); });
     }
 
-    declare(pi, async (name, input, signal, update, ctx) => {
+    declare(pi, async (name, id, input, signal, update, ctx) => {
       try {
         if (!snapshot) return toolResult("Stack not loaded. Reopen the workspace.", true);
         const active = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+        if (shared.has(name)) {
+          const files = await sharedFileArgs(stackRoot, roots, input);
+          if (files) {
+            active.throwIfAborted();
+            if (changesCheckout(name, files)) latest.clear();
+            return await shared.get(name).execute(id, files, active, update, { ...ctx, cwd: stackRoot });
+          }
+        }
         const { address, args } = routeCheckout(roots, name, input);
         const request = { name, args, signal: active, ctx, update: address ? update : undefined, searchAll: !address };
         if (address) return await enqueue(address, request);
@@ -144,5 +158,8 @@ export default function (pi) {
       }
     });
   }
-  coordinator(pi, { load, prompt, register, pending: (repo) => pending.get(repo) });
+  function readSkill(repo, args, signal) {
+    return router.call(repos.get(repo).member, "read_skill", args, signal);
+  }
+  coordinator(pi, { load, prompt, register, readSkill, pending: (repo) => pending.get(repo) });
 }

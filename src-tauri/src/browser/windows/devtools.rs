@@ -1,6 +1,6 @@
 //! Native inspector and a fixed set of read-only diagnostics for agent tabs.
 
-use super::{Session, View, browser_error, on_main, with_view};
+use super::{Request, Session, View, browser_error, tabs, with_view};
 use crate::browser::DiagnosticsKind as Kind;
 use serde_json::Value;
 use std::{
@@ -9,7 +9,7 @@ use std::{
     sync::atomic::Ordering,
     time::Duration,
 };
-use tauri::{Url, WebviewWindow};
+use tauri::Url;
 use tokio::sync::oneshot;
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
@@ -30,7 +30,7 @@ pub(super) struct Diagnostics {
 }
 
 pub(in crate::browser) fn open() -> Result<(), String> {
-    with_view(View::User, |view, session| {
+    with_view(&tabs::current(), View::User, |view, session| {
         session.require_user_input()?;
         // Only the normal browser enables the native inspector; Research remains read-only.
         unsafe { view.webview().OpenDevToolsWindow() }.map_err(browser_error)
@@ -50,67 +50,71 @@ fn current(session: &Session, url: &str, navigation_id: u64) -> Result<u64, Stri
 }
 
 pub(in crate::browser) async fn read(
-    window: WebviewWindow,
+    request: Request,
     url: String,
     navigation_id: u64,
     kind: Kind,
 ) -> Result<String, String> {
+    let _render = request.render(View::Agent).await?;
     let method = match kind {
         Kind::Console | Kind::Network => {
-            return on_main(window, move |_| {
-                with_view(View::Agent, |_, session| {
-                    current(session, &url, navigation_id)?;
-                    let data = session.diagnostics.borrow();
-                    let (entries, empty) = if matches!(kind, Kind::Console) {
-                        (&data.console, "No console messages on this page.")
-                    } else {
-                        (&data.network, "No network activity recorded on this page.")
-                    };
-                    Ok(if entries.is_empty() {
-                        empty.into()
-                    } else {
-                        report(entries.iter().map(String::as_str))
+            return request
+                .on_main(move |_, project| {
+                    with_view(project, View::Agent, |_, session| {
+                        current(session, &url, navigation_id)?;
+                        let data = session.diagnostics.borrow();
+                        let (entries, empty) = if matches!(kind, Kind::Console) {
+                            (&data.console, "No console messages on this page.")
+                        } else {
+                            (&data.network, "No network activity recorded on this page.")
+                        };
+                        Ok(if entries.is_empty() {
+                            empty.into()
+                        } else {
+                            report(entries.iter().map(String::as_str))
+                        })
                     })
                 })
-            })
-            .await;
+                .await;
         }
         Kind::Memory => "Runtime.getHeapUsage",
         Kind::Sources => "Page.getResourceTree",
         Kind::Performance => "Performance.getMetrics",
     };
     let (tx, rx) = oneshot::channel();
-    let (url, revision) = on_main(window.clone(), move |_| {
-        with_view(View::Agent, |view, session| {
-            let revision = current(session, &url, navigation_id)?;
-            let mut tx = Some(tx);
-            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                move |status, result| {
-                    if let Some(tx) = tx.take() {
-                        let _ = tx.send(status.map(|()| result).map_err(browser_error));
-                    }
-                    Ok(())
-                },
-            ));
-            // Fixed read-only methods only, called on the WebView's owning thread.
-            unsafe { call(&view.webview(), method, &handler) }.map_err(browser_error)?;
-            Ok((url, revision))
+    let (url, revision) = request
+        .on_main(move |_, project| {
+            with_view(project, View::Agent, |view, session| {
+                let revision = current(session, &url, navigation_id)?;
+                let mut tx = Some(tx);
+                let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                    move |status, result| {
+                        if let Some(tx) = tx.take() {
+                            let _ = tx.send(status.map(|()| result).map_err(browser_error));
+                        }
+                        Ok(())
+                    },
+                ));
+                // Fixed read-only methods only, called on the WebView's owning thread.
+                unsafe { call(&view.webview(), method, &handler) }.map_err(browser_error)?;
+                Ok((url, revision))
+            })
         })
-    })
-    .await?;
+        .await?;
     let payload = tokio::time::timeout(Duration::from_secs(5), rx)
         .await
         .map_err(|_| "Reading browser diagnostics timed out.")?
         .map_err(browser_error)??;
-    on_main(window, move |_| {
-        with_view(View::Agent, |_, session| {
-            if current(session, &url, navigation_id)? != revision {
-                return Err("The browser tab changed. Ask to inspect the new tab.".into());
-            }
-            Ok(())
+    request
+        .on_main(move |_, project| {
+            with_view(project, View::Agent, |_, session| {
+                if current(session, &url, navigation_id)? != revision {
+                    return Err("The browser tab changed. Ask to inspect the new tab.".into());
+                }
+                Ok(())
+            })
         })
-    })
-    .await?;
+        .await?;
     let data: Value = serde_json::from_str(&payload).map_err(browser_error)?;
     Ok(match kind {
         Kind::Memory => heap_usage(&data),

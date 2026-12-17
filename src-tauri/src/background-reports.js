@@ -2,25 +2,52 @@ import { redactTranscriptValue } from "./transcript-redaction.js";
 
 // The UI reads background worker reports from this custom message type.
 const reportType = "armetiq-subagent";
+const coalesceMs = 75;
 
 // Delivers background workers' reports to the orchestrator at its next turn boundary, or starts a
 // turn when it is idle. While `working()` is true, the run stays open at its final turn.
-export function reportDelivery(pi, { working, stopAll }) {
+export function reportDelivery(pi, { working, stopAll, onSettled, coalesce = false }) {
   // Reports the orchestrator has not seen yet, and whether its run is in progress.
   const reports = [];
   let running = false;
+  let closed = false;
   let wake;
+  let timer;
   const message = ({ content, details }) => redactTranscriptValue({ customType: reportType, content, display: true, details });
-  const takeEntries = () => reports.splice(0).map((report) => ({ type: "custom_message", ...message(report) }));
-  const deliver = (report) => {
+  const cancelTimer = () => {
+    clearTimeout(timer);
+    timer = undefined;
+  };
+  const takeReports = () => {
+    cancelTimer();
+    return reports.splice(0);
+  };
+  const flush = () => {
     if (running || wake) {
-      reports.push(report);
+      cancelTimer();
       wake?.();
-    } else {
-      // A worker the user stopped should not restart the orchestrator; its report waits for the next prompt.
-      pi.sendMessage(message(report), report.status === "stopped" ? { deliverAs: "nextTurn" } : { triggerTurn: true });
+      return;
+    }
+    const pending = takeReports();
+    // Preserve each report as a separate message; append earlier reports before starting one turn.
+    const trigger = coalesce ? pending.findLastIndex(({ status }) => status !== "stopped") : -1;
+    for (const [index, report] of pending.entries()) {
+      // Stopping a worker should not restart the orchestrator.
+      const options = report.status === "stopped" ? { deliverAs: "nextTurn" } : { triggerTurn: !coalesce || index === trigger };
+      pi.sendMessage(message(report), options);
     }
   };
+  const deliver = (report) => {
+    if (closed) return;
+    reports.push(report);
+    // Only successful completions can wait, and only while another worker is still working.
+    if (coalesce && report.status === "finished" && working()) {
+      if (!running || wake) timer ??= setTimeout(flush, coalesceMs);
+      return;
+    }
+    flush();
+  };
+  const takeEntries = () => takeReports().map((report) => ({ type: "custom_message", ...message(report) }));
 
   pi.on("agent_start", () => {
     running = true;
@@ -47,11 +74,21 @@ export function reportDelivery(pi, { working, stopAll }) {
   });
   pi.on("agent_settled", (event) => {
     running = false;
-    if (event.aborted) stopAll();
-    for (const pending of reports.splice(0)) {
-      if (event.aborted) pi.sendMessage(message(pending), { deliverAs: "nextTurn" });
-      else deliver(pending);
+    if (closed) return;
+    if (event.aborted) {
+      stopAll();
+      for (const report of takeReports()) pi.sendMessage(message(report), { deliverAs: "nextTurn" });
+    } else {
+      flush();
     }
+    onSettled?.();
   });
+  if (coalesce) {
+    pi.on("session_shutdown", () => {
+      closed = true;
+      wake?.();
+      for (const report of takeReports()) pi.sendMessage(message(report), { triggerTurn: false });
+    });
+  }
   return deliver;
 }

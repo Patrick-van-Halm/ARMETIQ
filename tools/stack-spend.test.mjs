@@ -9,7 +9,11 @@ import { test } from "node:test";
 const source = new URL("../src-tauri/src/", import.meta.url);
 const workerUrl = new URL("stack-worker.js", source).href;
 const moduleUrl = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
-const rpc = moduleUrl("export let runPiWorker; export function setup(run) { runPiWorker = run; }");
+const rpc = moduleUrl(`
+  export { workerCommand } from "${new URL("pi-rpc-worker.js", source).href}";
+  export let runPiWorker;
+  export function setup(run) { runPiWorker = run; }
+`);
 const helper = moduleUrl(`export function execFile(_file, _args, _options, callback) {
   return { stdin: { on() {}, end(input) {
     const { member, action } = JSON.parse(input);
@@ -89,7 +93,8 @@ test("stack usage keeps the repo_work call ID and accounts for a titled child wh
     if (message.startsWith(prefix)) usage.push(JSON.parse(message.slice(prefix.length)));
   } } };
   const agentDirs = new Set();
-  setup(async ({ args, env, onRecord, steps }) => {
+  setup(async ({ args, cwd, env, onRecord, prepare }) => {
+    assert.equal(cwd, root);
     assert.equal(env.ARMETIQ_STACK_USAGE, undefined);
     assert.equal(env.OPENAI_API_KEY, undefined);
     assert.equal(env.ARMETIQ_EXTERNAL_MCP, mcp);
@@ -97,13 +102,21 @@ test("stack usage keeps the repo_work call ID and accounts for a titled child wh
     assert.ok(env.PI_CODING_AGENT_DIR.startsWith(join(root, "worker-agent")));
     assert.ok(!agentDirs.has(env.PI_CODING_AGENT_DIR));
     agentDirs.add(env.PI_CODING_AGENT_DIR);
-    const init = steps[0].command.message;
-    const assignment = JSON.parse(init.slice("/armetiq-stack-init ".length));
+    let assignment;
+    await prepare({ async request({ type, message }) {
+      assert.equal(type, "prompt");
+      assert.ok(message.startsWith("/armetiq-stack-init "));
+      assignment = JSON.parse(message.slice("/armetiq-stack-init ".length));
+      return { disposition: "handled" };
+    } });
     const message = assignment.lead ? turn(0.25) : turn(0.5, "aborted");
     onRecord({ type: "message_start", message });
     onRecord({ type: "message_end", message });
     if (!assignment.lead) throw new Error("fixture disconnect");
     await lead.commands.get("armetiq-stack-init").handler(JSON.stringify(assignment));
+    const event = { systemPromptOptions: {} };
+    await lead.emit("before_agent_start", event);
+    assert.match(event.systemPromptOptions.sections.armetiq_worker, /bash.*do not cd to the repo root/i);
     const result = await lead.tools.get("subagent").execute("child-call", { task: "private task" }, signal, undefined, {
       ...ctx,
       ui: { notify(message) { onRecord({ type: "extension_ui_request", method: "notify", message }); } },
@@ -117,7 +130,9 @@ test("stack usage keeps the repo_work call ID and accounts for a titled child wh
     return "lead answer";
   });
   await parent.emit("input", {}, ctx);
+  await parent.emit("agent_start", {}, ctx);
   await parent.tools.get("repo_work").execute("parent-call", { repo: "1:repo", prompt: "private task" }, signal, undefined, ctx);
+  await parent.emit("turn_end", { entries: [], toolResults: [] }, { ...ctx, hasPendingMessages: () => false });
   const byWorker = (id) => usage.filter(({ workerId }) => workerId === id);
   for (const [id, costUsd, complete] of [["lead", 0.25, true], ["lead/1", 0.5, false], ["lead/1/title", 0.125, true]]) {
     const entry = { callId: "parent-call", workerId: id };

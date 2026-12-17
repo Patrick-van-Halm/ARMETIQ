@@ -17,7 +17,10 @@ export type CameraLocation = {
   viewport: Viewport | null;
 };
 
+export type GraphView = "cards" | "map";
+
 export type GraphSettings = {
+  view: GraphView;
   scope: GraphScope;
   query: string;
   selectedIds: string[];
@@ -28,6 +31,7 @@ export type GraphSettings = {
 export type GraphLocation = GraphSettings & CameraLocation;
 
 const defaults: GraphLocation = {
+  view: "cards",
   scope: "repository",
   query: "",
   selectedIds: [],
@@ -60,6 +64,7 @@ function readLocation(key: string): GraphLocation {
     if (!raw || typeof raw !== "object") return defaults;
     const value = raw as Partial<Record<keyof GraphLocation, unknown>>;
     return {
+      view: value.view === "map" ? "map" : "cards",
       scope:
         graphScopes.find(({ id }) => id === value.scope)?.id ?? defaults.scope,
       query: typeof value.query === "string" ? value.query : "",

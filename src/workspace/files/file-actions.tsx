@@ -9,6 +9,8 @@ export type Item = {
   name: string;
   dir: boolean;
   project?: boolean;
+  /** Stack files can be edited, but tree operations require a repository. */
+  stackFile?: boolean;
   readOnly?: boolean;
 };
 export const movable = (item: Item) => Boolean(item.path && !item.project);
@@ -19,12 +21,17 @@ export type FileChange = { path: string; target: string | null };
 const ACTIONS = {
   copy: ["Copying…", "copy"],
   move: ["Moving…", "move"],
+  trash: ["Deleting…", "delete"],
   delete: ["Deleting…", "delete"],
   rename: ["Renaming…", "rename"],
   "new-file": ["Creating…", "create"],
   "new-folder": ["Creating…", "create"],
 } as const;
 type Action = keyof typeof ACTIONS;
+
+// Must match the backend's RECYCLE_UNAVAILABLE message.
+const RECYCLE_UNAVAILABLE =
+  "Windows could not move this entry to the Recycle Bin.";
 
 export const inPath = (path: string, parent: string) =>
   path === parent || path.startsWith(`${parent}/`);
@@ -48,7 +55,10 @@ export function useFileActions({
   onOpenFile: (path: string) => void;
 }) {
   const [clipboard, setClipboard] = useState<Transfer>();
-  const [deleting, setDeleting] = useState<Item>();
+  const [deleting, setDeleting] = useState<{
+    item: Item;
+    permanent: boolean;
+  }>();
   const [naming, setNaming] = useState<Naming>();
   const [pending, setPending] = useState<string>();
   const [error, setError] = useState<{ message: string; detail: string }>();
@@ -62,11 +72,12 @@ export function useFileActions({
   /** Runs a backend file action; `destination` is a folder, or a name for rename and new entries. */
   const mutate = async (action: Action, item: Item, destination?: string) => {
     if (pending || readOnly || item.readOnly) return;
-    if (["delete", "rename", "move"].includes(action)) {
+    const removesEntry = action === "trash" || action === "delete";
+    if (removesEntry || action === "rename" || action === "move") {
       const match = (path: string) => inPath(path, item.path);
       if (
         pendingFilePaths(workspaceRoot).some(match) ||
-        (action === "delete" && dirtyFilePaths(workspaceRoot).some(match))
+        (removesEntry && dirtyFilePaths(workspaceRoot).some(match))
       ) {
         setError({
           message: "Save or revert changes in this file or folder first.",
@@ -81,7 +92,7 @@ export function useFileActions({
       await invoke("mutate_workspace_entry", {
         workspaceRoot,
         path: item.path,
-        action: action === "delete" ? "trash" : action,
+        action,
         destination,
       });
       if (action === "new-file" || action === "new-folder") {
@@ -97,18 +108,21 @@ export function useFileActions({
       setClipboard((current) =>
         current && inPath(current.item.path, item.path) ? undefined : current,
       );
-      const target =
-        action === "delete"
-          ? null
-          : action === "rename"
-            ? join(parentOf(item.path), destination ?? "")
-            : join(destination ?? "", item.name);
+      const target = removesEntry
+        ? null
+        : action === "rename"
+          ? join(parentOf(item.path), destination ?? "")
+          : join(destination ?? "", item.name);
       if (target !== null) moveFileDrafts(workspaceRoot, item.path, target);
       onChange(
         { path: item.path, target },
         action === "move" ? destination : undefined,
       );
     } catch (detail) {
+      if (action === "trash" && detail === RECYCLE_UNAVAILABLE) {
+        setDeleting({ item, permanent: true });
+        return;
+      }
       const creating = action === "new-file" || action === "new-folder";
       const kind = creating
         ? action.slice("new-".length)
@@ -143,7 +157,7 @@ export function useFileActions({
   };
   const askDelete = (item: Item, trigger: HTMLElement | null) => {
     returnFocus.current = trigger;
-    setDeleting(item);
+    setDeleting({ item, permanent: false });
   };
   const askName = (
     kind: Naming["kind"],
@@ -188,6 +202,7 @@ export function useFileActions({
       event.defaultPrevented ||
       readOnly ||
       item.readOnly ||
+      item.stackFile ||
       event.altKey ||
       event.shiftKey
     )

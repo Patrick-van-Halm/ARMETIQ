@@ -1,5 +1,12 @@
 import { cn } from "cn";
-import { ArrowLeft, ArrowRight, PanelRight, X } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Maximize2,
+  Minimize2,
+  PanelRightClose,
+  X,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { HoverCard } from "@/components/ui/hover-card";
 import { ShortcutIconButton } from "@/components/ui/shortcut-icon-button";
@@ -8,12 +15,35 @@ import type { WorkspaceFiles } from "./workspace-files";
 export function FileTabs({
   files,
   dirty,
+  expanded,
+  onToggleExpand,
 }: {
   files: WorkspaceFiles;
   dirty: string[];
+  expanded: boolean;
+  onToggleExpand: () => void;
 }) {
   return (
     <div className="flex h-9 shrink-0 items-center gap-0.5 border-b border-border bg-muted/30 px-1">
+      <ShortcutIconButton
+        label={
+          expanded
+            ? "Show the chat beside the file"
+            : "Expand file over the chat"
+        }
+        hoverLabel={expanded ? "Show chat" : "Expand"}
+        shortcut="Ctrl+Shift+E"
+        align="start"
+        aria-keyshortcuts="Control+Shift+E"
+        aria-pressed={expanded}
+        onClick={onToggleExpand}
+      >
+        {expanded ? (
+          <Minimize2 aria-hidden="true" />
+        ) : (
+          <Maximize2 aria-hidden="true" />
+        )}
+      </ShortcutIconButton>
       <ShortcutIconButton
         label="Back to previous file"
         hoverLabel="Back"
@@ -87,16 +117,14 @@ export function FileTabs({
           </div>
         ))}
       </nav>
-      <HoverCard content={"Show alongside chat"} align="end">
+      <HoverCard content="Collapse preview and keep tabs" align="end">
         <Button
           variant="ghost"
           size="icon-sm"
-          aria-label="Show alongside chat"
-          aria-pressed={files.alongside}
-          className="relative"
-          onClick={() => files.setAlongside(!files.alongside)}
+          aria-label="Collapse file preview"
+          onClick={files.hidePreview}
         >
-          <PanelRight aria-hidden="true" />
+          <PanelRightClose aria-hidden="true" />
         </Button>
       </HoverCard>
     </div>

@@ -3,13 +3,13 @@ import {
   type CodeNode,
   type CodeRepoScan,
 } from "./code-graph-model";
-import { COLUMN_WIDTH, ROW_HEIGHT } from "./graph-paths";
+import { CARD_WIDTH, COLUMN_WIDTH, ROW_HEIGHT } from "./graph-paths";
 import type { WorkspaceGraph } from "./workspace-graph-model";
+import type { WorkspaceRelationships } from "./workspace-relationships";
 
 type CodeEdge = WorkspaceGraph["edges"][number];
 type Bounds = { left: number; top: number; right: number; bottom: number };
 
-const CARD_WIDTH = 160;
 const MIN_CHIP_WIDTH = 84;
 const CHIP_HEIGHT = 28;
 const STUB_INSET = 16;
@@ -19,6 +19,7 @@ const PROJECT_CENTER_Y = 28;
 export function buildProjectFocusGraph(
   overview: WorkspaceGraph,
   scans: CodeRepoScan[],
+  model: WorkspaceRelationships,
   focusPath: string,
   bounds: Bounds,
 ): {
@@ -28,7 +29,7 @@ export function buildProjectFocusGraph(
 } {
   const projectId = focusPath.slice(0, focusPath.indexOf(":") + 1);
   const project = overview.nodes.find((node) => node.id === projectId);
-  const detail = buildCodeGraph(scans, focusPath);
+  const detail = buildCodeGraph(scans, model, focusPath);
   if (!project)
     return { nodes: [], edges: [], breadcrumbs: detail.breadcrumbs };
 
@@ -45,7 +46,22 @@ export function buildProjectFocusGraph(
       row: project.row + node.row + 1,
     })),
   ];
-  const edges = [...detail.edges];
+  const edges: CodeEdge[] = [...detail.edges];
+  // Cards without imports still hang off the project card, so none float on their own.
+  const linked = new Set(
+    edges.flatMap(({ source, target }) => [source, target]),
+  );
+  for (const node of detail.nodes) {
+    if (linked.has(node.id)) continue;
+    edges.push({
+      id: `contains:${node.id}`,
+      source: projectId,
+      target: node.id,
+      label: "",
+      description: `${project.label} contains ${node.label}`,
+      kind: "contains",
+    });
+  }
   const peers = new Map(overview.nodes.map((node) => [node.id, node]));
   const width = bounds.right - bounds.left;
   const insetX = Math.min(STUB_INSET, width / 4);
@@ -77,7 +93,8 @@ export function buildProjectFocusGraph(
         continue;
       const entry = groups.get(group) ?? { descriptions: [], items: [] };
       entry.descriptions.push(edge.description);
-      entry.items.push({ id: node.id, label: node.label, kind: node.kind });
+      if (!entry.items.some(({ id }) => id === node.id))
+        entry.items.push({ id: node.id, label: node.label, kind: node.kind });
       groups.set(group, entry);
     }
 
@@ -100,7 +117,7 @@ export function buildProjectFocusGraph(
     let y = Math.max(top, Math.min(center - span / 2, bottom - span));
     for (const [group, { descriptions, items }] of groups) {
       const id = `boundary:${projectId}${direction}:${group}`;
-      const count = descriptions.length;
+      const count = items.length;
       items.sort((a, b) => a.label.localeCompare(b.label));
       const label = `${count} ${group}${count === 1 ? "" : "s"} ${direction}`;
       nodes.push({

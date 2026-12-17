@@ -79,7 +79,14 @@ fn reveal_path(path: &Path, display: &str) -> Result<(), String> {
 }
 
 pub(super) fn git_base(workspace: &Workspace, path: &str) -> Result<Option<String>, String> {
-    let (root, relative) = super::locate(workspace, path)?;
+    let (root, relative) = if workspace.stack_name.is_some() {
+        let Some(location) = super::stack_member(workspace, path)? else {
+            return Ok(None);
+        };
+        location
+    } else {
+        super::locate(workspace, path)?
+    };
     if relative.is_empty() {
         return Ok(None);
     }
@@ -112,6 +119,10 @@ pub(super) fn git_base(workspace: &Workspace, path: &str) -> Result<Option<Strin
 }
 
 #[cfg(windows)]
+pub(super) const RECYCLE_UNAVAILABLE: &str =
+    "Windows could not move this entry to the Recycle Bin.";
+
+#[cfg(windows)]
 pub(super) fn recycle(path: &Path) -> Option<Result<(), String>> {
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
     use windows_sys::Win32::{
@@ -129,6 +140,14 @@ pub(super) fn recycle(path: &Path) -> Option<Result<(), String>> {
     if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 {
         return None;
     }
+    // The Shell trims trailing spaces and dots and expands wildcards. Do not
+    // hand it a name it could interpret as a different entry.
+    if name[3..]
+        .split('\\')
+        .any(|part| part.ends_with([' ', '.']) || part.contains(['*', '?']))
+    {
+        return Some(Err(RECYCLE_UNAVAILABLE.into()));
+    }
     let source: Vec<u16> = OsStr::new(&name).encode_wide().chain([0, 0]).collect();
     let mut operation = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
@@ -142,6 +161,9 @@ pub(super) fn recycle(path: &Path) -> Option<Result<(), String>> {
         Err("Deletion was canceled.".into())
     } else if code == 0 {
         Ok(())
+    } else if code == 2 && path.exists() {
+        // Win32 still sees the exact entry, but the Shell could not find it.
+        Err(RECYCLE_UNAVAILABLE.into())
     } else {
         Err(format!(
             "Windows could not move the entry to the Recycle Bin ({code})."

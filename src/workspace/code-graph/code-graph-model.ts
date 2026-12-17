@@ -1,10 +1,12 @@
 import { displayPath } from "../../display-path";
-import {
-  type CodeRepoScan,
-  codeImports,
-  type RelationshipKind,
-} from "./code-graph-imports";
+import type { CodeRepoScan } from "./code-graph-imports";
 import type { GraphContextItem } from "./graph-context";
+import {
+  aggregateRelationships,
+  isImport,
+  type LinkKind,
+  type WorkspaceRelationships,
+} from "./workspace-relationships";
 
 export type { CodeRepoScan } from "./code-graph-imports";
 
@@ -29,8 +31,9 @@ export type CodeEdge = {
   target: string;
   label: string;
   description: string;
+  /** A card with no other links, drawn as a faint tree line from its parent. */
+  kind?: LinkKind | "contains";
 };
-type DraftEdge = { source: string; target: string; count: number };
 type Breadcrumb = { id: string; label: string };
 type DraftNode = {
   id: string;
@@ -42,6 +45,9 @@ type DraftNode = {
   imports: Map<string, number>;
   importers: Map<string, number>;
   internal: number;
+  typeImports: Map<string, number>;
+  typeImporters: Map<string, number>;
+  internalTypes: number;
 };
 
 const DETAIL_LIMIT = 8;
@@ -81,6 +87,11 @@ function describe(node: DraftNode) {
     node.internal ? `Imports within this folder: ${node.internal}` : null,
     dependencyDetail("Imports", node.imports),
     dependencyDetail("Imported by", node.importers),
+    node.internalTypes
+      ? `Type imports within this folder: ${node.internalTypes}`
+      : null,
+    dependencyDetail("Type imports", node.typeImports),
+    dependencyDetail("Type imported by", node.typeImporters),
   ]
     .filter(Boolean)
     .join("\n");
@@ -155,62 +166,12 @@ function layout(nodes: DraftNode[], edges: CodeEdge[]) {
     });
 }
 
-const relationshipLabels: Record<RelationshipKind, [string, string]> = {
-  Submodule: ["Git", "Git submodule"],
-  Workspace: ["npm", "npm workspace"],
-  Npm: ["npm", "npm dependency"],
-  Cargo: ["Cargo", "Cargo dependency"],
-  Go: ["Go", "Go module dependency"],
-  Python: ["Python", "Python dependency"],
-};
-
-function repositoryLinks(scans: CodeRepoScan[], nodes: Map<string, DraftNode>) {
-  const links: CodeEdge[] = [];
-  scans.forEach(({ relationships }, index) => {
-    const source = `${index}:`;
-    const from = nodes.get(source);
-    if (!from) return;
-    const labels = new Map<number, RelationshipKind[]>();
-    for (const { repo, kind } of relationships) {
-      const kinds = labels.get(repo);
-      if (kinds) kinds.push(kind);
-      else labels.set(repo, [kind]);
-    }
-    for (const [repo, kinds] of labels) {
-      const target = `${repo}:`;
-      const to = nodes.get(target);
-      if (!to) continue;
-      const labels = [
-        ...new Set(kinds.map((kind) => relationshipLabels[kind][0])),
-      ];
-      const description = kinds.map((kind) => relationshipLabels[kind][1]);
-      links.push({
-        id: JSON.stringify([source, target]),
-        source,
-        target,
-        label:
-          labels.length <= 1 || labels.join(" + ").length <= 9
-            ? labels.join(" + ")
-            : `${labels.length} links`,
-        description: `${from.label} → ${to.label}: ${description.join(", ")}`,
-      });
-    }
-  });
-  return links;
-}
-
-function importLinks(edges: Map<string, DraftEdge>): CodeEdge[] {
-  return [...edges].map(([id, { source, target, count }]) => ({
-    id,
-    source,
-    target,
-    label: String(count),
-    description: `${count} ${count === 1 ? "import" : "imports"}`,
-  }));
-}
-
 /** Use the root ("") or a folder node's id as focusPath. */
-export function buildCodeGraph(scans: CodeRepoScan[], focusPath: string) {
+export function buildCodeGraph(
+  scans: CodeRepoScan[],
+  model: WorkspaceRelationships,
+  focusPath: string,
+) {
   const match = /^(\d+):(.*)$/s.exec(focusPath);
   const repoIndex = match ? Number(match[1]) : -1;
   const folder = match?.[2] ?? "";
@@ -233,11 +194,10 @@ export function buildCodeGraph(scans: CodeRepoScan[], focusPath: string) {
     }
   }
   const nodes = new Map<string, DraftNode>();
-  const edges = new Map<string, DraftEdge>();
+  const owners = new Map<string, DraftNode>();
   scans.forEach((scan, index) => {
     if (repo && index !== repoIndex) return;
     const files = new Set(scan.files);
-    const owners = new Map<string, DraftNode>();
     for (const file of files) {
       const prefix = folder ? `${folder}/` : "";
       if (!file.startsWith(prefix)) continue;
@@ -259,36 +219,51 @@ export function buildCodeGraph(scans: CodeRepoScan[], focusPath: string) {
           imports: new Map(),
           importers: new Map(),
           internal: 0,
+          typeImports: new Map(),
+          typeImporters: new Map(),
+          internalTypes: 0,
         };
         nodes.set(id, node);
       }
       node.files.push(file);
-      owners.set(file, node);
-    }
-    if (!owners.size) return;
-    for (const { source, target } of codeImports(scan, files)) {
-      const from = owners.get(source);
-      const to = owners.get(target);
-      if (from && from === to) {
-        from.internal++;
-        continue;
-      }
-      if (from) increment(from.imports, target);
-      if (to) increment(to.importers, source);
-      if (!from || !to) continue;
-      const id = JSON.stringify([from.id, to.id]);
-      const edge = edges.get(id);
-      if (edge) edge.count++;
-      else edges.set(id, { source: from.id, target: to.id, count: 1 });
+      owners.set(`${index}:${file}`, node);
     }
   });
+  const imports = model.links.filter(({ kind }) => isImport(kind));
+  for (const { source, target, kind } of imports) {
+    const from = owners.get(source);
+    const to = owners.get(target);
+    const type = kind === "type-import";
+    if (from && from === to) {
+      if (type) from.internalTypes++;
+      else from.internal++;
+      continue;
+    }
+    if (from)
+      increment(
+        type ? from.typeImports : from.imports,
+        target.slice(target.indexOf(":") + 1),
+      );
+    if (to)
+      increment(
+        type ? to.typeImporters : to.importers,
+        source.slice(source.indexOf(":") + 1),
+      );
+  }
   const links = atWorkspaceRoot
-    ? repositoryLinks(scans, nodes)
-    : importLinks(edges);
+    ? aggregateRelationships(model.links, (id) =>
+        nodes.has(id) ? id : undefined,
+      )
+    : aggregateRelationships(imports, (id) => owners.get(id)?.id);
   return {
     breadcrumbs,
     nodes: layout(
-      [...nodes.values()].sort((a, b) => a.label.localeCompare(b.label)),
+      // Folders first, so each layer reads as structure, then loose files.
+      [...nodes.values()].sort(
+        (a, b) =>
+          Number(b.kind === "folder") - Number(a.kind === "folder") ||
+          a.label.localeCompare(b.label),
+      ),
       links,
     ),
     edges: links,

@@ -8,7 +8,7 @@ import {
 export function useBrowserState(
   enabled = true,
   research = false,
-  agent = false,
+  profile?: string,
 ) {
   const [state, setState] = useState<BrowserState>();
   const [unavailable, setUnavailable] = useState("");
@@ -25,12 +25,12 @@ export function useBrowserState(
         }
       },
       research,
-      agent,
+      profile,
     );
     void subscription
       .then(async () => {
         if (!active) return;
-        const initial = await getBrowserStatus(research, agent);
+        const initial = await getBrowserStatus(research, profile);
         if (active && !heard) setState(initial);
       })
       .catch((error: unknown) => {
@@ -44,6 +44,6 @@ export function useBrowserState(
       active = false;
       void subscription.then((unlisten) => unlisten()).catch(() => undefined);
     };
-  }, [enabled, research, agent]);
+  }, [enabled, research, profile]);
   return { state, unavailable };
 }

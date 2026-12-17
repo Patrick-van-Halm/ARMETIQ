@@ -17,7 +17,7 @@ function* replayMessages(manager) {
   for (const { type, customType, data } of manager.getBranch()) {
     if (type !== "custom" || customType !== checkpointType || typeof data?.id !== "string") continue;
     latest.delete(data.id);
-    latest.set(data.id, { id: data.id, repo: data.repo, status: data.status, result: data.result, pullRequests: data.pullRequests, subagent: data.subagent });
+    latest.set(data.id, { id: data.id, repo: data.repo, status: data.status, task: data.task, result: data.result, pullRequests: data.pullRequests, subagent: data.subagent });
   }
   for (const data of latest.values()) yield { type: "custom", customType: checkpointType, data };
 }
@@ -30,20 +30,25 @@ export default function (pi) {
     const lastReply = branch.findLastIndex(({ type, message }) =>
       type === "message" && message?.role === "assistant" && message.provider && message.model,
     );
-    const lastSelection = branch.findLastIndex(({ type }) => type === "model_change");
-    if (lastSelection > lastReply) {
+    const lastSend = branch.findLastIndex(({ type, message }) => type === "message" && message?.role === "user");
+    // A chat returns to the model of its last sent message; a later unsent pick is dropped.
+    const selected = (index) => branch.findLastIndex(({ type }, i) => i < index && type === "model_change");
+    const lastSelection = selected(lastSend === -1 ? branch.length : lastSend);
+    if (lastSelection !== -1 && (lastSelection > lastReply ||
+        ctx.modelRegistry.find(branch[lastSelection].provider, branch[lastSelection].modelId)?.api === "pi-virtual")) {
       // Pi may have picked a fallback before the credential vault was available.
       const { provider, modelId } = branch[lastSelection];
       if (ctx.model?.provider !== provider || ctx.model.id !== modelId) {
-        const selected = ctx.modelRegistry.find(provider, modelId);
-        if (selected) await pi.setModel(selected);
+        const model = ctx.modelRegistry.find(provider, modelId);
+        if (model) await pi.setModel(model);
       }
       return;
     }
     // A routed response names the physical model, not the selected virtual model.
-    if (lastReply === -1 || ctx.model?.api === "pi-virtual") return;
+    const unsentPick = branch.some(({ type }, i) => i > lastSend && type === "model_change");
+    if (lastReply === -1 || (ctx.model?.api === "pi-virtual" && !unsentPick)) return;
 
-    const newer = branch.slice(lastReply + 1);
+    const newer = branch.slice(lastReply + 1, Math.max(lastSend, lastReply + 1));
     const { provider, model, thinkingLevel } = branch[lastReply].message;
     if (ctx.model?.provider !== provider || ctx.model.id !== model) {
       const previous = ctx.modelRegistry.find(provider, model);

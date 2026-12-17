@@ -1,6 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
-import { type KeyboardEvent, useLayoutEffect, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { InlineError } from "@/components/ui/inline-error";
+import { useToast } from "@/components/ui/toast";
 import type { TodoCapture } from "../../todos/todo-capture";
 import { CodeEditor, type EditorJump } from "./code-editor";
 import { EditorSearch, type EditorSearchMode } from "./editor-search";
@@ -30,6 +38,9 @@ type ViewerProps = {
   onCaptureTodo?: (capture: TodoCapture) => void;
   onClose: () => void;
   files: WorkspaceFiles;
+  /** The preview covers the chat column. */
+  expanded: boolean;
+  onToggleExpand: () => void;
 };
 
 export function FileViewer(props: ViewerProps) {
@@ -39,7 +50,12 @@ export function FileViewer(props: ViewerProps) {
       aria-label={`File ${props.path}`}
       className="@container flex min-h-0 min-w-0 flex-1 flex-col"
     >
-      <FileTabs files={props.files} dirty={dirty} />
+      <FileTabs
+        files={props.files}
+        dirty={dirty}
+        expanded={props.expanded}
+        onToggleExpand={props.onToggleExpand}
+      />
       <FileDocument key={props.path} {...props} />
     </section>
   );
@@ -69,6 +85,21 @@ function FileDocument({
       onSaved();
     },
   });
+  const toast = useToast();
+  const notifyDiskChange = useEffectEvent(() => {
+    if (draft.conflict || draft.saving) return;
+    toast.show({
+      id: `file-preview-changed:${workspaceRoot}:${path}`,
+      message: "File changed on disk",
+      detail: path,
+      tone: "info",
+    });
+  });
+  const diskChanges = loaded.diskChanges ?? 0;
+  useEffect(() => {
+    if (diskChanges > 0) notifyDiskChange();
+  }, [diskChanges]);
+
   const editable =
     !readOnly &&
     (Boolean(preview?.editable) || (draft.dirty && Boolean(loaded.error)));
@@ -220,7 +251,7 @@ function FileDocument({
         workspaceRoot={workspaceRoot}
         path={path}
         mime={preview.media}
-        refresh={refresh}
+        refresh={diskChanges}
       />
     );
   } else if (preview) {

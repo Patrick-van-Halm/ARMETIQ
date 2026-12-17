@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { preference, savePreference } from "../desktop/activity";
 import { readTodosExpanded, writeTodosExpanded } from "../todos/todo-store";
+import { browserPaneKey, readPanes } from "./pane-state";
 
 /** Which panes are open. Browser, Code Graph and Files/Todos share the right-hand space. */
 export function usePaneLayout() {
@@ -12,19 +13,20 @@ export function usePaneLayout() {
   const [todosFocus, setTodosFocus] = useState(0);
   useEffect(() => writeTodosExpanded(todosOpen), [todosOpen]);
 
-  const showFiles = useCallback(() => {
+  const showPreview = useCallback(() => {
     setBrowserOpen(false);
     setApiMapOpen(false);
     setTodosOpen(false);
-    setFilesOpen(true);
   }, []);
+  const showFiles = useCallback(() => {
+    showPreview();
+    setFilesOpen(true);
+  }, [showPreview]);
   const closeFiles = useCallback(() => setFilesOpen(false), []);
   const toggleFiles = useCallback(() => {
-    setBrowserOpen(false);
-    setApiMapOpen(false);
-    setTodosOpen(false);
+    showPreview();
     setFilesOpen((open) => !open);
-  }, []);
+  }, [showPreview]);
   const toggleBrowser = useCallback(() => {
     setFilesOpen(false);
     setApiMapOpen(false);
@@ -66,6 +68,7 @@ export function usePaneLayout() {
     setFilesOpen,
     setTodosOpen,
     showFiles,
+    showPreview,
     closeFiles,
     toggleFiles,
     toggleBrowser,
@@ -77,9 +80,10 @@ export function usePaneLayout() {
   };
 }
 
-/** Each project remembers which panes it had open. */
+/** Browser visibility follows the chat; other panes follow the checkout. */
 export function usePanePersistence(
   paneKey: string | undefined,
+  browserProfile: string,
   layout: ReturnType<typeof usePaneLayout>,
 ) {
   const {
@@ -94,20 +98,31 @@ export function usePanePersistence(
     setApiMapOpen,
     setTodosOpen,
   } = layout;
-  const [paneProject, setPaneProject] = useState(paneKey);
-  if (paneProject !== paneKey) {
-    const saved = preference(`panes:${paneKey}`)?.split(",");
-    setPaneProject(paneKey);
-    setBrowserOpen(saved?.includes("browser") ?? false);
-    setConsoleOpen(saved?.includes("console") ?? false);
-    setFilesOpen(saved?.includes("files") ?? false);
-    setApiMapOpen(saved?.includes("graph") ?? false);
-    setTodosOpen(saved ? saved.includes("todos") : readTodosExpanded());
+  const [previous, setPrevious] = useState<{
+    paneKey: string | undefined;
+    browserProfile: string;
+  }>();
+  if (
+    previous?.paneKey !== paneKey ||
+    previous?.browserProfile !== browserProfile
+  ) {
+    const saved = readPanes(paneKey, browserProfile, preference);
+    setPrevious({ paneKey, browserProfile });
+    setBrowserOpen(saved.browser);
+    setConsoleOpen(saved.console);
+    setFilesOpen(saved.files);
+    setApiMapOpen(saved.graph);
+    setTodosOpen(saved.todos ?? readTodosExpanded());
   }
+  useEffect(() => {
+    if (!browserProfile) return;
+    const key = browserPaneKey(browserProfile);
+    if ((preference(key) === "true") !== browserOpen)
+      savePreference(key, String(browserOpen));
+  }, [browserProfile, browserOpen]);
   useEffect(() => {
     if (!paneKey) return;
     const value = [
-      browserOpen && "browser",
       consoleOpen && "console",
       filesOpen && "files",
       apiMapOpen && "graph",
@@ -117,5 +132,5 @@ export function usePanePersistence(
       .join(",");
     if (preference(`panes:${paneKey}`) !== value)
       savePreference(`panes:${paneKey}`, value);
-  }, [paneKey, browserOpen, consoleOpen, apiMapOpen, filesOpen, todosOpen]);
+  }, [paneKey, consoleOpen, apiMapOpen, filesOpen, todosOpen]);
 }
