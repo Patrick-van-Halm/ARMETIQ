@@ -7,6 +7,9 @@ node_modules/
 /tools/autoresearch/results/
 
 # Local workspace state and unpublished design material.
+/.aislop/history.jsonl
+/nul
+/reports/armetiq-computer-use.md
 /.playwright-mcp/
 /.serena/
 /.zed/
