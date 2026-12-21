@@ -9,7 +9,7 @@ node_modules/
 # Local workspace state and unpublished design material.
 /.aislop/history.jsonl
 /nul
-/reports/armetiq-computer-use.md
+/reports/
 /.playwright-mcp/
 /.serena/
 /.zed/
