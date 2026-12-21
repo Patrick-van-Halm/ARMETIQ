@@ -186,6 +186,16 @@ pub fn resolve(path: &Path, missing: MissingRepo) -> Result<Workspace, String> {
         }
     }
     let text = String::from_utf8(output.stdout).map_err(|_| "Git path is not UTF-8.")?;
+    resolved_workspace(&account, &text, |selected, root, common_dir| {
+        main_worktree(&connection, selected, root, common_dir)
+    })
+}
+
+fn resolved_workspace(
+    account: &str,
+    text: &str,
+    main_worktree: impl FnOnce(&str, &str, &str) -> Result<String, String>,
+) -> Result<Workspace, String> {
     let lines: Vec<&str> = text.split('\n').collect();
     let [selected, initialized, root, git_dir, common_dir, head, ..] = lines[..] else {
         return Err("Git returned an incomplete response.".into());
@@ -202,32 +212,8 @@ pub fn resolve(path: &Path, missing: MissingRepo) -> Result<Workspace, String> {
     if !inside(selected, root) {
         return Err("Git reported a worktree outside the selected folder's ancestry.".into());
     }
-    let linked = git_dir != common_dir;
-    let main_root = if linked {
-        let output = connection.exec(
-            "git",
-            &["worktree", "list", "--porcelain", "-z"],
-            Some(root),
-        )?;
-        if !output.status.success() {
-            return Err(format!(
-                "Git could not list SSH worktrees: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let text = std::str::from_utf8(&output.stdout).map_err(|_| "Git path is not UTF-8.")?;
-        let mut fields = text.split('\0').take_while(|field| !field.is_empty());
-        let main = fields
-            .next()
-            .and_then(|field| field.strip_prefix("worktree "))
-            .filter(|main| main.starts_with('/') && *main != common_dir && *main != root)
-            .ok_or("Could not find the main worktree of this SSH checkout.")?;
-        if fields.any(|field| field == "bare") {
-            return Err(
-                "Linked worktree belongs to a bare repository with no main checkout.".into(),
-            );
-        }
-        main.to_owned()
+    let main_root = if git_dir != common_dir {
+        main_worktree(selected, root, common_dir)?
     } else {
         root.to_owned()
     };
@@ -240,17 +226,43 @@ pub fn resolve(path: &Path, missing: MissingRepo) -> Result<Workspace, String> {
                 .to_owned(),
         ),
     };
-    Ok(Workspace {
-        selected_path: ssh_root(&account, selected),
-        root: ssh_root(&account, root),
-        main_root: ssh_root(&account, &main_root),
+    Ok(Workspace::project(
+        ssh_root(account, selected),
+        ssh_root(account, root),
+        ssh_root(account, &main_root),
         branch,
-        initialized: initialized == "1",
-        linked,
-        stack_name: None,
-        stack_repos: Vec::new(),
-        stack_members: Vec::new(),
-    })
+        initialized == "1",
+    ))
+}
+
+fn main_worktree(
+    connection: &Connection,
+    selected: &str,
+    root: &str,
+    common_dir: &str,
+) -> Result<String, String> {
+    let output = connection.exec(
+        "git",
+        &["worktree", "list", "--porcelain", "-z"],
+        Some(selected),
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "Git could not list SSH worktrees: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| "Git path is not UTF-8.")?;
+    let mut fields = text.split('\0').take_while(|field| !field.is_empty());
+    let main = fields
+        .next()
+        .and_then(|field| field.strip_prefix("worktree "))
+        .filter(|main| main.starts_with('/') && *main != common_dir && *main != root)
+        .ok_or("Could not find the main worktree of this SSH checkout.")?;
+    if fields.any(|field| field == "bare") {
+        return Err("Linked worktree belongs to a bare repository with no main checkout.".into());
+    }
+    Ok(main.to_owned())
 }
 
 /// A workspace-relative path in Linux form, refusing anything that leaves the folder.
@@ -376,6 +388,27 @@ pub async fn open_ssh_folder(target: Target, path: String) -> Result<PathBuf, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opens_a_child_of_an_ssh_checkout_as_its_own_project() {
+        let account = "me@example.com:22";
+        let child = "/checkout/app";
+        let workspace = resolved_workspace(
+            account,
+            "/checkout/app\n0\n/checkout\n/repo/.git/worktrees/checkout\n/repo/.git\nrefs/heads/topic\n",
+            |cwd, _, _| {
+                assert_eq!(cwd, child);
+                Ok("/repo".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(workspace.selected_path, ssh_root(account, child));
+        assert_eq!(workspace.root, workspace.selected_path);
+        assert_eq!(workspace.main_root, workspace.selected_path);
+        assert_eq!(workspace.branch.as_deref(), Some("topic"));
+        assert!(!workspace.initialized);
+        assert!(!workspace.linked);
+    }
 
     #[test]
     fn names_ssh_folders_with_paths_windows_cannot_open() {

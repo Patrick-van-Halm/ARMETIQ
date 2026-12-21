@@ -32,10 +32,11 @@ function remoteInstalled(id) {
   const spec = remote?.agents?.[id];
   if (!spec?.package) return null;
   const prefix = `${id}-v`;
-  const folders = existsSync(remote.dir) ? readdirSync(remote.dir).filter((name) => name.startsWith(prefix)) : [];
-  // Prefer the version Windows runs; an unpinned engine uses the newest complete install.
+  // Look up the Windows pin directly; an unpinned engine uses the newest complete install.
+  if (!spec.version && !existsSync(remote.dir)) return null;
   const preferred = spec.version ? [`${prefix}${spec.version}`] :
-    folders.sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+    readdirSync(remote.dir).filter((name) => name.startsWith(prefix))
+      .sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
   for (const folder of preferred) {
     const entry = join(remote.dir, folder, entryPath(spec));
     if (existsSync(entry)) return { node: process.execPath, entry, env: { BUN_BE_BUN: "1" } };

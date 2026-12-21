@@ -2,6 +2,7 @@ import {
   Archive,
   Ellipsis,
   GitBranch,
+  LoaderCircle,
   Pencil,
   Plus,
   Trash2,
@@ -36,6 +37,7 @@ export function WorktreeRow({
   main,
   stack,
   canSwitch,
+  removing,
   onNewSession,
   canArchiveAll,
   onArchiveAll,
@@ -50,6 +52,7 @@ export function WorktreeRow({
   main: boolean;
   stack: boolean;
   canSwitch: boolean;
+  removing: boolean;
   onNewSession: () => void;
   canArchiveAll: boolean;
   onArchiveAll: () => void;
@@ -69,6 +72,22 @@ export function WorktreeRow({
     sessions: checkout.sessions.filter(({ empty }) => !empty).length,
   };
   const remove = () => removal && onRemove(removal);
+
+  if (removing)
+    return (
+      <div
+        role="status"
+        className="flex h-8 items-center gap-2 px-2 text-xs font-medium text-muted-foreground"
+      >
+        <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
+        <span className="sr-only">{missing ? "Cleaning up" : "Deleting"}</span>
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+        <LoaderCircle
+          aria-hidden="true"
+          className="mr-13 size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
+        />
+      </div>
+    );
 
   if (missing)
     return (

@@ -175,6 +175,33 @@ export default async function () {
 `);
 });
 
+test("checkout log grep rejects a PATH directory that resolves inside the checkout", { skip: !install }, async (t) => {
+  await runFixture(t, async (root) => {
+    const bin = join(root, "checkout", "bin");
+    await mkdir(bin, { recursive: true });
+    await mkdir(join(root, "logs"));
+    await writeFile(join(root, "logs", "watch.txt"), "watch marker\n");
+    await writeFile(join(bin, process.platform === "win32" ? "rg.exe" : "rg"), "not a trusted executable\n", { mode: 0o755 });
+    await symlink(bin, join(root, "alias"), process.platform === "win32" ? "junction" : "dir");
+  }, `
+import { join } from "node:path";
+import { checkoutLogReference } from ${source("run-output")};
+import { registerDiscoveryTools } from ${source("token-tools")};
+export default async function () {
+  const root = process.cwd();
+  process.env.PATH = join(root, "alias");
+  process.env.ARMETIQ_STACK_DIRECT = "1";
+  const reference = checkoutLogReference(join(root, "logs", "watch.txt"));
+  let grep;
+  registerDiscoveryTools({ registerTool(tool) { if (tool.name === "grep") grep = tool; } }, join(root, "checkout"));
+  const result = await grep.execute("fixture", { path: reference, pattern: "watch marker" });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /^Ripgrep not found\./);
+  console.log("FILE_RECOVERY_OK");
+}
+`);
+});
+
 const rg = process.env.PATH?.split(delimiter).some((dir) =>
   existsSync(join(dir, process.platform === "win32" ? "rg.exe" : "rg")));
 const canDenyRead = process.platform === "win32" || process.getuid?.() !== 0;

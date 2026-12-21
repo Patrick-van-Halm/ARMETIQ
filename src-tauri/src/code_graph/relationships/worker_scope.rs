@@ -1,7 +1,7 @@
 use super::{Kind, checkout_links, git_text, read_manifests, relative_checkout, workspace_matches};
 use crate::{
     api_map,
-    code_graph::{RepoScan, scan_repos},
+    code_graph::{RepoScan, ScanMode, scan_repos},
     stack_target::Runner,
 };
 use serde::Serialize;
@@ -21,7 +21,7 @@ pub(crate) fn nested_members(
     trust: &Path,
 ) -> Result<Vec<NestedMember>, String> {
     let target = repos[source].1.clone();
-    let scans = scan_repos(repos, trust, true)?;
+    let scans = scan_repos(repos, trust, ScanMode::Connections)?;
     let parent = &scans[source];
     if let Some(error) = &parent.error {
         return Err(error.clone());

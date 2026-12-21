@@ -9,7 +9,7 @@ import { createLocalBashOperations } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { workspacePathProblem } from "./code-navigation.js";
 import { otherSessionEdits } from "./mutation-check.js";
-import { programFinder } from "./program-finder.js";
+import { pathLookup, programFinder } from "./program-finder.js";
 import { registerProcessStatus } from "./process-status.js";
 import { registerWaitFor } from "./wait-for.js";
 import { checkoutLogReference, cleanDiff, cleanStatus, diffHeader, list, summarizeRun } from "./run-output.js";
@@ -81,10 +81,11 @@ const skipDirs = new Set([".git", "node_modules", "dist", "build", "target", ".v
 const runners = ["jest", "vitest", "mocha", "ava", "jasmine", "playwright", "tsc", "tsx", "ts-node", "eslint", "biome", "prettier"];
 const programs = ["node", "npm", "pnpm", "yarn", "bun", "deno", "python", "python3", "py", "uv", "pytest", "poetry", "cargo", "go", "dotnet", "java", "mvn", "gradle", "make", "ruby"];
 
-function onPath(name) {
-  const extensions = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
-  return (process.env.PATH ?? "").split(delimiter).some((dir) => dir && extensions.some((ext) => existsSync(join(dir, name + ext.toLowerCase()))
-    || existsSync(join(dir, name + ext))));
+function projectPrograms() {
+  const { dirs, has } = pathLookup((process.env.PATH ?? "").split(delimiter), { bulk: true });
+  const extensions = windows ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
+  const suffixes = [...new Set(extensions.flatMap(ext => [ext.toLowerCase(), ext]))];
+  return name => dirs.some(dir => suffixes.some(ext => has(dir, name + ext)));
 }
 
 function walk(root, limit = 20_000) {
@@ -147,7 +148,7 @@ function nodeFacts(root, has, files) {
   return { lines, test };
 }
 
-function pythonFacts(root, has, files) {
+function pythonFacts(root, has, files, onPath) {
   const lines = [];
   const pyproject = readText(join(root, "pyproject.toml"));
   const python = pyproject || has("setup.py") || has("requirements.txt") || files.some((file) => file.endsWith(".py"));
@@ -183,7 +184,7 @@ const versionCommands = {
   Elixir: [["elixirc", "--short-version"]], Zig: [["zig", "version"]],
 };
 
-async function languageLine(name, root, signal) {
+async function languageLine(name, root, signal, onPath) {
   for (const [command, flag] of versionCommands[name] ?? []) {
     if (signal?.aborted || !onPath(command)) continue;
     const result = await run(command, [flag], root, signal);
@@ -215,7 +216,8 @@ async function projectInfo(root, signal) {
     if (language) counts.set(language, (counts.get(language) ?? 0) + 1);
   }
   const node = nodeFacts(root, has, files);
-  const python = pythonFacts(root, has, files);
+  const onPath = projectPrograms();
+  const python = pythonFacts(root, has, files, onPath);
   const tests = [node.test, python.test, otherTests(has, root)].filter(Boolean);
   const detected = new Set([...counts].sort((a, b) => b[1] - a[1]).map(([name]) => name));
   for (const [manifest, language] of [["package.json", "Node"], ["pyproject.toml", "Python"], ["Cargo.toml", "Rust"], ["go.mod", "Go"], ["pom.xml", "Java"], ["Gemfile", "Ruby"]]) {
@@ -223,7 +225,7 @@ async function projectInfo(root, signal) {
   }
   if (python.lines.length) detected.add("Python");
   const [languageLines, status] = await Promise.all([
-    Promise.all([...detected].map((name) => languageLine(name, root, signal))),
+    Promise.all([...detected].map((name) => languageLine(name, root, signal, onPath))),
     tracked.ok ? git(["status", "--porcelain=v1", "--branch"], root, signal) : null,
   ]);
   const gitLine = status?.ok ? (() => {

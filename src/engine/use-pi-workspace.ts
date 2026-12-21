@@ -116,7 +116,7 @@ export function usePiWorkspace(
     getSessionView,
     changeSessionHistory,
     archiveWorktreeSessions,
-    refreshSessionOwner,
+    refreshSessionCheckout,
     refreshSessions,
     dialogs,
   } = useSessionViews(current, update, conversationVisible);
@@ -169,7 +169,11 @@ export function usePiWorkspace(
       } = {},
     ) => {
       const s = current.current;
-      if (!canChangeSession(s) || (!setup && !s.workspace && !oneOff))
+      if (
+        !canChangeSession(s) ||
+        (checkout && s.removingWorktrees.includes(checkout)) ||
+        (!setup && !s.workspace && !oneOff)
+      )
         return undefined;
       const args = { sessionId, checkout, temporary, oneOff };
       startupEvents.current = [];
@@ -509,7 +513,7 @@ export function usePiWorkspace(
         event.method === "notify" &&
         event.message === "armetiq-session-title-changed"
       ) {
-        void refreshSessionOwner(processId);
+        void refreshSessionCheckout(processId);
         return;
       }
       const s = current.current;
@@ -607,7 +611,8 @@ export function usePiWorkspace(
             : sessionWorkspaces.current.get(processId)?.root;
         if (runRoot && runRoot === current.current.workspace?.root)
           onCheckoutRunSettled();
-        if (event.type === "agent_settled") void refreshSessionOwner(processId);
+        if (event.type === "agent_settled")
+          void refreshSessionCheckout(processId);
       }
       // Send now: the stopped run returned its pending steers as one prompt.
       if (view.sendNow && !next.sendNow && !next.run) {
@@ -675,7 +680,7 @@ export function usePiWorkspace(
     listenerAttempt,
     onCheckoutRunSettled,
     openWorkspace,
-    refreshSessionOwner,
+    refreshSessionCheckout,
     sessionWorkspaces,
     update,
     updateSession,

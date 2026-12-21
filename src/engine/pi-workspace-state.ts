@@ -35,14 +35,14 @@ export type AgentCase = AgentRole & {
   /** Flow cases only; absent means stop at a provider usage limit. */
   onQuota?: { kind: "wait" } | { kind: "fallback"; target: AgentTarget };
 };
-/** One assignable agent and its ordered validator names. */
-export type AgentRoute = { agent: string; validators: string[] };
+/** One assignable agent, its ordered validators, and its optional next agent by name. */
+export type AgentRoute = { agent: string; validators: string[]; next?: string };
 export type AgentProfile = {
   id: string;
   name: string;
   orchestrator: AgentRole;
   cases: AgentCase[];
-  flow?: { routes: AgentRoute[] };
+  flow?: { routes: AgentRoute[]; unlinkedValidators?: string[] };
 };
 
 export type ModelSettings = {
@@ -229,6 +229,7 @@ export type Model = SessionView & {
     | null;
 
   checkouts: CheckoutSessions[];
+  removingWorktrees: string[];
   listing: boolean;
   listError: string | null;
   startError: { args: StartArgs; message: string; setup: boolean } | null;
@@ -281,6 +282,7 @@ export const initial: Model = {
   operation: null,
 
   checkouts: [],
+  removingWorktrees: [],
   listing: false,
   listError: null,
   startError: null,

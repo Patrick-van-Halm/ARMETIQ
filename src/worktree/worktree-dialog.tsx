@@ -2,10 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
-import { Checkbox } from "../components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "../components/ui/dialog";
 import { InlineError } from "../components/ui/inline-error";
-import { Label } from "../components/ui/label";
 import { ModalToaster } from "../components/ui/toast";
 import { displayPath } from "../display-path";
 import { errorText } from "../engine/pi-events";
@@ -30,11 +28,13 @@ export function WorktreeDialog({
   target,
   initialMember,
   onCreated,
+  onRemove,
   onClose,
 }: {
   pi: ReturnType<typeof usePiWorkspace>;
   target: WorktreeEdit | WorktreeRemoval | undefined;
   initialMember?: string | undefined;
+  onRemove?: (target: WorktreeRemoval, clearConversations: boolean) => void;
   onCreated?: (root: string) => void;
   onClose: () => void;
 }) {
@@ -68,9 +68,6 @@ export function WorktreeDialog({
   const [branch, setBranch] = useState(edit?.branch.slice(prefix.length) ?? "");
   const [error, setError] = useState<string | null>(null);
   const [clearConversations, setClearConversations] = useState(false);
-  const [canForce, setCanForce] = useState(false);
-  const [force, setForce] = useState(false);
-  const [removalWarning, setRemovalWarning] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   // The opener still has focus on the first render; close() returns focus to it.
@@ -123,8 +120,6 @@ export function WorktreeDialog({
     try {
       const failure = await pi.closeSavedSession(checkout, id);
       if (failure) setError(failure);
-      setCanForce(false);
-      setForce(false);
       setInspection(undefined);
       setAttempt((value) => value + 1);
     } catch (failure) {
@@ -149,9 +144,10 @@ export function WorktreeDialog({
   function close() {
     onClose();
     requestAnimationFrame(() => {
-      const next = opener?.isConnected
-        ? opener
-        : document.getElementById("new-worktree-button");
+      const next =
+        opener?.isConnected && !opener.closest("[inert]")
+          ? opener
+          : document.getElementById("new-worktree-button");
       next?.focus();
     });
   }
@@ -181,24 +177,6 @@ export function WorktreeDialog({
     } else close();
   }
 
-  async function remove() {
-    if (!removal) return;
-    setError(null);
-    const result = await pi.removeWorktree(removal, {
-      clearConversations,
-      force,
-    });
-    if (result.status === "removed") {
-      if (result.warning) setRemovalWarning(result.warning);
-      else close();
-      return;
-    }
-    if (result.status === "needsForce") setCanForce(true);
-    setInspection(undefined);
-    setAttempt((value) => value + 1);
-    setError(result.message);
-  }
-
   return (
     <Dialog
       open
@@ -209,9 +187,7 @@ export function WorktreeDialog({
       <DialogContent
         showCloseButton={false}
         aria-labelledby="worktree-title"
-        aria-describedby={
-          removal && !removalWarning ? "worktree-removal-help" : undefined
-        }
+        aria-describedby={removal ? "worktree-removal-help" : undefined}
         className="block max-h-[85dvh] w-[min(29rem,calc(100%-2rem))] max-w-none overflow-auto rounded-xl border border-border bg-card p-6 text-card-foreground shadow-2xl shadow-black/50 ring-0 sm:max-w-none"
         onOpenAutoFocus={(event) => {
           event.preventDefault();
@@ -229,28 +205,15 @@ export function WorktreeDialog({
         }}
       >
         <DialogTitle id="worktree-title" className="mb-4 text-lg font-semibold">
-          {removalWarning
-            ? stack
-              ? "Worktree group removed"
-              : "Worktree removed"
-            : removal
-              ? cleanup
-                ? "Clean up missing worktree?"
-                : `Delete ${kind}?`
-              : edit
-                ? `Edit ${kind}`
-                : `New ${kind}`}
+          {removal
+            ? cleanup
+              ? "Clean up missing worktree?"
+              : `Delete ${kind}?`
+            : edit
+              ? `Edit ${kind}`
+              : `New ${kind}`}
         </DialogTitle>
-        {removalWarning ? (
-          <div className="space-y-4">
-            <InlineError message={removalWarning} />
-            <div className="flex justify-end">
-              <Button variant="ghost" onClick={close}>
-                Close
-              </Button>
-            </div>
-          </div>
-        ) : removal ? (
+        {removal ? (
           <div className="space-y-4">
             <WorktreeRemovalSummary
               removal={removal}
@@ -288,35 +251,8 @@ export function WorktreeDialog({
                 closeSession={closeSession}
               />
             )}
-            {error && !canForce && <InlineError message={error} />}
-            {canForce && (
-              <div className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm">
-                <p className="wrap-anywhere">{error}</p>
-                <Label className="items-start font-normal">
-                  <Checkbox
-                    className="mt-0.5"
-                    checked={force}
-                    disabled={pending}
-                    onCheckedChange={(checked) => setForce(checked === true)}
-                  />
-                  <span>
-                    Delete anyway
-                    <span className="block text-xs text-muted-foreground">
-                      Permanently discards uncommitted changes and untracked or
-                      ignored files in this folder.
-                    </span>
-                  </span>
-                </Label>
-              </div>
-            )}
+            {error && <InlineError message={error} />}
             <div className="flex flex-wrap items-center justify-end gap-2">
-              <div
-                role="status"
-                className="mr-auto text-xs text-muted-foreground"
-              >
-                {pending &&
-                  (cleanup ? "Cleaning up worktree…" : `Deleting ${kind}…`)}
-              </div>
               <Button
                 ref={cancel}
                 variant="ghost"
@@ -332,11 +268,14 @@ export function WorktreeDialog({
                   !preview ||
                   preview.blockers.length > 0 ||
                   !canChangeSession(pi.state) ||
-                  (canForce && !force)
+                  !onRemove
                 }
-                onClick={() => void remove()}
+                onClick={() => {
+                  close();
+                  onRemove?.(removal, clearConversations);
+                }}
               >
-                {force ? "Delete anyway" : removeLabel}
+                {removeLabel}
               </Button>
             </div>
           </div>

@@ -168,7 +168,7 @@ export function QueuedFollowUps({
               nextNeedsImageModel ||
               state.queueEdit?.id === state.queue[0]?.id
             }
-            onClick={() => pi.sendPrompt(true)}
+            onClick={() => pi.sendPrompt("queue")}
           >
             Send next
           </Button>

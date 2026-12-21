@@ -1,7 +1,7 @@
 // Tools that ARMETIQ declares only on demand, to keep every request small. A deferred tool stays
 // callable from codemode and loads with tool_search. The catalog keeps it discoverable by name.
 // By default that covers tools most tasks never need; ARMETIQ_DEFERRED_TOOLS overrides the list ("" defers none).
-const rarelyNeeded = "memory,read_session,mcp_output,browser_use,web_search,web_fetch,pi_docs,instructions_audit,code_graph,git,project_info,wait_for,process_status";
+const rarelyNeeded = "memory,read_session,mcp_output,browser_use,computer_use,web_search,web_fetch,pi_docs,instructions_audit,code_graph,git,project_info,wait_for,process_status";
 const deferred = new Set((process.env.ARMETIQ_DEFERRED_TOOLS ?? rarelyNeeded).split(",").map((name) => name.trim()).filter(Boolean));
 
 export const exposure = (name) => (deferred.has(name) ? "deferred" : "direct");
@@ -15,10 +15,10 @@ const summaries = {
   process_status: "Is a PID running or a TCP port listening? Check directly, including owner and resources",
   project_info: "Directory, project languages and versions, scripts, test command and installed tools",
   instructions_audit: "Find stale paths, scripts and symbols in agent instruction files",
-  code_graph: "Exact lockfile versions, npm aliases and release URLs; project and API links",
   read_session: "Read #mentioned sessions. limit: 1–20 (0 for unfiltered route totals); maxChars: 200–8000. Day totals: {session:'#yesterday',view:'route',limit:0}",
   web_fetch: "Read a web page; render JavaScript in the isolated research browser. maxChars: 200–20000.",
-  browser_use: "Open or interact with live tabs, lock or hand off your tab, read pages, take screenshots, preview devices, or read console, network, memory, sources, and performance diagnostics",
+  computer_use: "Windows apps, background only. In codemode: windows then read, never in parallel. If text is missing, screenshot returns a temporary PNG path. Use read directly on that path to see it; never recapture or retry denial.",
+  browser_use: "ARMETIQ Browser: start with read for the current page; tabs only to find another tab. Interact, lock, hand off, capture, emulate or inspect diagnostics.",
   web_search: "Search the web without using the user’s browser",
   mcp_output: "Page or search a long MCP result by its output id",
 };

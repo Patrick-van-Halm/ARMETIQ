@@ -286,7 +286,21 @@ Contributions are welcome. To propose a change:
 5. Push to the branch (`git push origin feature/AmazingFeature`).
 6. Open a pull request.
 
-The public source does not include the private benchmark harness, project snapshots, transcripts or run results. The `bench:tools` and `test:bench` scripts are for maintainers with that local harness; they are not needed to build or run ARMETIQ. Use Git's tracked source for releases; do not zip the working directory or force-add ignored files.
+### Benchmarking the harness
+
+[How we benchmark ARMETIQ](tools/autoresearch/program.md) covers the public tasks, validators and keep/discard rule. The 68 end-to-end tasks cover 12 pinned GitHub bug fixes, 10 multi-repository scenarios, 34 Python exercises from [Aider Polyglot](https://github.com/Aider-AI/polyglot-benchmark) and 12 [research and prototyping tasks](tools/autoresearch/program.md#research-and-prototyping) in GNU Awk, Tcl and F#. A separate [tool benchmark](tools/autoresearch/program.md#tool-specific-cases) adds 258 cases for 42 tools, including when not to use each tool. We measure correctness, time to the final answer, total tokens and cache reuse. Windows users can also run [sandboxed trials and offline controls](tools/autoresearch/program.md#local-windows-controls). Start offline:
+
+```sh
+npm run test:bench
+npm run --silent bench:tools -- --list
+npm run --silent bench:tools -- --coverage
+npm run --silent bench:tools -- plan dev --pack tool:read
+npm run --silent bench:tools -- plan dev
+npm run --silent bench:tools -- plan dev --pack stack
+npm run --silent bench:tools -- plan dev --pack research
+```
+
+Only `trial` contacts a model and may incur charges. Do not publish local transcripts, credentials or run directories.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 

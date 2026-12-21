@@ -10,7 +10,8 @@ use super::{
     mcp,
     relay::{self, Relay, Uploads},
 };
-use crate::stack_target::Target;
+use crate::{agent_runtime, stack_target::Target};
+use semver::Version;
 use std::{
     collections::HashMap,
     ffi::OsStr,
@@ -33,6 +34,7 @@ pub enum EngineChild {
 }
 
 pub struct RemoteChild {
+    agent_pins: AgentPins,
     connection: Arc<Connection>,
     extension_dir: String,
     channel: String,
@@ -49,7 +51,35 @@ impl Drop for RemoteChild {
     }
 }
 
+type AgentPins = HashMap<&'static str, Option<Version>>;
+
+fn agent_pins(app_data: &Path) -> AgentPins {
+    agent_runtime::AGENTS
+        .iter()
+        .map(|agent| {
+            (
+                agent.provider,
+                agent_runtime::agent(app_data, agent).map(|(version, _)| version),
+            )
+        })
+        .collect()
+}
+
+fn stale_agent_pin(pins: &AgentPins, app_data: &Path, provider: Option<&str>) -> bool {
+    agent_runtime::AGENTS
+        .iter()
+        .filter(|agent| provider.is_none_or(|id| id == agent.provider))
+        .any(|agent| {
+            let current = agent_runtime::agent(app_data, agent).map(|(version, _)| version);
+            pins.get(agent.provider) != Some(&current)
+        })
+}
+
 impl EngineChild {
+    pub(crate) fn stale_agent_pin(&self, app_data: &Path, provider: Option<&str>) -> bool {
+        matches!(self, Self::Remote(child) if stale_agent_pin(&child.agent_pins, app_data, provider))
+    }
+
     pub fn remote_extension_dir(&self) -> Option<&str> {
         match self {
             Self::Local(_) => None,
@@ -397,11 +427,11 @@ pub(crate) fn spawn_remote(
         env.insert(name, value);
     }
     // ACP agents install and run on the remote machine, at the version Windows runs if any.
-    let agents: serde_json::Map<_, _> = crate::agent_runtime::AGENTS
+    let agent_pins = agent_pins(app_data);
+    let agents: serde_json::Map<_, _> = agent_runtime::AGENTS
         .iter()
         .map(|item| {
-            let version =
-                crate::agent_runtime::agent(app_data, item).map(|(version, _)| version.to_string());
+            let version = agent_pins[item.provider].as_ref().map(ToString::to_string);
             (
                 item.id.to_owned(),
                 serde_json::json!({ "package": item.package, "version": version }),
@@ -527,6 +557,7 @@ pub(crate) fn spawn_remote(
     let exited = Arc::new(AtomicBool::new(false));
     Ok((
         EngineChild::Remote(RemoteChild {
+            agent_pins,
             connection: connection.clone(),
             extension_dir,
             channel: channel.clone(),
@@ -597,6 +628,47 @@ pub fn spawn_engine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_remote_agent_pin_invalidates_a_spare_or_a_switch_to_that_provider() {
+        let data = tempfile::tempdir().unwrap();
+        let agent = agent_runtime::CLAUDE;
+        let unpinned = agent_pins(data.path());
+        assert!(!stale_agent_pin(&unpinned, data.path(), None));
+        let install = |version| {
+            let entry = data.path().join(format!(
+                "agents/{}-v{version}/node_modules/{}/dist/index.js",
+                agent.id, agent.package
+            ));
+            std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+            std::fs::write(entry, "// installed agent fixture").unwrap();
+        };
+        install("1.0.0");
+        let original = agent_pins(data.path());
+        assert!(stale_agent_pin(&unpinned, data.path(), None));
+        assert!(!stale_agent_pin(
+            &original,
+            data.path(),
+            Some(agent.provider)
+        ));
+        install("1.1.0");
+        assert!(stale_agent_pin(&original, data.path(), None));
+        assert!(!stale_agent_pin(
+            &original,
+            data.path(),
+            Some("openai-codex")
+        ));
+        assert!(stale_agent_pin(
+            &original,
+            data.path(),
+            Some(agent.provider)
+        ));
+        assert!(!stale_agent_pin(
+            &agent_pins(data.path()),
+            data.path(),
+            None
+        ));
+    }
 
     #[test]
     fn graph_tunnel_locks_the_host_workspace() {

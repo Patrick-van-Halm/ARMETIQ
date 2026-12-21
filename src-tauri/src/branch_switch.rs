@@ -1,5 +1,8 @@
 //! Lists and switches the open checkout's local branches from the header's branch menu.
-use crate::{Host, branch_watch::CHANGED_EVENT, run_blocking, workspace};
+use crate::{
+    Host, HostState, branch_watch::CHANGED_EVENT, run_blocking, workspace,
+    worktree_removal::{CheckoutReservation, RemovalScope},
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
@@ -13,8 +16,8 @@ pub struct Branch {
     elsewhere: Option<String>,
 }
 
-fn require_open(host: &Host, root: &Path) -> Result<(), String> {
-    let state = host.lock()?;
+fn require_open(state: &HostState, root: &Path) -> Result<(), String> {
+    state.require_checkout_available(root)?;
     let open = state.workspace()?;
     if open.root != root {
         return Err("The workspace has changed.".into());
@@ -92,7 +95,7 @@ pub async fn workspace_branches(
     host: State<'_, Host>,
     root: PathBuf,
 ) -> Result<Vec<Branch>, String> {
-    require_open(&host, &root)?;
+    require_open(&*host.lock()?, &root)?;
     run_blocking(move || local_branches(&root)).await
 }
 
@@ -105,7 +108,7 @@ pub async fn switch_workspace_branch(
     root: PathBuf,
     branch: String,
 ) -> Result<(), String> {
-    require_open(&host, &root)?;
+    require_open(&*host.lock()?, &root)?;
     let host = host.inner().clone();
     run_blocking(move || {
         // Only names Git listed reach the command line, so a name can't act as an option.
@@ -117,11 +120,14 @@ pub async fn switch_workspace_branch(
         if let Some(path) = &target.elsewhere {
             return Err(format!("{branch} is already checked out in {path}."));
         }
+        let state = host.lock()?;
+        require_open(&state, &root)?;
+        let scope = RemovalScope::new(&state.workspace()?.main_root, &root, &[]);
+        let _reservation = CheckoutReservation::acquire(&host, state, &root, scope)?;
         if !target.current {
             switch(&root, &branch)?;
         }
-        let mut state = host.lock()?;
-        if let Some(open) = state.workspace.as_mut().filter(|open| open.root == root) {
+        if let Some(open) = host.lock()?.workspace.as_mut().filter(|open| open.root == root) {
             open.branch = Some(branch);
         }
         // Remote folders have no HEAD watch, so announce the switch directly.

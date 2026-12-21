@@ -20,6 +20,7 @@ import { canChangeSession } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
 import type { SettingsTab } from "../settings/settings-dialog";
 import type { WorktreeEdit, WorktreeRemoval } from "../worktree/pi-worktrees";
+import { useWorktreeRemoval } from "../worktree/use-worktree-removal";
 import { WorktreeRow } from "../worktree/worktree-row";
 import { worktreeLabel } from "../worktree/worktree-settings";
 import { CheckoutSessionList } from "./checkout-session-list";
@@ -71,6 +72,7 @@ export function WorkspaceSidebar({
   const [worktreeModal, setWorktreeModal] = useState<
     WorktreeEdit | WorktreeRemoval | "new" | null
   >(null);
+  const removal = useWorktreeRemoval(pi);
   const session = state.session?.setup ? null : state.session;
   const mainPath = displayPath(workspace?.mainRoot ?? "");
   const canSwitch = canChangeSession(state);
@@ -82,7 +84,7 @@ export function WorkspaceSidebar({
   const shiftHeld = useShiftHeld();
   useWorkspaceNavigation(
     pi,
-    checkouts,
+    checkouts.filter(({ root }) => !state.removingWorktrees.includes(root)),
     navigationBlocked || history.mode !== null,
     showArchived,
     today,
@@ -252,6 +254,7 @@ export function WorkspaceSidebar({
                 item.archived ? [] : [item.id],
               );
 
+              const removing = state.removingWorktrees.includes(checkout.root);
               const current = checkout.root === workspace?.root;
               const canCollapse =
                 !current &&
@@ -264,7 +267,14 @@ export function WorkspaceSidebar({
               return (
                 <li
                   key={checkout.root}
-                  className={current ? "contents" : undefined}
+                  aria-busy={removing}
+                  className={
+                    current
+                      ? "contents"
+                      : removing
+                        ? "pointer-events-none opacity-60"
+                        : undefined
+                  }
                 >
                   <div
                     className={`mt-3 flex min-w-0 items-center [li:first-child>&]:mt-0 ${current ? "sticky top-0 z-10 bg-sidebar" : ""}`}
@@ -273,6 +283,7 @@ export function WorkspaceSidebar({
                       <Button
                         variant="ghost"
                         size="icon-sm"
+                        disabled={removing}
                         aria-expanded={expanded}
                         aria-label={`${expanded ? "Collapse" : "Expand"} ${label}`}
                         onClick={() =>
@@ -295,6 +306,7 @@ export function WorkspaceSidebar({
                     <div className="min-w-0 flex-1">
                       <WorktreeRow
                         checkout={checkout}
+                        removing={removing}
                         path={path}
                         folder={folder}
                         label={label}
@@ -318,20 +330,22 @@ export function WorkspaceSidebar({
                     </div>
                   </div>
                   {expanded && (
-                    <CheckoutSessionList
-                      key={String(showArchived)}
-                      pi={pi}
-                      checkout={checkout}
-                      today={today}
-                      archived={showArchived}
-                      shiftHeld={shiftHeld}
-                      history={history}
-                      onRowRemoved={() =>
-                        requestAnimationFrame(() =>
-                          archiveToggle.current?.focus(),
-                        )
-                      }
-                    />
+                    <div inert={removing} className="contents">
+                      <CheckoutSessionList
+                        key={String(showArchived)}
+                        pi={pi}
+                        checkout={checkout}
+                        today={today}
+                        archived={showArchived}
+                        shiftHeld={shiftHeld}
+                        history={history}
+                        onRowRemoved={() =>
+                          requestAnimationFrame(() =>
+                            archiveToggle.current?.focus(),
+                          )
+                        }
+                      />
+                    </div>
                   )}
                 </li>
               );
@@ -383,10 +397,12 @@ export function WorkspaceSidebar({
           />
         </DeferredDialog>
       )}
+      {!worktreeModal && removal.confirmation}
       {worktreeModal && (
         <DeferredDialog>
           <WorktreeDialog
             pi={pi}
+            onRemove={removal.remove}
             target={worktreeModal === "new" ? undefined : worktreeModal}
             onClose={() => setWorktreeModal(null)}
           />

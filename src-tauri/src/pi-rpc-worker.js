@@ -32,10 +32,14 @@ export class PiWorker {
   #healthTimer;
   #healthId;
   #turn;
+  #shutdownMs;
   error = null;
 
-  constructor({ executable, args, cwd, env, launch, onRecord }) {
-    this.#child = spawn(executable, launch ? args : ["--mode", "rpc", ...args], { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  constructor({ executable, args, cwd, env, launch, onRecord, prefix = [], shutdownMs = 500 }) {
+    this.#shutdownMs = shutdownMs;
+    const command = launch ? args : ["--mode", "rpc", ...args];
+    this.#child = spawn(executable, [...prefix, ...command], { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+    this.closed = new Promise((resolve) => this.#child.once("close", resolve));
     this.#child.on("error", () => this.close("Could not start the Pi worker."));
     this.#child.on("close", () => this.close("The Pi worker disconnected before completing its task."));
     this.#child.stdin.on("error", () => this.close("Could not communicate with the Pi worker."));
@@ -220,7 +224,7 @@ export class PiWorker {
       this.#child.stdin.write(`${JSON.stringify({ type: "abort" })}\n`);
       this.#child.stdin.end();
     }
-    setTimeout(() => this.#child.kill(killSignal), 500).unref?.();
+    setTimeout(() => this.#child.kill(killSignal), this.#shutdownMs).unref?.();
   }
 }
 

@@ -8,6 +8,7 @@ import { Button } from "../../components/ui/button";
 import { InlineError } from "../../components/ui/inline-error";
 import { Modal } from "../../components/ui/modal";
 import { errorText } from "../../engine/pi-events";
+import { ForceRemovalDialog } from "../../worktree/force-removal-dialog";
 import { favoriteFolders, recentFolders } from "../recent-folders";
 import { connectionId } from "../remote/ssh-connections";
 import { displayPath, folderName } from "../workspace-sidebar";
@@ -82,6 +83,10 @@ export function StackSetup({
   const [pending, setPending] = useState<"save" | "browse" | "open" | null>(
     null,
   );
+  const [confirmation, setConfirmation] = useState<{
+    members: StackMember[];
+    message: string;
+  } | null>(null);
   const [created, setCreated] = useState<Stack | null>(null);
   const [catalog, setCatalog] = useState(false);
   const [catalogBusy, setCatalogBusy] = useState(false);
@@ -184,24 +189,35 @@ export function StackSetup({
     }
   }
 
-  async function submit() {
-    if (pending) return;
+  async function submit(confirmedMembers?: StackMember[]) {
+    if (pending || (confirmation && !confirmedMembers)) return;
     // A saved stack must not be saved again when only opening it failed.
     if (created) return open(created);
     if (!canSave) return;
+    const members = confirmedMembers ?? chosen;
+    setConfirmation(null);
     setPending("save");
     setError(null);
     try {
       const stack = editing
-        ? await invoke<Stack>("update_stack", {
-            id: editing.id,
-            expectedMembers: editing.members,
-            members: chosen,
-          })
+        ? await invoke<Stack | { status: "needsForce"; message: string }>(
+            "update_stack",
+            {
+              id: editing.id,
+              expectedMembers: editing.members,
+              members,
+              ...(confirmedMembers && { force: true }),
+            },
+          )
         : await invoke<Stack>("save_stack", {
             name: name.trim() || automaticName(chosen),
             members: chosen,
           });
+      if ("status" in stack) {
+        setConfirmation({ members, message: stack.message });
+        setPending(null);
+        return;
+      }
       setCreated(stack);
       await open(stack);
     } catch (failure) {
@@ -222,7 +238,7 @@ export function StackSetup({
       }
       open
       onClose={onClose}
-      closeDisabled={pending !== null || catalogBusy}
+      closeDisabled={pending !== null || confirmation !== null || catalogBusy}
       initialFocus={
         editing
           ? "[data-stack-repo]"
@@ -280,8 +296,8 @@ export function StackSetup({
                   {editing.name}
                 </h3>
                 <p className="text-sm text-muted-foreground">
-                  Uncheck a repository to remove it from this stack. Its files
-                  stay in place.
+                  Saving with a repository unchecked removes only its stack
+                  worktrees. Its original checkout and branches stay in place.
                 </p>
               </div>
             )}
@@ -424,6 +440,18 @@ export function StackSetup({
             </div>
           </div>
         </form>
+      )}
+      {confirmation && (
+        <ForceRemovalDialog
+          title="Force delete removed repositories’ worktrees?"
+          message={confirmation.message}
+          confirmLabel="Force delete worktrees"
+          onClose={() => {
+            setConfirmation(null);
+            focusSubmit();
+          }}
+          onConfirm={() => void submit(confirmation.members)}
+        />
       )}
       {sshDialog && (
         <StackSshDialog

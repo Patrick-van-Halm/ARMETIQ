@@ -3,9 +3,8 @@ node_modules/
 /src-tauri/target/
 /src-tauri/gen/schemas/
 
-# Private local evaluation corpus: sources, transcripts, results and archives.
-/tools/benchmarks/
-/tools/tool-output-benchmark-fixture.js
+# Local benchmark results.
+/tools/autoresearch/results/
 
 # Local workspace state and unpublished design material.
 /.playwright-mcp/

@@ -1,5 +1,5 @@
 use super::{
-    RepoScan,
+    RepoScan, ScanMode,
     ecosystems::{self, Ecosystem},
     npm_dependencies, registry_dependencies,
 };
@@ -177,6 +177,7 @@ impl Metadata {
         root: &str,
         files: &[String],
         stack: bool,
+        mode: ScanMode,
     ) -> (Self, Vec<ExternalPackage>) {
         let git = |args: &[&str]| git_text(runner, root, args);
         let has = |path| files.iter().any(|file| file == path);
@@ -223,7 +224,11 @@ impl Metadata {
                 packages,
                 windows: cfg!(windows) && matches!(runner.target, Target::Local),
             },
-            external_packages(&manifests, git),
+            // Edges use manifest identities, not external registry versions or lockfiles.
+            match mode {
+                ScanMode::Connections => Vec::new(),
+                ScanMode::Dependencies | ScanMode::Full => external_packages(&manifests, git),
+            },
         )
     }
 

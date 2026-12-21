@@ -558,10 +558,19 @@ impl PiProcess {
     }
 
     /// Local agents read the current manifest at use time; remote versions are set at launch.
-    pub(crate) fn needs_agent_restart(&self, providers: &[&str]) -> bool {
-        lock(&self.connection).is_ok_and(|state| {
-            state.needs_agent_restart(self.child.remote_extension_dir().is_some(), providers)
-        })
+    pub(crate) fn needs_agent_restart(&self, data: &Path, providers: Option<&[&str]>) -> bool {
+        let remote = self.child.remote_extension_dir().is_some();
+        remote
+            && lock(&self.connection).is_ok_and(|state| {
+                providers.is_none_or(|ids| state.needs_agent_restart(remote, ids))
+                    && self
+                        .child
+                        .stale_agent_pin(data, Some(&state.active_provider))
+            })
+    }
+
+    pub(crate) fn has_stale_agent_pin(&self, data: &Path) -> bool {
+        self.child.stale_agent_pin(data, None)
     }
 
     /// None means this process is busy; a disconnected process needs no restart.
@@ -571,6 +580,7 @@ impl PiProcess {
         workspace_session: Option<(&Path, &Path, bool, &Path)>,
         app: &AppHandle,
         process_id: &str,
+        preserve_model: bool,
     ) -> Result<Option<()>, String> {
         {
             let mut state = lock(&self.connection)?;
@@ -623,6 +633,14 @@ impl PiProcess {
         }
         if state.closed || state.busy || !state.dialogs.is_empty() {
             return Err("The updated Pi engine could not open the session unattended.".into());
+        }
+        drop(state);
+        if preserve_model {
+            crate::engine_restart::preserve_model_selection(self, &next)?;
+        }
+        let mut state = lock(&next.connection)?;
+        if !state.idle_for_restart() {
+            return Err("The updated Pi engine was no longer idle when switching sessions.".into());
         }
         let mut previous = lock(&self.connection)?;
         if previous.closed {

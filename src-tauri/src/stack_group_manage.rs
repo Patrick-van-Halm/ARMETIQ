@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     remote_server::{ssh_location, wsl_location},
-    workspace::StackMember,
+    workspace::{StackMember, WorktreeRemoval},
     worktree_lifecycle::{Lifecycle, Projects},
 };
 use std::{
@@ -43,13 +43,17 @@ pub(crate) struct GroupManagement {
 
 impl GroupManagement {
     pub(crate) fn load(workspace: &Workspace, root: &Path) -> Result<Self, String> {
-        let groups = workspace.main_root.join("groups");
+        Self::load_from(&workspace.main_root, root)
+    }
+
+    pub(super) fn load_from(main: &Path, root: &Path) -> Result<Self, String> {
+        let groups = main.join("groups");
         let name = root
             .file_name()
             .and_then(|leaf| leaf.to_str())
             .filter(|_| root.parent() == Some(groups.as_path()))
             .ok_or("Select a worktree group from the current stack.")?;
-        if [workspace.main_root.as_path(), &groups, root]
+        if [main, &groups, root]
             .into_iter()
             .any(|dir| !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()))
             || !fs::symlink_metadata(root.join(GROUP)).is_ok_and(|meta| meta.is_file())
@@ -58,12 +62,19 @@ impl GroupManagement {
                 "The stack worktree group is missing or is not a regular saved group.".into(),
             );
         }
-        let (stack, group) = snapshot(root, &workspace.main_root)?;
-        let group = group.ok_or("The main stack cannot be renamed or deleted as a worktree.")?;
+        let (stack, group) = snapshot(root, main)?;
+        let mut group =
+            group.ok_or("The main stack cannot be renamed or deleted as a worktree.")?;
         let indices = member_indices(&stack, &group.members)?;
-        for (member, &index) in group.members.iter().zip(&indices) {
+        if group.slots.is_empty() {
+            group.slots.clone_from(&indices);
+        }
+        if group.slots.len() != indices.len() || group.slots.iter().any(|slot| *slot >= 20) {
+            return Err("Invalid saved worktree folder positions.".into());
+        }
+        for ((member, &index), &slot) in group.members.iter().zip(&indices).zip(&group.slots) {
             let source = &stack.members[index];
-            let expected = group_destination(&stack.id, name, index, source)?;
+            let expected = group_destination(&stack.id, name, slot, source)?;
             if !same_path(&member.target, &expected, &member.path)
                 || same_path(&member.target, &source.path, &member.path)
             {
@@ -81,8 +92,68 @@ impl GroupManagement {
         })
     }
 
+    // Only the removed checkouts enter Git preflight. A surviving checkout keeps
+    // its original folder slot even when its source moves in the stack.
+    pub(super) fn split_for_edit(
+        &mut self,
+        positions: &[Option<usize>],
+    ) -> Result<Option<Group>, String> {
+        if self.indices.iter().any(|&index| index >= positions.len()) {
+            return Err("Stack repositories changed during the edit.".into());
+        }
+        if self
+            .indices
+            .iter()
+            .all(|&index| positions[index] == Some(index))
+        {
+            return Ok(None);
+        }
+        let mut kept = Group {
+            branch: self.group.branch.clone(),
+            members: Vec::new(),
+            slots: Vec::new(),
+        };
+        let members = std::mem::take(&mut self.group.members);
+        let indices = std::mem::take(&mut self.indices);
+        for ((member, index), slot) in members
+            .into_iter()
+            .zip(indices)
+            .zip(std::mem::take(&mut self.group.slots))
+        {
+            if positions[index].is_some() {
+                kept.members.push(member);
+                kept.slots.push(slot);
+            } else {
+                self.group.members.push(member);
+                self.indices.push(index);
+                self.group.slots.push(slot);
+            }
+        }
+        Ok(Some(kept))
+    }
+
+    pub(super) fn member_roots(&self) -> Result<Vec<PathBuf>, String> {
+        self.group
+            .members
+            .iter()
+            .map(|member| virtual_member_root(&member.target, &member.path))
+            .collect()
+    }
+
     pub(crate) fn branch(&self) -> &str {
         &self.group.branch
+    }
+
+    pub(crate) fn removal_scope(&self) -> Result<crate::worktree_removal::RemovalScope, String> {
+        let members = self.member_roots()?;
+        let main = self
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("Invalid stack group path.")?;
+        Ok(crate::worktree_removal::RemovalScope::new(
+            main, &self.root, &members,
+        ))
     }
 
     pub(crate) fn require_idle(&self, data: &Path, state: &crate::HostState) -> Result<(), String> {
@@ -143,34 +214,46 @@ impl GroupManagement {
     }
 
     fn manage<T>(
-        &self,
+        groups: &[&Self],
         data: &Path,
-        action: impl FnOnce(&[stack_git::ManagedCheckout<'_>]) -> Result<T, String>,
+        action: impl FnOnce(
+            &[stack_git::ManagedCheckout<'_>],
+            &[(&Member, &Member, &str)],
+        ) -> Result<T, String>,
     ) -> Result<T, String> {
         let trust = data.join("ssh");
-        let runners: Vec<_> = self
-            .group
-            .members
+        let entries: Vec<_> = groups
             .iter()
-            .map(|member| Runner {
+            .flat_map(|group| {
+                group
+                    .group
+                    .members
+                    .iter()
+                    .zip(&group.indices)
+                    .map(|(member, &index)| (member, &group.stack.members[index], group.branch()))
+            })
+            .collect();
+        let runners: Vec<_> = entries
+            .iter()
+            .map(|(member, _, _)| Runner {
                 target: &member.target,
                 trust_dir: &trust,
             })
             .collect();
-        let members: Vec<_> = self
-            .group
-            .members
+        let members: Vec<_> = entries
             .iter()
-            .zip(&self.indices)
             .zip(&runners)
-            .map(|((member, &index), runner)| stack_git::ManagedCheckout {
-                target: runner,
-                source: &self.stack.members[index].path,
-                path: &member.path,
-                common: &member.common,
-            })
+            .map(
+                |((member, source, branch), runner)| stack_git::ManagedCheckout {
+                    target: runner,
+                    source: &source.path,
+                    branch,
+                    path: &member.path,
+                    common: &member.common,
+                },
+            )
             .collect();
-        action(&members)
+        action(&members, &entries)
     }
 
     pub(crate) fn rename(&self, data: &Path, expected: &str, new: &str) -> Result<String, String> {
@@ -186,9 +269,10 @@ impl GroupManagement {
         }
         let group = Group {
             branch: new.into(),
+            slots: self.group.slots.clone(),
             members: self.group.members.clone(),
         };
-        self.manage(data, |members| {
+        Self::manage(&[self], data, |members, _| {
             stack_git::rename_group(members, expected, new, || {
                 let mut temp = tempfile::NamedTempFile::new_in(&self.root)
                     .map_err(|e| error("Could not prepare updated worktree group", e))?;
@@ -202,12 +286,29 @@ impl GroupManagement {
         Ok(new.into())
     }
 
-    pub(crate) fn remove(&self, data: &Path, projects: &Projects) -> Result<(), String> {
+    pub(crate) fn remove(
+        &self,
+        data: &Path,
+        projects: &Projects,
+        force: bool,
+    ) -> Result<WorktreeRemoval, String> {
+        let outcome = Self::remove_checkouts(&[self], data, projects, force)?;
+        if matches!(&outcome, WorktreeRemoval::Removed) {
+            self.forget()?;
+        }
+        Ok(outcome)
+    }
+
+    pub(super) fn remove_checkouts(
+        groups: &[&Self],
+        data: &Path,
+        projects: &Projects,
+        force: bool,
+    ) -> Result<WorktreeRemoval, String> {
         let trust = data.join("ssh");
-        self.manage(data, |members| {
-            stack_git::remove_group(members, &self.group.branch, |index| {
-                let member = &self.group.members[index];
-                let source = &self.stack.members[self.indices[index]];
+        Self::manage(groups, data, |members, entries| {
+            stack_git::remove_group(members, force, |index| {
+                let (member, source, _) = entries[index];
                 let main = member_project_root(source)?;
                 let root = virtual_member_root(&member.target, &member.path)?;
                 let runner = Runner {
@@ -218,7 +319,10 @@ impl GroupManagement {
                     .before_remove(&root)
                     .map(drop)
             })
-        })?;
+        })
+    }
+
+    pub(super) fn forget(&self) -> Result<(), String> {
         fs::remove_file(self.root.join(GROUP)).map_err(|e| {
             error(
                 "Worktree folders removed, but the saved group could not be removed",

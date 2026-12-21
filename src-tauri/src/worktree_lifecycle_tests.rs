@@ -65,6 +65,7 @@ fn lifecycle_copies_before_setup_and_cleans_before_git_removal() {
             &managed,
             &worktree,
             WorktreeAction::Delete,
+            Some("feature"),
             false,
             &projects
         )

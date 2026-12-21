@@ -1,8 +1,9 @@
 import { cn } from "cn";
 import {
-  ArrowDown,
   Bot,
+  Check,
   ChevronDown,
+  CornerDownLeft,
   Plus,
   ShieldCheck,
   Workflow,
@@ -10,13 +11,24 @@ import {
 import { useId, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { AgentRoute } from "../../engine/pi-workspace-state";
+
+import { canSetRouteNext } from "./agent-flow";
+import { AgentFlowCanvas } from "./agent-flow-canvas";
 
 type FlowNodeInfo = {
   name: string;
@@ -38,6 +50,7 @@ export function AgentFlowEditor({
   onAddAgent,
   onAddValidator,
   onLinkValidator,
+  onSetNext,
   onMoveValidator,
   onUnlinkValidator,
 }: {
@@ -50,26 +63,35 @@ export function AgentFlowEditor({
   addAgentId: string;
   onSelect: (key: string) => void;
   onAddAgent: (() => void) | undefined;
-  onAddValidator: ((agent: string) => void) | undefined;
+  onAddValidator: (() => void) | undefined;
   onLinkValidator: (agent: string, validator: string) => void;
+  onSetNext: (agent: string, next: string | undefined) => void;
   onMoveValidator: (agent: string, index: number, direction: -1 | 1) => void;
   onUnlinkValidator: (agent: string, validator: string) => void;
 }) {
   const titleId = useId();
-  const linked = routes.flatMap(({ validators }) => validators);
-  const validatorKeys = [...new Set(linked)];
-  const shared = new Set(
-    validatorKeys.filter(
-      (key) => linked.indexOf(key) !== linked.lastIndexOf(key),
-    ),
-  );
+  const creating = useRef(false);
+  const agents = new Map(routes.map((route) => [route.agent, route]));
+  const validators = [...nodes.keys()].filter((key) => !agents.has(key));
+  const actions = [
+    { label: "Add agent", add: onAddAgent, id: addAgentId },
+    { label: "Add validator", add: onAddValidator },
+  ];
 
-  function node(key: string, role: Role, info: FlowNodeInfo) {
+  function node(
+    key: string,
+    role: Role,
+    info: FlowNodeInfo,
+    agentNumber?: number,
+  ) {
     return (
       <FlowNode
         role={role}
         info={info}
-        shared={shared.has(key)}
+        agentNumber={agentNumber}
+        connections={
+          routes.filter((route) => route.validators.includes(key)).length
+        }
         selected={selected === key}
         editPanel={editPanel}
         disabled={disabled}
@@ -78,175 +100,184 @@ export function AgentFlowEditor({
     );
   }
 
+  function destinationItem(route: AgentRoute, next?: string) {
+    const checked = route.next === next;
+    return (
+      <DropdownMenuItem
+        key={next ?? "orchestrator"}
+        role="menuitemradio"
+        aria-checked={checked}
+        className="wrap-anywhere"
+        disabled={!canSetRouteNext(agents, route.agent, next)}
+        onSelect={() => onSetNext(route.agent, next)}
+      >
+        <Check aria-hidden="true" className={cn(!checked && "invisible")} />
+        {next ? nodes.get(next)?.name : "Return to orchestrator"}
+      </DropdownMenuItem>
+    );
+  }
+
+  function renderStep(key: string, agentNumber?: number) {
+    const info = nodes.get(key);
+    if (!info) return null;
+    const route = agents.get(key);
+    if (!route) return node(key, "validator", info);
+    const available = validators.filter((id) => !route.validators.includes(id));
+    return (
+      <div className="relative">
+        {node(key, "agent", info, agentNumber)}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              className="nodrag absolute top-0 right-2"
+              aria-label={`Workflow options for ${info.name}`}
+              disabled={disabled}
+              size="icon-sm"
+              variant="ghost"
+            >
+              <ChevronDown aria-hidden="true" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-56">
+            <DropdownMenuLabel>
+              {route.validators.length
+                ? "After approval, send to"
+                : "Send result to"}
+            </DropdownMenuLabel>
+            <DropdownMenuGroup aria-label="Next destination">
+              {destinationItem(route)}
+              {routes.map(
+                ({ agent }) => agent !== key && destinationItem(route, agent),
+              )}
+            </DropdownMenuGroup>
+            {validators.length > 0 && <DropdownMenuSeparator />}
+            {route.validators.map((id, index) => (
+              <div key={id}>
+                <DropdownMenuLabel className="max-w-64 wrap-anywhere">
+                  {index + 1}. {nodes.get(id)?.name}
+                </DropdownMenuLabel>
+                {index > 0 && (
+                  <DropdownMenuItem
+                    onSelect={() => onMoveValidator(key, index, -1)}
+                  >
+                    Move earlier
+                  </DropdownMenuItem>
+                )}
+                {index < route.validators.length - 1 && (
+                  <DropdownMenuItem
+                    onSelect={() => onMoveValidator(key, index, 1)}
+                  >
+                    Move later
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem onSelect={() => onUnlinkValidator(key, id)}>
+                  Disconnect
+                </DropdownMenuItem>
+              </div>
+            ))}
+            {route.validators.length > 0 && available.length > 0 && (
+              <DropdownMenuSeparator />
+            )}
+            {available.map((id) => (
+              <DropdownMenuItem
+                key={id}
+                className="max-w-64 wrap-anywhere"
+                onSelect={() => onLinkValidator(key, id)}
+              >
+                Connect {nodes.get(id)?.name}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    );
+  }
+
   return (
     <section
       aria-labelledby={titleId}
       className="space-y-3 border-t border-border pt-3"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <h4 id={titleId} className="text-sm font-medium">
-            Workflow
-          </h4>
-          <p className="mt-0.5 text-sm text-muted-foreground">
-            The orchestrator assigns tasks. Each agent runs its validators in
-            order, then reports back.
-          </p>
-        </div>
-        <Button
-          id={addAgentId}
-          size="sm"
-          variant="outline"
-          disabled={disabled || !onAddAgent}
-          onClick={onAddAgent}
+      <div className="flex flex-wrap items-center gap-2">
+        <h4 id={titleId} className="mr-auto text-sm font-medium">
+          Workflow
+        </h4>
+        {actions.map(({ label, add, id }) => (
+          <Button
+            key={label}
+            id={id}
+            size="sm"
+            variant="outline"
+            disabled={disabled || !add}
+            onClick={add}
+          >
+            <Plus aria-hidden="true" />
+            {label}
+          </Button>
+        ))}
+      </div>
+      <p className="text-sm text-muted-foreground">
+        Drag to connect steps, or use the agent menu. Results move on after all
+        validators approve. A rejection automatically returns to the same agent
+        session.
+      </p>
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <div>
+            <AgentFlowCanvas
+              routes={routes}
+              validators={validators}
+              disabled={disabled}
+              onLink={onLinkValidator}
+              onSetNext={onSetNext}
+              nameOf={(key) => nodes.get(key)?.name ?? key}
+              input={node("", "orchestrator", orchestrator)}
+              output={
+                <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-3 text-sm">
+                  <CornerDownLeft
+                    className="size-4 text-primary"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    <span className="block text-xs text-muted-foreground">
+                      Output
+                    </span>
+                    Return to
+                    <br />
+                    orchestrator
+                  </span>
+                </div>
+              }
+              renderStep={renderStep}
+            />
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent
+          onCloseAutoFocus={(event) => {
+            if (creating.current) event.preventDefault();
+            creating.current = false;
+          }}
         >
-          <Plus aria-hidden="true" />
-          Add agent
-        </Button>
-      </div>
-      <div className="relative flex flex-col items-center rounded-lg border border-border bg-background px-5 py-3">
-        {routes.length > 0 && (
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute top-9 right-2 bottom-6 left-1/2 rounded-r-xl border-y border-r border-primary/60"
-          />
-        )}
-        <div className="relative w-full max-w-64 bg-background">
-          {routes.length > 0 && (
-            <span
-              aria-hidden="true"
-              className="absolute top-[21px] -right-2 size-1.5 rotate-45 border-b border-l border-primary"
-            />
-          )}
-          {node("", "orchestrator", orchestrator)}
-        </div>
-        {routes.length === 0 ? (
-          <p className="mt-2 text-center text-xs text-muted-foreground">
-            The orchestrator works on its own until you add an agent.
-          </p>
-        ) : (
-          <>
-            <div
-              aria-hidden="true"
-              className="h-4 border-l border-muted-foreground/50"
-            />
-            <ul
-              aria-label="Agent routes"
-              className={cn(
-                "grid w-full grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] gap-y-3",
-                routes.length === 1 ? "max-w-64" : "max-w-5xl",
-              )}
+          {actions.map(({ label, add }) => (
+            <ContextMenuItem
+              key={label}
+              disabled={disabled || !add}
+              onSelect={() => {
+                creating.current = true;
+                add?.();
+              }}
             >
-              {routes.map(({ agent, validators }) => {
-                const info = nodes.get(agent);
-                if (!info) return null;
-                return (
-                  <li
-                    key={agent}
-                    aria-label={`Route for ${info.name}`}
-                    className="flex min-w-0 flex-col items-center border-t border-muted-foreground/50 px-2"
-                  >
-                    <div
-                      aria-hidden="true"
-                      className="h-3 border-l border-muted-foreground/50"
-                    />
-                    <div className="flex w-full max-w-64 flex-1 flex-col items-center">
-                      <div className="w-full">{node(agent, "agent", info)}</div>
-                      {validators.map((key, index) => {
-                        const validator = nodes.get(key);
-                        if (!validator) return null;
-                        return (
-                          <div key={key} className="w-full">
-                            <ArrowDown
-                              aria-hidden="true"
-                              className="mx-auto my-0.5 size-3.5 text-muted-foreground"
-                            />
-                            <div className="flex items-center gap-1">
-                              {node(key, "validator", validator)}
-                              {(validators.length > 1 || shared.has(key)) && (
-                                <DropdownMenu>
-                                  <DropdownMenuTrigger asChild>
-                                    <Button
-                                      aria-label={`Order or unlink ${validator.name} for ${info.name}`}
-                                      variant="ghost"
-                                      size="icon-sm"
-                                      disabled={disabled}
-                                    >
-                                      <ChevronDown aria-hidden="true" />
-                                    </Button>
-                                  </DropdownMenuTrigger>
-                                  <DropdownMenuContent>
-                                    <DropdownMenuItem
-                                      disabled={index === 0}
-                                      onSelect={() =>
-                                        onMoveValidator(agent, index, -1)
-                                      }
-                                    >
-                                      Move earlier
-                                    </DropdownMenuItem>
-                                    <DropdownMenuItem
-                                      disabled={index === validators.length - 1}
-                                      onSelect={() =>
-                                        onMoveValidator(agent, index, 1)
-                                      }
-                                    >
-                                      Move later
-                                    </DropdownMenuItem>
-                                    {shared.has(key) && (
-                                      <DropdownMenuItem
-                                        onSelect={() =>
-                                          onUnlinkValidator(agent, key)
-                                        }
-                                      >
-                                        Remove from this route
-                                      </DropdownMenuItem>
-                                    )}
-                                  </DropdownMenuContent>
-                                </DropdownMenu>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                      <AddValidator
-                        agent={info.name}
-                        choices={validatorKeys.flatMap((key) => {
-                          const existing = nodes.get(key);
-                          return existing && !validators.includes(key)
-                            ? [{ key, name: existing.name }]
-                            : [];
-                        })}
-                        disabled={disabled}
-                        onCreate={
-                          onAddValidator
-                            ? () => onAddValidator(agent)
-                            : undefined
-                        }
-                        onLink={(key) => onLinkValidator(agent, key)}
-                      />
-                      <div
-                        aria-hidden="true"
-                        className="min-h-3 flex-1 border-l border-primary/60"
-                      />
-                    </div>
-                    <div
-                      aria-hidden="true"
-                      className="-mx-2 self-stretch border-t border-primary/60"
-                    />
-                  </li>
-                );
-              })}
-            </ul>
-            <div
-              aria-hidden="true"
-              className="h-2 border-l border-primary/60"
-            />
-            <p className="relative bg-background px-2 text-xs leading-6 text-primary">
-              Return to orchestrator
-            </p>
-          </>
-        )}
-      </div>
+              <Plus aria-hidden="true" />
+              {label}
+            </ContextMenuItem>
+          ))}
+        </ContextMenuContent>
+      </ContextMenu>
+      {routes.length === 0 && (
+        <p className="text-xs text-muted-foreground">
+          The orchestrator works on its own until you add an agent.
+        </p>
+      )}
     </section>
   );
 }
@@ -254,7 +285,8 @@ export function AgentFlowEditor({
 function FlowNode({
   role,
   info,
-  shared,
+  agentNumber,
+  connections,
   selected,
   editPanel,
   disabled,
@@ -262,7 +294,8 @@ function FlowNode({
 }: {
   role: Role;
   info: FlowNodeInfo;
-  shared: boolean;
+  agentNumber: number | undefined;
+  connections: number;
   selected: boolean;
   editPanel: string;
   disabled: boolean;
@@ -277,14 +310,19 @@ function FlowNode({
           ? "Edit orchestrator"
           : `Edit ${role} ${info.name}`
       }
+      aria-description={
+        agentNumber === undefined ? undefined : `Agent number ${agentNumber}`
+      }
       aria-pressed={selected}
       aria-controls={editPanel}
       variant="outline"
       disabled={disabled}
       onClick={onSelect}
       className={cn(
-        "h-auto min-h-9 w-full min-w-0 shrink justify-start gap-2 whitespace-normal px-2.5 py-1.5 text-left",
-        selected && "border-primary/60 bg-primary/10",
+        "h-auto min-h-20 w-55 justify-start gap-2 bg-card px-3 py-2 text-left dark:bg-card",
+        role === "orchestrator" && "w-46",
+        role === "agent" && "pr-11",
+        selected && "border-primary bg-primary/10 dark:bg-primary/10",
       )}
     >
       <Icon
@@ -294,14 +332,34 @@ function FlowNode({
         }
       />
       <span className="min-w-0">
-        <span className="block wrap-anywhere">{info.name}</span>
-        <span className="block wrap-anywhere text-xs font-normal text-muted-foreground">
-          {role === "validator" &&
-            (shared ? "Shared validator · " : "Validator · ")}
+        <span className="block text-xs font-normal text-primary">
+          {role === "orchestrator"
+            ? "Input"
+            : role === "agent"
+              ? `Agent #${agentNumber}`
+              : connections === 0
+                ? "Validator · Not connected"
+                : connections > 1
+                  ? "Shared validator"
+                  : "Validator"}
+        </span>
+        <span
+          className="line-clamp-2 whitespace-normal wrap-anywhere"
+          title={info.name}
+        >
+          {info.name}
+        </span>
+        <span
+          className="line-clamp-2 whitespace-normal wrap-anywhere text-xs font-normal text-muted-foreground"
+          title={info.model}
+        >
           {info.model}
         </span>
         {info.note && (
-          <span className="block wrap-anywhere text-xs font-normal text-muted-foreground">
+          <span
+            className="block truncate text-xs font-normal text-muted-foreground"
+            title={info.note}
+          >
             {info.note}
           </span>
         )}
@@ -312,64 +370,5 @@ function FlowNode({
         )}
       </span>
     </Button>
-  );
-}
-
-function AddValidator({
-  agent,
-  choices,
-  disabled,
-  onCreate,
-  onLink,
-}: {
-  agent: string;
-  choices: { key: string; name: string }[];
-  disabled: boolean;
-  onCreate: (() => void) | undefined;
-  onLink: (key: string) => void;
-}) {
-  const creating = useRef(false);
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          className="my-1 justify-start self-start"
-          aria-label={`Add validator for ${agent}`}
-          variant="ghost"
-          size="sm"
-          disabled={disabled}
-        >
-          <Plus aria-hidden="true" />
-          Add validator
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent
-        onCloseAutoFocus={(event) => {
-          if (!creating.current) return;
-          event.preventDefault();
-          creating.current = false;
-        }}
-      >
-        <DropdownMenuItem
-          disabled={!onCreate}
-          onSelect={() => {
-            creating.current = true;
-            onCreate?.();
-          }}
-        >
-          Create validator
-        </DropdownMenuItem>
-        {choices.length > 0 && <DropdownMenuSeparator />}
-        {choices.map(({ key, name }) => (
-          <DropdownMenuItem
-            key={key}
-            className="max-w-64 wrap-anywhere"
-            onSelect={() => onLink(key)}
-          >
-            Use {name}
-          </DropdownMenuItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
   );
 }

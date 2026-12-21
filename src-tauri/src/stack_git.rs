@@ -336,6 +336,13 @@ fn rollback(member: &Member<'_>, git_dir: &[u8], reference: &str) -> Result<(), 
 }
 
 fn require_clean(target: &dyn GitTarget, destination: &str) -> Result<(), String> {
+    if is_dirty(target, destination)? {
+        return Err("Worktree has tracked, untracked, or ignored changes; left untouched".into());
+    }
+    Ok(())
+}
+
+fn is_dirty(target: &dyn GitTarget, destination: &str) -> Result<bool, String> {
     // Sparse or assume-unchanged entries can hide edits from Git status.
     let index = git(target, destination, &["ls-files", "-v", "-z"])?;
     if index
@@ -359,10 +366,7 @@ fn require_clean(target: &dyn GitTarget, destination: &str) -> Result<(), String
             "--ignore-submodules=none",
         ],
     )?;
-    if !status.is_empty() {
-        return Err("Worktree has tracked, untracked, or ignored changes; left untouched".into());
-    }
-    Ok(())
+    Ok(!status.is_empty())
 }
 
 fn remove_ref(member: &Member<'_>, reference: &str) -> Result<(), String> {

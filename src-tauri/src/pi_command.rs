@@ -78,6 +78,19 @@ pub(crate) fn write_coding_tools(scratch: &Path) -> Result<(), String> {
 
 fn write_web_tools(scratch: &Path) -> Result<(), String> {
     std::fs::write(scratch.join("web-tools.js"), include_str!("web-tools.js"))
+        .and_then(|()| std::fs::write(scratch.join("screenshot.js"), include_str!("screenshot.js")))
+        .and_then(|()| {
+            std::fs::write(
+                scratch.join("computer-use.js"),
+                include_str!("computer-use.js"),
+            )
+        })
+        .and_then(|()| {
+            std::fs::write(
+                scratch.join("agent-desktop.js"),
+                include_str!("agent-desktop.js"),
+            )
+        })
         .and_then(|()| {
             std::fs::write(
                 scratch.join("web-html.js"),
@@ -359,6 +372,14 @@ pub fn build(
         cmd.current_dir(cwd)
             .args(["--tools", "+bash,+grep,+read,+write"])
             .env("ARMETIQ_DEFERRED_TOOLS", "");
+    }
+    cmd.env_remove("ARMETIQ_AGENT_DESKTOP_BIN");
+    if workspace_session.is_some() && stack_manifest.is_none() {
+        let resources = app.path().resource_dir().map_err(|err| err.to_string())?;
+        cmd.env(
+            "ARMETIQ_AGENT_DESKTOP_BIN",
+            resources.join("agent-desktop.exe"),
+        );
     }
     if one_off || workspace_session.is_some() {
         cmd.arg("-e").arg(scratch.join("web-tools.js")).env(

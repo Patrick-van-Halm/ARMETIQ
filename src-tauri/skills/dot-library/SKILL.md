@@ -1,25 +1,14 @@
 ---
 name: dot-library
-description: Library research - find what already exists before building. Use to look for existing products, libraries, prior art, documentation, design patterns, community answers, or competitors.
+description: What already solves this? Investigate prior art, external repositories, upstream fixes, documented capabilities and limitations before choosing an approach. Skip local lookups.
 ---
 
-# Library research
+# Find what can be reused
 
-Stand on the shoulders of giants: learn what is already done, and which guidelines and theories exist, so you build on proven work. Library builds expertise and overview; pair it with Field or Lab for fit (see `dot-research-plan`).
+1. Name the capability and non-negotiable constraints, such as platform, version, licence or latency. Check what the project already provides.
+2. Inspect relevant implementations, release notes or official documentation. For a repository, trace a promising feature to its source rather than relying on its README. Use community reports to locate limitations, then verify them against the applicable version.
+3. Compare reuse, adaptation and building locally. Identify the integration work and any unsupported assumptions.
 
-| Method | Use when | How |
-|---|---|---|
-| Expert interview | Entering an unfamiliar area | Ask whoever knows it first: another agent, the user, or a maintainer's docs. Ask for direction, key sources, and pitfalls, then dig where gaps remain. |
-| Available product analysis | Before building anything sizeable | Search package registries, the codebase, and the web for something that already does it fully or partly. |
-| Community research | Someone has likely hit this before | Read issue trackers, discussions, and Q&A threads; note the accepted fix and how widely it is confirmed. |
-| Literature study | You need general guidance or best practice | Read official documentation, specifications, and reputable articles; prefer primary sources. |
-| Best good and bad practices | Choosing how to do something | Collect what worked and what failed elsewhere, with the reason for each. |
-| Design pattern research | Structuring code or architecture | Find established patterns for the problem and the conditions each suits. |
-| Competitive analysis | Positioning a product or feature | Compare similar products on features and gaps; name the niche left open. |
-| SWOT analysis | Supporting a decision | List strengths, weaknesses, opportunities, and threats of each option, grounded in found sources. |
+Cite the path or URL behind each material claim. Distinguish documented support from measured behaviour. Use `dot-lab` if the choice depends on actual performance or compatibility.
 
-Done when each claim you rely on has a source you read (path, URL, or agent), and you can say what already exists and what is left to build.
-
-Report per method: what you searched, the sources, and what they show. Mark claims you could not confirm in a second source.
-
-Based on ictresearchmethods.nl (HBO-i, CC0).
+Based on the DOT framework at ictresearchmethods.nl (HBO-i, CC0).

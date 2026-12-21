@@ -178,13 +178,20 @@ fn check_checkout(runner: &Runner<'_>, path: &str) -> Result<(), String> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Connections,
+    Dependencies,
+    Full,
+}
+
 fn scan_repo(
     label: String,
     target: Target,
     path: String,
     trust: &Path,
     stack: bool,
-    metadata_only: bool,
+    mode: ScanMode,
 ) -> RepoScan {
     let runner = Runner {
         target: &target,
@@ -202,7 +209,9 @@ fn scan_repo(
         truncated: false,
         error: None,
     };
-    if metadata_only && let Err(error) = check_checkout(&runner, &scan.path) {
+    if mode != ScanMode::Full
+        && let Err(error) = check_checkout(&runner, &scan.path)
+    {
         scan.error = Some(error);
         return scan;
     }
@@ -217,8 +226,8 @@ fn scan_repo(
         }
     }
     (scan.metadata, scan.external_packages) =
-        relationships::Metadata::read(&runner, &scan.path, &scan.files, stack);
-    if metadata_only {
+        relationships::Metadata::read(&runner, &scan.path, &scan.files, stack, mode);
+    if mode != ScanMode::Full {
         return scan;
     }
     if let Err(error) = scan_imports(&runner, &mut scan) {
@@ -272,20 +281,20 @@ pub(crate) async fn scan_code_graph(
 ) -> Result<Vec<RepoScan>, String> {
     let workspace = host.lock()?.workspace()?.clone();
     let trust = app_data(&app)?.join("ssh");
-    run_blocking(move || scan_repos(api_map::repos(&workspace)?, &trust, false)).await
+    run_blocking(move || scan_repos(api_map::repos(&workspace)?, &trust, ScanMode::Full)).await
 }
 
 fn scan_repos(
     repos: Vec<api_map::Repo>,
     trust: &Path,
-    metadata_only: bool,
+    mode: ScanMode,
 ) -> Result<Vec<RepoScan>, String> {
     let stack = repos.len() > 1;
     std::thread::scope(|scope| {
         let jobs: Vec<_> = repos
             .into_iter()
             .map(|(label, target, path)| {
-                scope.spawn(move || scan_repo(label, target, path, trust, stack, metadata_only))
+                scope.spawn(move || scan_repo(label, target, path, trust, stack, mode))
             })
             .collect();
         let mut scans = jobs
@@ -382,7 +391,7 @@ mod tests {
                 root.to_string_lossy().into_owned(),
                 temp.path(),
                 true,
-                false,
+                ScanMode::Full,
             )
         });
         relationships::connect(&mut scans);

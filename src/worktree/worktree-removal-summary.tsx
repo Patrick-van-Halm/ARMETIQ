@@ -36,7 +36,7 @@ export function WorktreeRemovalSummary({
             {removal.action === "cleanup"
               ? "The folder is already gone. This removes it from Git and the sidebar."
               : stack
-                ? "Deletes the group’s worktree folders. All must be clean; force delete is unavailable."
+                ? "Deletes the group’s worktree folders. You’ll be asked before discarding local changes."
                 : "Deletes the worktree folder from disk."}
           </li>
           {removal.branch && (

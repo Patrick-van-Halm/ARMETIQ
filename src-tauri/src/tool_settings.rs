@@ -38,7 +38,6 @@ struct Skill {
     path: PathBuf,
     name: String,
     added: bool,
-    builtin: bool,
     enabled: bool,
 }
 
@@ -144,10 +143,9 @@ fn collect(
     }
 }
 
-fn inventory(home: &Path, data: &Path, prefs: &Preferences) -> BTreeSet<PathBuf> {
+fn inventory(home: &Path, prefs: &Preferences) -> BTreeSet<PathBuf> {
     let mut files = prefs.added.clone();
     for (root, pi_dir) in [
-        (crate::builtin_skills::dir(data), false),
         (agent_dir(home).join("skills"), true),
         (home.join(".agents").join("skills"), false),
     ] {
@@ -203,15 +201,11 @@ pub fn apply_skills(
     scratch: &Path,
 ) -> Result<(), String> {
     let data = crate::app_data(app)?;
-    crate::builtin_skills::install(&data)?;
     let prefs = preferences(&data)?;
     let home = home(app)?;
-    // Pi does not discover ARMETIQ's own skills, so they are always passed by path.
-    let builtin = crate::builtin_skills::dir(&data);
-    let explicit_path = |path: &Path| prefs.added.contains(path) || path.starts_with(&builtin);
     if let Some(manifest) = stack_manifest {
         let repos = crate::stack::worker_skill_repos(main, manifest)?;
-        let files = inventory(&home, &data, &prefs);
+        let files = inventory(&home, &prefs);
         let trust = data.join("ssh");
         #[derive(Serialize)]
         struct StackSkill {
@@ -271,17 +265,17 @@ pub fn apply_skills(
     } else {
         let scope = local_scope(main);
         let overrides = prefs.overrides.get(&scope);
-        let files = inventory(&home, &data, &prefs);
+        let files = inventory(&home, &prefs);
         // Pi's CLI can opt out of discovery, but cannot exclude individual discovered paths.
         let filtered = files
             .iter()
-            .any(|path| !explicit_path(path) && !enabled(&prefs, &scope, None, path));
+            .any(|path| !prefs.added.contains(path) && !enabled(&prefs, &scope, None, path));
         if filtered {
             command.arg("--no-skills");
         }
         for path in files {
             let explicit = overrides.and_then(|entries| entries.get(&path)) == Some(&true);
-            if (filtered || explicit || explicit_path(&path))
+            if (filtered || explicit || prefs.added.contains(&path))
                 && enabled(&prefs, &scope, None, &path)
                 && path.is_file()
             {
@@ -322,15 +316,12 @@ fn scopes(data: &Path, host: &crate::Host) -> Result<Vec<Scope>, String> {
 #[tauri::command]
 pub fn skill_settings(app: AppHandle, host: State<'_, crate::Host>) -> Result<Skills, String> {
     let data = crate::app_data(&app)?;
-    crate::builtin_skills::install(&data)?;
     let prefs = preferences(&data)?;
-    let builtin = crate::builtin_skills::dir(&data);
-    let mut skills: Vec<_> = inventory(&home(&app)?, &data, &prefs)
+    let mut skills: Vec<_> = inventory(&home(&app)?, &prefs)
         .into_iter()
         .map(|path| Skill {
             name: name(&path),
             added: prefs.added.contains(&path),
-            builtin: path.starts_with(&builtin),
             enabled: prefs.global.get(&path).copied().unwrap_or(true),
             path,
         })
@@ -395,7 +386,7 @@ pub fn edit_skill_settings(
             }
             let canonical =
                 fs::canonicalize(&path).map_err(|e| format!("Could not open skill file: {e}"))?;
-            if !inventory(&home(&app)?, &data, &prefs)
+            if !inventory(&home(&app)?, &prefs)
                 .iter()
                 .any(|existing| fs::canonicalize(existing).is_ok_and(|p| p == canonical))
             {
@@ -416,7 +407,7 @@ pub fn edit_skill_settings(
             scope,
             enabled,
         } => {
-            if !inventory(&home(&app)?, &data, &prefs).contains(&path) {
+            if !inventory(&home(&app)?, &prefs).contains(&path) {
                 return Err(
                     "This skill is no longer available. Reopen Settings and try again.".into(),
                 );

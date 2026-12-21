@@ -7,7 +7,6 @@ export type Skills = {
     path: string;
     name: string;
     added: boolean;
-    builtin: boolean;
     enabled: boolean;
   }[];
   scopes: {

@@ -9,8 +9,11 @@ export const outputStyle = [
   "When blocked, name the dependency, what can still proceed, and what resumes the work. Report failures, skipped checks and uncertainty.",
 ].join("\n");
 
+export const followUpGuidance = `At completion, always consider useful optional next actions. Instead of asking "want me to…?", append one line per choice (up to three) at the end of your reply: <!-- follow-up: Run the integration tests -->. Use a short, specific standalone user request in the user's language (plain text, max 160 characters). Omit when nothing useful remains or an exact format is required. Offer newly discovered optional work the same way at the end of a progress update before tools; keep working. Selection sends that text or queues it while busy. Never assume approval.`;
+
 const checkpointPrefix = "Plan checkpoint:";
 export const sessionOutputStyle = `${outputStyle}
+${followUpGuidance} Use ask for blocking decisions.
 For long tasks, update one line at phase changes: "${checkpointPrefix} goal; done; next; blockers; checks". Write "${checkpointPrefix} closed" when done or superseded. Newer instructions override notes. Continue approved work.
 Verify the requested outcome. Exercise runtime flows and relevant failures, not just static checks. Compare visual changes with matching before/after views (read with more). Fix and recheck failures in scope.`;
 

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Type } from "typebox";
-import { flowInstructions, resolveFlowRoutes, reviewWork, runAgentRoute, steerWorker } from "./agent-flow.js";
+import { flowInstructions, handoffTask, resolveFlowRoutes, reviewWork, runAgentRoute, steerWorker, workflowPath } from "./agent-flow.js";
 import { observeQuotaAttempt, runQuotaPolicy } from "./flow-quota.js";
 import { reportDelivery } from "./background-reports.js";
 import { initializeWorker, PiWorker } from "./pi-rpc-worker.js";
@@ -25,7 +25,11 @@ async function routing() {
   const helper = profile?.orchestrator?.subagent;
   if (profile?.flow) {
     const flowRoutes = resolveFlowRoutes(profile.flow, cases);
-    return { cases: cases.filter(({ name }) => flowRoutes.has(name)), fallback: helper, helper, flowRoutes };
+    const agents = new Map(cases.filter(({ name }) => flowRoutes.has(name)).map((entry) => [entry.name, entry]));
+    const successors = new Map((profile.flow.routes ?? []).filter((route) => route?.next).map(({ agent, next }) => [agent, next]));
+    const downstream = new Set(successors.values());
+    const entries = [...agents.values()].filter(({ name }) => !downstream.has(name));
+    return { cases: entries, fallback: helper, helper, flowRoutes, successors, agents };
   }
   return { cases, fallback: helper ?? fallback, helper };
 }
@@ -94,7 +98,9 @@ export default async function (pi) {
     if (enabled && !active.includes("subagent")) pi.setActiveTools([...active, "subagent"]);
     else if (!enabled && active.includes("subagent")) pi.setActiveTools(active.filter((tool) => tool !== "subagent"));
     event.systemPromptOptions.sections ??= {};
-    if (enabled) event.systemPromptOptions.sections.armetiq_review = `${reviewWork} ${steerWorker}`;
+    if (enabled) event.systemPromptOptions.sections.armetiq_review = flowRoutes
+      ? `Configured routes handle their own validation and corrections. For optional helpers outside a route: ${reviewWork} ${steerWorker}`
+      : `${reviewWork} ${steerWorker}`;
     else delete event.systemPromptOptions.sections.armetiq_review;
     if (!cases.length) {
       delete event.systemPromptOptions.sections.armetiq_agent_cases;
@@ -108,7 +114,7 @@ export default async function (pi) {
         const dependencies = flowRoutes && Array.isArray(dependsOn) ? dependsOn.filter((dependency) => flowRoutes.has(dependency)) : [];
         return `- ${JSON.stringify(name)}: ${JSON.stringify(description)}${dependencies.length ? ` Evidence hint: if you need findings from ${JSON.stringify(dependencies)}, request or reuse them and pass the relevant evidence in this assignment. This does not start those cases automatically.` : ""}`;
       }),
-      ...(flowRoutes ? [flowInstructions(flowRoutes)] : []),
+      ...(flowRoutes ? [flowInstructions(flowRoutes, current.successors)] : []),
     ].join("\n");
   });
   const subagents = new Map();
@@ -330,61 +336,113 @@ export default async function (pi) {
     }
   };
 
-  const startValidator = async (entry, task, ctx, flow, owner, execution) => {
-    const id = allocateId();
-    const attemptId = randomUUID();
-    const queuedAt = Date.now();
-    let sub;
-    try {
+  const unavailable = (entry, flow) => {
+    const text = `The configured model for ${entry.name} is no longer available.`;
+    return { status: "failed", content: text, details: {
+      attemptId: randomUUID(), subagent: { id: allocateId(), name: entry.name, model: entry.id, caseName: entry.name, transcript: [], flow },
+      report: { status: "failed", text, durationMs: 0 },
+    } };
+  };
+
+  const executeWorkflow = async (sub, assignment, execution) => {
+    const { ctx, task } = assignment;
+    const { agents, successors, flowRoutes } = current;
+    const { interrupted, workers, reports, reviewers } = execution;
+    const runId = randomUUID();
+    const turn = (worker, prompt) => runRoutedCase(worker, {
+      task: prompt, ctx, initial: !worker.started, attemptId: randomUUID(), queuedAt: Date.now(),
+    }, execution);
+    const createStage = (entry, flow, validator) => {
       const model = ctx.modelRegistry.getAvailable().find((item) => item.provider === entry.provider && item.id === entry.id);
-      if (!model) throw new Error("The configured validator model is no longer available.");
-      sub = createWorker({ id, model, efforts: [entry.effort], task, name: entry.name, caseName: entry.name, strictTarget: true, flow, validator: true }, owner.args, entry);
-      return await runRoutedCase(sub, { task, ctx, initial: true, attemptId, queuedAt }, execution);
-    } catch (error) {
-      const text = problem(error);
-      return { status: "failed", content: `${entry.name}: ${text}`, details: {
-        attemptId, subagent: { id, name: entry.name, model: sub?.model.name ?? entry.id, caseName: entry.name, transcript: [], flow },
-        report: { status: "failed", text, durationMs: Date.now() - queuedAt },
-      } };
-    } finally {
-      if (sub) forgetWorker(sub);
+      if (!model) return undefined;
+      return createWorker({ id: allocateId(), model, efforts: [entry.effort], name: entry.name, caseName: entry.name,
+        strictTarget: true, flow, validator, execution, validators: flowRoutes.get(entry.name) }, sub.args, entry);
+    };
+    const startValidator = (entry, prompt, flow) => {
+      let reviewer = reviewers.get(entry.name);
+      if (!reviewer) {
+        reviewer = createStage(entry, flow, true);
+        if (!reviewer) return unavailable(entry, flow);
+        reviewers.set(entry.name, reviewer);
+      }
+      return turn(reviewer, prompt);
+    };
+    const { path, stages } = workflowPath(sub.caseName, agents, successors, flowRoutes);
+    let prompt = task;
+    for (const name of path) {
+      if (interrupted()) break;
+      const entry = agents.get(name);
+      const flow = { runId, agent: name, stage: reports.length + 1, stages, name, provider: entry.provider };
+      const worker = reports.length ? createStage(entry, flow, false) : sub;
+      if (!worker) {
+        const failure = unavailable(entry, { ...flow, handoff: "interrupted" });
+        reports.push(failure);
+        break;
+      }
+      if (worker !== sub) workers.push(worker);
+      worker.flow = { ...flow, provider: worker.model.provider };
+      const first = worker === sub ? await runRoutedCase(sub, assignment, execution) : await turn(worker, prompt);
+      const next = successors.get(name);
+      const result = await runAgentRoute({
+        task: prompt, workerReport: first, interrupted, validators: flowRoutes.get(name), startValidator, next,
+        reviseWorker: (feedback) => turn(worker, feedback),
+      });
+      reports.push(...result);
+      releaseReviewers(reviewers);
+      worker.task = prompt;
+      if (result.at(-1).details.subagent.flow.handoff) break;
+      prompt = handoffTask(task, agents.get(next), result[0]);
+    }
+  };
+
+  const releaseReviewers = (reviewers) => {
+    for (const reviewer of reviewers.values()) forgetWorker(reviewer);
+    reviewers.clear();
+  };
+
+  const finishWorkflow = (execution) => {
+    const { workers, reports, interrupted, reviewers } = execution;
+    releaseReviewers(reviewers);
+    const stopped = interrupted();
+    for (const data of reports) {
+      if (stopped) data.status = data.details.report.status = data.details.subagent.status = "stopped";
+    }
+    // Buffer the batch while this execution is active. Only the terminal report should wake the orchestrator.
+    const last = reports.at(-1);
+    for (const data of reports.slice(0, -1)) deliver(data);
+    activeRoutes.delete(execution);
+    if (last) deliver(last);
+    for (const worker of workers) {
+      worker.execution = undefined;
+      const result = reports.find(({ details }) => details.subagent.id === worker.id);
+      if (!stopped && result?.status === "finished") checkpointWorker(pi, worker, result.details.report.text);
+      if (stopped || !worker.worker || worker.worker.error) forgetWorker(worker);
+      else runNext(worker);
     }
   };
 
   const launchAssignment = (sub, assignment) => {
     if (!sub.validators) return launch(sub, assignment);
-    const { ctx, task } = assignment;
-    const execution = { controller: new AbortController() };
+    const execution = {
+      controller: new AbortController(), workers: [sub], reviewers: new Map(), reports: [],
+      interrupted: () => closed || execution.controller.signal.aborted || execution.phase?.controller.signal.aborted,
+    };
     sub.execution = execution;
     activeRoutes.add(execution);
-    sub.flow = { runId: randomUUID(), agent: sub.caseName, stage: 1, stages: sub.validators.length + 1, name: sub.caseName, provider: sub.model.provider };
-    const interrupted = () => closed || execution.controller.signal.aborted || execution.phase?.controller.signal.aborted;
-    const run = async () => {
-      const workerReport = await runRoutedCase(sub, assignment, execution);
-      const reports = await runAgentRoute({ task, workerReport, interrupted, validators: sub.validators,
-        startValidator: (entry, validation, flow) => startValidator(entry, validation, ctx, flow, sub, execution),
-      });
-      const stopped = interrupted();
-      for (const data of reports.slice(0, -1)) deliver(stopped ? { ...data, status: "stopped" } : data);
-      activeRoutes.delete(execution);
-      sub.execution = undefined;
-      const last = reports.at(-1);
-      if (!stopped && workerReport.status === "finished") {
-        checkpointWorker(pi, sub, last === workerReport ? workerReport.details.report.text
-          : `${workerReport.details.report.text}\nValidation: ${last.details.report.text}`);
-      }
-      deliver(stopped ? { ...last, status: "stopped" } : last);
-      if (stopped || !sub.worker || sub.worker.error) forgetWorker(sub);
-      else runNext(sub);
-    };
-    execution.done = run().catch((error) => {
-      activeRoutes.delete(execution);
-      sub.execution = undefined;
-      sub.flow = { ...sub.flow, handoff: "interrupted" };
+    execution.done = executeWorkflow(sub, assignment, execution).catch((error) => {
       const text = problem(error);
-      report(sub, "failed", `${workerLabel(sub)}: ${text}`, text);
-      forgetWorker(sub);
-    });
+      const last = execution.reports.at(-1);
+      if (last) {
+        last.status = last.details.report.status = last.details.subagent.status = "failed";
+        last.details.subagent.flow.handoff = "interrupted";
+        last.content += "\nWorkflow interrupted: " + text;
+        last.details.report.text += "\nWorkflow interrupted: " + text;
+      } else {
+        sub.assignment ??= { callId: assignment.callId, attemptId: assignment.attemptId, queuedAt: assignment.queuedAt };
+        sub.flow = { ...sub.flow, handoff: "interrupted" };
+        report(sub, "failed", `${workerLabel(sub)}: ${text}`, text);
+      }
+    }).finally(() => finishWorkflow(execution));
   };
 
   pi.on("input", (event) => {

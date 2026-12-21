@@ -1,4 +1,4 @@
-import { constants, existsSync, realpathSync } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { launcherProfiles } from "./lsp-launchers.js";
 import { projectRoot } from "./lsp-roots.js";
@@ -352,9 +352,19 @@ export function documentLanguage(language, file) {
 }
 
 export function installedServers(cwd, path = process.env.PATH ?? "", env = process.env) {
-  const { directories, executable, outsideWorkspace } = programFinder(cwd, [path, ...managedDirectories(env)].join(delimiter));
-  const findProgram = (profile) => [profile.command, ...(profile.altCommands ?? [])].map(executable).find(Boolean) ??
-    (profile.altCommands ?? []).flatMap((name) => dotnetToolEntries(name, env)).find((file) => outsideWorkspace(file, constants.X_OK));
+  const { directories, has, executable: lookupExecutable, outsideWorkspace } = programFinder(cwd, [path, ...managedDirectories(env)].join(delimiter), { bulk: true });
+  const executables = new Map();
+  const executable = (name) => {
+    if (!executables.has(name)) executables.set(name, lookupExecutable(name));
+    return executables.get(name);
+  };
+  const findProgram = ({ command, altCommands = [] }) => {
+    for (const name of [command, ...altCommands]) {
+      const file = executable(name);
+      if (file) return file;
+    }
+    return altCommands.flatMap((name) => dotnetToolEntries(name, env)).find((file) => outsideWorkspace(file, constants.X_OK));
+  };
   const servers = {};
   for (const [language, profile] of Object.entries(serverProfiles)) {
     if (profile.wslEntry) {
@@ -398,7 +408,7 @@ export function installedServers(cwd, path = process.env.PATH ?? "", env = proce
     }
     if (!windows || !npmEntry) continue;
     // npm's .cmd shims require a shell; use the known JS entry point instead.
-    const script = directories.filter((dir) => existsSync(join(dir, `${command}.cmd`)))
+    const script = directories.filter((dir) => has(dir, `${command}.cmd`))
       .flatMap((dir) => [join(dir, "node_modules", npmEntry), join(dirname(dir), npmEntry)])
       .find((file) => outsideWorkspace(file, constants.R_OK));
     const node = script && executable("node");

@@ -18,7 +18,7 @@ import { LspNavigator } from "./lsp-navigation.js";
 import { offerLanguageServerSetup } from "./lsp-install.js";
 import { installedServers } from "./lsp-servers.js";
 import { MutationChecker, noteEdits } from "./mutation-check.js";
-import { restorePlanCheckpoint, sessionOutputStyle } from "./output-style.js";
+import { followUpGuidance, restorePlanCheckpoint, sessionOutputStyle } from "./output-style.js";
 import { isRipgrepReadError, ripgrepOptions, searchWithRipgrep, workspacePath } from "./ripgrep-options.js";
 import { clipScriptOutput, plainCodemodeResult } from "./codemode-output.js";
 import { enclosingBlocks } from "./enclosing-blocks.js";
@@ -155,13 +155,13 @@ export function registerDiscoveryTools(pi, cwd) {
         const root = ctx?.cwd ?? cwd;
         const log = tool.name === "grep" && checkoutLogPath(args.path);
         if (log) {
-          const result = await searchWithRipgrep({ ...args, path: basename(log) }, dirname(log), signal);
+          const result = await searchWithRipgrep({ ...args, path: basename(log) }, dirname(log), signal, { workspace: root });
           const text = textOf(result.content).replaceAll(log, args.path).replaceAll(basename(log), args.path);
           return { ...result, ...replace(redactTranscriptText(text)) };
         }
         const exclusions = tool.name === "ls" ? [] : excludedWorkspaceGlobs(resolve(root, args.path.replace(/^@/, "")));
         if (tool.name === "grep" && args.options?.length) {
-          const result = await searchWithRipgrep(args, root, signal, exclusions);
+          const result = await searchWithRipgrep(args, root, signal, { exclusions });
           return enclosing && !result.isError
             ? { ...result, ...replace(`${textOf(result.content)}\n[Enclosing blocks are not available with ripgrep options.]`) }
             : result;
@@ -169,11 +169,11 @@ export function registerDiscoveryTools(pi, cwd) {
         let result;
         try {
           const request = enclosing ? { ...args, context: 0 } : args;
-          result = exclusions.length ? await searchWithRipgrep(request, root, signal, exclusions, tool.name === "find")
+          result = exclusions.length ? await searchWithRipgrep(request, root, signal, { exclusions, find: tool.name === "find" })
             : await tool.execute(id, request, signal, onUpdate, ctx);
         } catch (error) {
           if (tool.name !== "grep" || signal?.aborted || !isRipgrepReadError(error.message)) throw error;
-          const partial = await searchWithRipgrep(args, ctx?.cwd ?? cwd, signal);
+          const partial = await searchWithRipgrep(args, root, signal);
           if (partial.isError) throw error;
           return enclosing ? replace(`${textOf(partial.content)}\n[Enclosing blocks unavailable for partial results.]`) : partial;
         }
@@ -239,8 +239,10 @@ export default function (pi) {
   // A prompt section keeps the cached prefix, unlike replacing the whole system prompt.
   pi.on("before_agent_start", (event) => {
     event.systemPromptOptions.sections ??= {};
-    // Workers report to the orchestrator, which applies the user-facing reply format.
-    if (process.env.ARMETIQ_SUBAGENT_ROLE !== "worker") event.systemPromptOptions.sections.response_style = sessionOutputStyle;
+    // Workers share the suggestion format, not the orchestrator's full reply style.
+    event.systemPromptOptions.sections.response_style = process.env.ARMETIQ_SUBAGENT_ROLE === "worker"
+      ? `${followUpGuidance}\nOffer only optional discoveries outside your assignment. Name the affected target so the parent chat can act on its own. Selection goes to the parent, not you. Stay within scope and keep existing escalation rules for blockers.`
+      : sessionOutputStyle;
     // The read rule below and the edit and write descriptions cover Pi's own guidelines for them.
     for (const name of ["read", "edit", "write"]) delete event.systemPromptOptions.toolGuidelines?.[name];
     event.systemPromptOptions.promptGuidelines ??= [];

@@ -25,6 +25,7 @@ test("validation stops after a failure or interruption and retains the original 
   for (const cancelled of [false, true]) {
     const reports = await runAgentRoute({ task: "Review copy", validators, interrupted: () => cancelled,
       workerReport: report(flow, "Original output", "finished"),
+      reviseWorker: () => assert.fail("A failed or interrupted validation must not revise the worker."),
       startValidator(entry, task, metadata) {
         assert.equal(entry.name, "Check");
         assert.match(task, /Review copy[\s\S]*Original output/);
@@ -38,15 +39,50 @@ test("validation stops after a failure or interruption and retains the original 
   }
 });
 
+test("unclear verdicts and exhausted revisions interrupt the route without advancing", async (t) => {
+  const flow = { runId: "route", agent: "Design", name: "Design", stage: 1, stages: 4 };
+  const finished = (stageFlow, text) => ({ status: "finished", content: text, details: { subagent: { flow: stageFlow }, report: { text } } });
+  for (const [name, verdict, expectedRevisions] of [
+    ["unparseable verdict", "Looks correct.\nAPPROVE", 0],
+    ["repeated rejection", "REVISE\nCite the source for the claimed figure.", 3],
+  ]) {
+    await t.test(name, async () => {
+      let checks = 0;
+      let revisions = 0;
+      const reports = await runAgentRoute({
+        task: "Review copy", validators: [{ name: "Check" }, { name: "Final check" }], next: "Publish",
+        workerReport: finished(flow, "Original output"), interrupted: () => false,
+        startValidator(entry, _task, metadata) {
+          assert.equal(entry.name, "Check", "The next validator must not run.");
+          assert.ok(++checks <= expectedRevisions + 1, "Validation must not perform an extra check.");
+          return finished(metadata, verdict);
+        },
+        reviseWorker(feedback) {
+          assert.ok(++revisions <= expectedRevisions, "The worker must not perform an extra revision.");
+          assert.match(feedback, /Cite the source for the claimed figure\./);
+          return finished(flow, `Revision ${revisions}`);
+        },
+      });
+      assert.equal(checks, expectedRevisions + 1);
+      assert.equal(revisions, expectedRevisions);
+      const last = reports.at(-1);
+      assert.equal(last.status, "failed");
+      assert.equal(last.details.report.status, "failed");
+      assert.equal(last.details.subagent.flow.handoff, "interrupted", "The next agent must not run.");
+    });
+  }
+});
+
 test("validator report filters narrow context without dropping reports for the orchestrator", async () => {
   const validators = [{ name: "Audit" }, { name: "Review", dependsOn: ["Audit"] }, { name: "Independent", dependsOn: [] }];
   const prompts = new Map();
-  const report = (flow) => ({ status: "finished", content: flow.name, details: { subagent: { flow }, report: { text: `${flow.name} evidence` } } });
+  const report = (flow, text) => ({ status: "finished", content: text, details: { subagent: { flow }, report: { text } } });
   const reports = await runAgentRoute({ task: "Review configuration", validators, interrupted: () => false,
-    workerReport: { ...report({ name: "Build", agent: "Build", stages: 4 }), reviewContext: "edit: app.js; Q: Target? A: Desktop" },
+    workerReport: { ...report({ name: "Build", agent: "Build", stages: 4 }, "Build evidence"), reviewContext: "edit: app.js; Q: Target? A: Desktop" },
+    reviseWorker: () => assert.fail("An approval must not revise the worker."),
     startValidator(entry, task, metadata) {
       prompts.set(entry.name, task);
-      return report(metadata);
+      return report(metadata, `APPROVE\n${entry.name} evidence`);
     },
   });
   for (const prompt of prompts.values()) assert.match(prompt, /edit: app\.js; Q: Target\? A: Desktop/);
@@ -69,11 +105,16 @@ export default function(pi) {
     if (ctx.model?.id === "technical" && /Find technical evidence|Revisit the prior finding/.test(event.prompt ?? "")) {
       appendFileSync(new URL("./worker-runs.jsonl", import.meta.url), JSON.stringify({pid:process.pid, session:ctx.sessionManager.getSessionId()}) + "\\n");
     }
+    if (ctx.model?.id !== "root" && /Revise the release note|Restore the supported figure|Release note: (?:98|73) items/.test(event.prompt ?? "")) {
+      appendFileSync(new URL("./revision-runs.jsonl", import.meta.url), JSON.stringify({
+        model:ctx.model?.id, id:process.env.ARMETIQ_SUBAGENT_ID, session:ctx.sessionManager.getSessionId(),
+      }) + "\\n");
+    }
     if (ctx.model?.id === "design" && event.prompt?.includes("Cancel waiting flow")) {
       ctx.ui.notify("Offline flow worker entered its Pi run");
     }
   });
-  for (const [provider, roles] of ${JSON.stringify([[provider, ["root", "design", "technical", "unused", "helper"]], [validatorProvider, ["check", "review"]]])}) {
+  for (const [provider, roles] of ${JSON.stringify([[provider, ["root", "design", "technical", "unused", "helper", "publish"]], [validatorProvider, ["check", "review"]]])}) {
     pi.registerProvider(provider, {baseUrl:"http://127.0.0.1:1",apiKey:"offline-fixture-only",api:provider,
       models:roles.map(id => ({id,name:id,reasoning:false,input:["text"],cost,contextWindow:32000,maxTokens:1000})), streamSimple});
   }
@@ -89,7 +130,7 @@ export default function(pi) {
       if (allReports.includes("Design evidence 42") && !allReports.includes("Design second check complete")) throw new Error("Primary result reached the orchestrator before validation finished.");
       const calls = new Set(results.map(result => result.toolCallId));
       const name = (id) => !calls.has(id);
-      const request = messages.findLast(({ role, content }) => role === "user" && /"text":"(?:Thanks|Cancel waiting flow|Check validation failure|Choose the design and technical branches|Revisit the prior finding)"/.test(JSON.stringify(content)));
+      const request = messages.findLast(({ role, content }) => role === "user" && /"text":"(?:Thanks|Cancel waiting flow|Check validation failure|Choose the design and technical branches|Revise the release note|Revisit the prior finding)"/.test(JSON.stringify(content)));
       if (JSON.stringify(request)?.includes("Thanks")) {
         content.push(text("You're welcome."));
       } else if (JSON.stringify(request)?.includes("Revisit the prior finding")) {
@@ -105,6 +146,9 @@ export default function(pi) {
         if (name("failure")) content.push(call("failure", "Reject in review", {case:"Technical"}));
         else if (allReports.includes("Unverified draft 98") && allReports.includes("route was interrupted")) content.push(text("Validation failed, but the original result is available."));
         else content.push(text("Waiting for failed validation."));
+      } else if (JSON.stringify(request)?.includes("Revise the release note")) {
+        if (name("revise")) content.push(call("revise", "Revise the release note", {case:"Revision"}));
+        else content.push(text(allReports.includes("Published the corrected note") ? "Release route finished." : "Waiting for publication."));
       } else if (name("design")) {
         if (!JSON.stringify(context).includes("Validate every subagent result") || !JSON.stringify(context).includes("original worker via subagent")) throw new Error("Missing orchestrator review step.");
         if (!JSON.stringify(context).includes("Evidence hint: if you need findings from")) throw new Error("Legacy dependency hint was not sent to the orchestrator.");
@@ -126,7 +170,12 @@ export default function(pi) {
       if (!results.length) content.push(call("stage-helper", "Check evidence"), call("stage-over-cap", "Do not run"));
       else content.push(text(allReports.includes("Stage helper finished") ? "Design evidence 42" : "Waiting for helper."));
     } else if (model.id === "technical") {
-      if (user.includes("Revisit the prior finding")) {
+      if (user.includes("Restore the supported figure")) {
+        if (!messages.some(message => message.role === "assistant" && JSON.stringify(message.content).includes("Release note: 98 items"))) throw new Error("Revision lost the original worker's assistant history.");
+        content.push(text("Release note: 73 items"));
+      } else if (user.includes("Revise the release note")) {
+        content.push(text("Release note: 98 items"));
+      } else if (user.includes("Revisit the prior finding")) {
         const prior = messages.some(message => message.role === "assistant" && JSON.stringify(message.content).includes("Technical evidence 73"));
         content.push(text(prior ? "Restored technical evidence 73" : "Prior assistant evidence is missing"));
       } else content.push(text(user.includes("Reject in review") ? "Unverified draft 98" : user.includes("Follow up") ? "Technical follow-up 81" : "Technical evidence 73"));
@@ -135,22 +184,30 @@ export default function(pi) {
       if (model.provider !== ${JSON.stringify(validatorProvider)}) throw new Error("Wrong validator provider.");
       if (pi.getActiveTools().includes("subagent")) throw new Error("Validator unexpectedly has optional helpers.");
       if (user.includes("Unverified draft 98")) throw new Error("Deliberately fail the validation.");
-      if (user.includes("Design evidence 42")) {
+      if (user.includes("Release note: 73 items")) {
+        if (!messages.some(message => message.role === "assistant" && JSON.stringify(message.content).includes("Restore the supported figure"))) throw new Error("Recheck lost the validator's prior verdict.");
+        content.push(text("APPROVE\\nThe release note now uses the supported figure."));
+      } else if (user.includes("Release note: 98 items")) {
+        content.push(text("REVISE\\nRestore the supported figure of 73 items."));
+      } else if (user.includes("Design evidence 42")) {
         if (user.includes("Technical evidence 73")) throw new Error("Design validator received technical evidence.");
         if (model.id === "review") {
           if (!user.includes("Use scope 42")) throw new Error("Missing earlier validator clarification.");
           if (!user.includes("Design validation complete")) throw new Error("Second validator ran before first review.");
-          content.push(text("Design second check complete"));
+          content.push(text("APPROVE\\nDesign second check complete"));
         } else if (!results.length) content.push({type:"toolCall",id:"question",name:"ask_orchestrator",arguments:{question:"Which scope?"}});
         else {
           if (!JSON.stringify(results).includes("Use scope 42")) throw new Error("Validator did not receive the orchestrator's answer.");
-          content.push(text("Design validation complete"));
+          content.push(text("APPROVE\\nDesign validation complete"));
         }
       } else {
         if (!user.includes("Technical evidence 73") && !user.includes("Technical follow-up 81")) throw new Error("Technical validator missing original evidence.");
         if (user.includes("Design validation complete")) throw new Error("Technical validator received design evidence.");
-        content.push(text(user.includes("Technical follow-up 81") ? "Technical follow-up validated" : "Technical validation complete"));
+        content.push(text(user.includes("Technical follow-up 81") ? "APPROVE\\nTechnical follow-up validated" : "APPROVE\\nTechnical validation complete"));
       }
+    } else if (model.id === "publish") {
+      if (!user.includes("Revise the release note") || !user.includes("Release note: 73 items")) throw new Error("Configured next agent did not receive the request and revised output.");
+      content.push(text("Published the corrected note"));
     } else if (model.id === "helper") {
       if (pi.getActiveTools().includes("subagent")) throw new Error("A leaf helper can delegate.");
       content.push(text(process.env.ARMETIQ_SUBAGENT_ID?.includes(".") ? "Stage helper finished" : "Root helper finished"));
@@ -164,7 +221,7 @@ export default function(pi) {
 }`;
 
 const install = process.env.ARMETIQ_PI_INSTALL;
-test("real Pi returns only selected routes to the orchestrator, including validators and a continued worker", { skip: !install && "ARMETIQ_PI_INSTALL is not set" }, async (t) => {
+test("real Pi runs selected routes, revises rejected work, and hands approval to the configured next agent", { skip: !install && "ARMETIQ_PI_INSTALL is not set" }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "armetiq-agent-flow-"));
   t.after(() => rm(root, { force: true, recursive: true, maxRetries: 15, retryDelay: 100 }));
   const extension = join(root, "provider.js");
@@ -180,6 +237,8 @@ test("real Pi returns only selected routes to the orchestrator, including valida
       { ...target("design"), name: "Design", description: "Design", subagent: helper },
       { ...target("technical"), name: "Technical", description: "Investigate", dependsOn: ["Unselected"] },
       { ...target("unused"), name: "Unselected", description: "Must not run" },
+      { ...target("technical"), name: "Revision", description: "Write the release note" },
+      { ...target("publish"), name: "Publish", description: "Publish the release note" },
       { ...target("check", validatorProvider), name: "Shared validator", description: "Validate" },
       { ...target("review", validatorProvider), name: "Second validator", description: "Review validation" },
     ],
@@ -187,6 +246,8 @@ test("real Pi returns only selected routes to the orchestrator, including valida
       { agent: "Design", validators: ["Shared validator", "Second validator"] },
       { agent: "Technical", validators: ["Shared validator"] },
       { agent: "Unselected", validators: [] },
+      { agent: "Revision", validators: ["Shared validator"], next: "Publish" },
+      { agent: "Publish", validators: [] },
     ] },
   };
   await Promise.all([
@@ -254,6 +315,24 @@ test("real Pi returns only selected routes to the orchestrator, including valida
     assert.equal(failed.report.status, "failed");
     assert.equal(failed.subagent.flow.runId, original.subagent.flow.runId);
     assert.equal(failed.subagent.flow.handoff, "interrupted");
+
+    const reportOffset = reports().length;
+    assert.equal(await engine.prompt("Revise the release note"), "Release route finished.");
+    const revision = reports().slice(reportOffset);
+    assert.deepEqual(revision.map(({ subagent: { flow }, report }) => [flow.name, report.status, flow.handoff]), [
+      ["Revision", "finished", undefined], ["Shared validator", "finished", undefined], ["Publish", "finished", "finished"],
+    ]);
+    assert.match(revision[0].report.text, /Release note: 73 items/);
+    assert.match(revision[1].report.text, /The release note now uses the supported figure/);
+    assert.match(revision[2].report.text, /Published the corrected note/);
+    const turns = (await readFile(join(root, "revision-runs.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(turns.map(({ model }) => model), ["technical", "check", "technical", "check", "publish"]);
+    assert.ok(turns[0].session);
+    assert.equal(turns[0].id, String(revision[0].subagent.id));
+    assert.deepEqual(turns[2], turns[0]);
+    assert.ok(turns[1].session);
+    assert.equal(turns[1].id, String(revision[1].subagent.id));
+    assert.deepEqual(turns[3], turns[1]);
 
     const workerRuns = async () => (await readFile(join(root, "worker-runs.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
     const [originalRun] = await workerRuns();

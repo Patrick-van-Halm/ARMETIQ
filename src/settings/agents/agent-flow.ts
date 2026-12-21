@@ -11,6 +11,19 @@ type CaseDraft = {
 };
 export type WorkflowDraft = { cases: CaseDraft[]; routes: AgentRoute[] };
 
+export function canSetRouteNext(
+  routes: ReadonlyMap<string, AgentRoute>,
+  agent: string,
+  next: string | undefined,
+): boolean {
+  const visited = new Set([agent]);
+  for (let key = next; key !== undefined; key = routes.get(key)?.next) {
+    if (visited.has(key) || !routes.has(key)) return false;
+    visited.add(key);
+  }
+  return routes.has(agent);
+}
+
 export function draftWorkflow(profile: AgentProfile): WorkflowDraft {
   // Keep references stable when a role is renamed in the editor.
   const keyOf = (name: string) => `saved:${name}`;
@@ -21,28 +34,16 @@ export function draftWorkflow(profile: AgentProfile): WorkflowDraft {
       ...(dependsOn && { dependencyKeys: dependsOn.map(keyOf) }),
     })),
     routes: profile.flow
-      ? profile.flow.routes.map(({ agent, validators }) => ({
+      ? profile.flow.routes.map(({ agent, validators, next }) => ({
           agent: keyOf(agent),
           validators: validators.map(keyOf),
+          ...(next && { next: keyOf(next) }),
         }))
       : profile.cases.map(({ name }) => ({
           agent: keyOf(name),
           validators: [],
         })),
   };
-}
-
-export function removedCases(routes: AgentRoute[], key: string): Set<string> {
-  const validators = routes.find(({ agent }) => agent === key)?.validators;
-  const shared = new Set(
-    routes
-      .filter(({ agent }) => agent !== key)
-      .flatMap(({ validators }) => validators),
-  );
-  return new Set([
-    key,
-    ...(validators ?? []).filter((item) => !shared.has(item)),
-  ]);
 }
 
 export function saveWorkflow({
@@ -52,6 +53,12 @@ export function saveWorkflow({
   const names = new Map(
     cases.map(({ key, value }) => [key, value.name.trim()]),
   );
+  const assigned = new Set(
+    routes.flatMap(({ agent, validators }) => [agent, ...validators]),
+  );
+  const unlinkedValidators = cases
+    .filter(({ key }) => !assigned.has(key))
+    .map(({ value }) => value.name.trim());
   return {
     cases: cases.map(({ value, dependencyKeys }) => ({
       ...value,
@@ -64,12 +71,17 @@ export function saveWorkflow({
         }),
       }),
     })),
-    ...(routes.length > 0 && {
+    ...(cases.length > 0 && {
       flow: {
-        routes: routes.map(({ agent, validators }) => ({
-          agent: names.get(agent) ?? "",
-          validators: validators.map((key) => names.get(key) ?? ""),
-        })),
+        ...(unlinkedValidators.length > 0 && { unlinkedValidators }),
+        routes: routes.map(({ agent, validators, next }) => {
+          const destination = next && names.get(next);
+          return {
+            agent: names.get(agent) ?? "",
+            validators: validators.map((key) => names.get(key) ?? ""),
+            ...(destination && { next: destination }),
+          };
+        }),
       },
     }),
   };

@@ -1,4 +1,5 @@
 import { type ChatImage, IMAGE_ONLY_PROMPT } from "./chat-image";
+import { splitSuggestions } from "./follow-up-suggestions";
 
 export type StackMember = {
   label: string;
@@ -49,6 +50,7 @@ export type ChatMessage = {
   author: AssistantAuthor | null;
   images?: ChatImage[];
   progress?: boolean;
+  suggestions?: string[];
   /** Sent mid-run to redirect the agent. */
   steered?: boolean;
   /** Pi's message timestamp in ms; assistant messages record when the reply began. */
@@ -89,6 +91,7 @@ export type SubagentRun = {
   /** Set for a configured agent flow case, which is named by its role. */
   flow?: FlowStage;
   transcript: SubagentEntry[];
+  suggestions?: string[];
 };
 /** Where a worker sits in an agent flow handoff. `handoff` marks the run's last report. */
 export type FlowStage = {
@@ -355,13 +358,18 @@ export function readMessage(
       : text;
   const visibleText = shownText || (role === "assistant" ? streamedText : "");
   if (!visibleText && !images.length) return undefined;
+  const reply = role === "assistant" ? splitSuggestions(visibleText) : null;
   const sentAt = readTimestamp(message.timestamp);
   return {
     ...chatMessage(
       role,
-      visibleText,
+      reply?.text ?? visibleText,
       role === "assistant" ? readAssistantAuthor(message, fallback) : null,
     ),
+    ...(reply?.suggestions.length &&
+      (message.stopReason === "stop" || message.stopReason === "toolUse") && {
+        suggestions: reply.suggestions,
+      }),
     ...(images.length > 0 && { images }),
     ...(sentAt !== undefined && { sentAt }),
     tokens: estimateTokens(visibleText),

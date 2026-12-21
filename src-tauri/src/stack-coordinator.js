@@ -8,7 +8,7 @@ import { outputStyle } from "./output-style.js";
 import { armetiqGuide } from "./pi-knowledge.js";
 import { contractPatterns, contractReport, parseContracts } from "./stack-contracts.js";
 import { checkpointType, pullRequestSummary, recoverTasks } from "./stack-task-state.js";
-import { delegate, instructionsLimit, invokeHelper, outputLimit, problem, stackUsagePrefix, toolResult, traceRun } from "./stack-worker.js";
+import { delegate, instructionsLimit, invokeHelper, loadRepositoryInstructions, outputLimit, problem, stackUsagePrefix, toolResult, traceRun } from "./stack-worker.js";
 import { durableWorker, publishWorker } from "./subagent-runtime.js";
 import { redactTranscriptValue } from "./transcript-redaction.js";
 
@@ -322,10 +322,8 @@ export default function (pi, workspace) {
         const active = AbortSignal.any([lifetime.signal, controller.signal]);
         checkpoint("working");
         publish("working", { subagent: summary });
-        const reply = await invokeHelper(entry.member, "instructions", active);
-        if (reply.isError) throw new Error(reply.text || "Could not read repository instructions.");
-        if (reply.text.length > instructionsLimit) throw new Error("Repository instructions exceed the instruction limit.");
-        return delegate({ ...entry, instructions: reply.text, repo, addresses, members: [...repos.values()].map(({ member }) => member), lead: true }, assignment, ctx.model, level, active, run);
+        const instructions = await loadRepositoryInstructions(entry.member, active);
+        return delegate({ ...entry, instructions, repo, addresses, members: [...repos.values()].map(({ member }) => member), lead: true }, assignment, ctx.model, level, active, run);
       })().then(
         (answer) => report("finished", answer),
         (error) => {

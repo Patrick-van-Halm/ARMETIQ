@@ -36,9 +36,13 @@ pub(crate) async fn start_session(
         let mut state = host.lock()?;
         let current = state.workspace()?;
         let workspace = match checkout {
-            Some(root) if root != current.root => select_checkout(&root, current)?,
+            Some(root) if root != current.root => {
+                state.require_checkout_available(&root)?;
+                select_checkout(&root, current)?
+            }
             _ => current.clone(),
         };
+        state.require_workspace_available(&workspace)?;
         let data = app_data(&app)?;
         let storage = workspace_sessions(&data, &workspace.root)?;
         let (id, resume) = match session_id {
@@ -49,10 +53,11 @@ pub(crate) async fn start_session(
                 session.root == workspace.root
                     && state.active.as_ref() != Some(*id)
                     && session.process.is_open().unwrap_or(false)
+                    && !session.process.has_stale_agent_pin(&data)
                     && is_unused_session_dir(&session.dir)
             }) {
                 Some((id, _)) => (id.clone(), true),
-                None => match session_pool::claim(&mut state, &workspace, None) {
+                None => match session_pool::claim(&mut state, &workspace, None, &data) {
                     Some(id) => (id, true),
                     None => (Uuid::new_v4().to_string(), false),
                 },
@@ -64,7 +69,7 @@ pub(crate) async fn start_session(
                 "This session does not belong to the current checkout or has been removed.".into(),
             );
         }
-        session_pool::claim(&mut state, &workspace, Some(&id));
+        session_pool::claim(&mut state, &workspace, Some(&id), &data);
         if let Some(session) = state.sessions.get(&id) {
             if session.dir != session_dir {
                 return Err("This session ID is already in use in another checkout.".into());

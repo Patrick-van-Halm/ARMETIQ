@@ -11,7 +11,7 @@ import type {
   ModelSettings,
 } from "../../engine/pi-workspace-state";
 import { modelKey } from "../../models/favorite-models";
-import { draftWorkflow, removedCases, saveWorkflow } from "./agent-flow";
+import { canSetRouteNext, draftWorkflow, saveWorkflow } from "./agent-flow";
 import { AgentFlowCase } from "./agent-flow-case";
 import { AgentFlowEditor } from "./agent-flow-editor";
 import { quotaIssue, quotaNote } from "./agent-quota-fields";
@@ -101,9 +101,6 @@ export function AgentProfileEditor({
     name.trim() &&
     orchestratorValid &&
     [...nodes.values()].every(({ invalid }) => !invalid);
-  const removal = selectedCase
-    ? removedCases(routes, selected)
-    : new Set<string>();
   const addAgentId = `${id}-add-agent`;
 
   function focus(field: string) {
@@ -124,20 +121,34 @@ export function AgentProfileEditor({
     }));
   }
 
-  function addCase(agent?: string) {
+  function changeNext(agent: string, next: string | undefined) {
+    setWorkflow((current) => {
+      const agents = new Map(
+        current.routes.map((route) => [route.agent, route]),
+      );
+      if (!canSetRouteNext(agents, agent, next)) return current;
+      return {
+        ...current,
+        routes: current.routes.map((route) =>
+          route.agent === agent
+            ? { agent, validators: route.validators, ...(next && { next }) }
+            : route,
+        ),
+      };
+    });
+  }
+
+  function addCase(role: "agent" | "validator") {
     const model = modelFor(orchestrator) ?? models[0];
     if (!model) return;
     const key = `draft:${crypto.randomUUID()}`;
     const value = { ...targetFor(model), name: "", description: "" };
     setWorkflow((current) => ({
       cases: [...current.cases, { key, value }],
-      routes: agent
-        ? current.routes.map((route) =>
-            route.agent === agent
-              ? { ...route, validators: [...route.validators, key] }
-              : route,
-          )
-        : [...current.routes, { agent: key, validators: [] }],
+      routes:
+        role === "agent"
+          ? [...current.routes, { agent: key, validators: [] }]
+          : current.routes,
     }));
     setSelected(key);
     focus(`${id}-case-role-name`);
@@ -154,12 +165,13 @@ export function AgentProfileEditor({
 
   function removeCase() {
     setWorkflow((current) => ({
-      cases: current.cases.filter(({ key }) => !removal.has(key)),
+      cases: current.cases.filter(({ key }) => key !== selected),
       routes: current.routes
-        .filter(({ agent }) => !removal.has(agent))
-        .map(({ agent, validators }) => ({
+        .filter(({ agent }) => agent !== selected)
+        .map(({ agent, validators, next }) => ({
           agent,
-          validators: validators.filter((key) => !removal.has(key)),
+          validators: validators.filter((key) => key !== selected),
+          ...(next && next !== selected && { next }),
         })),
     }));
     setSelected("");
@@ -232,11 +244,12 @@ export function AgentProfileEditor({
           setSelected(key);
           focus(`${id}-role-heading`);
         }}
-        onAddAgent={models.length ? () => addCase() : undefined}
-        onAddValidator={models.length ? addCase : undefined}
+        onAddAgent={models.length ? () => addCase("agent") : undefined}
+        onAddValidator={models.length ? () => addCase("validator") : undefined}
         onLinkValidator={(agent, key) =>
           changeValidators(agent, (validators) => [...validators, key])
         }
+        onSetNext={changeNext}
         onMoveValidator={moveValidator}
         onUnlinkValidator={(agent, key) =>
           changeValidators(agent, (validators) =>
@@ -289,9 +302,6 @@ export function AgentProfileEditor({
             id={`${id}-case`}
             role={role}
             value={selectedCase.value}
-            orphanNames={[...removal]
-              .filter((key) => key !== selected)
-              .map((key) => nodes.get(key)?.name ?? "New validator")}
             duplicate={duplicate(selectedCase.value.name)}
             models={models}
             nameOf={nameOf}

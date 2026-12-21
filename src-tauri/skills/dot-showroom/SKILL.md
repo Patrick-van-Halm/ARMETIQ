@@ -1,26 +1,14 @@
 ---
 name: dot-showroom
-description: Showroom research - hold work up against standards, experts, and comparable products. Use to review code or a product, check guidelines or ethics, benchmark against alternatives, or present a contribution.
+description: Does it meet the standard? Use alongside specialist reviews when asked to assess code against named principles, a design against guidelines, or a product against peers. Give evidence for each verdict. Skip general feedback.
 ---
 
-# Showroom research
+# Check against explicit criteria
 
-Know and show your contribution: test work against existing work by showing it to experts, comparing it with competitors, or checking it against guidelines. Showroom builds expertise and certainty; pair it with Lab or Field for fit (see `dot-research-plan`).
+1. Identify the reference and the criteria that matter before judging the result. Separate mandatory requirements from preferences. For competitors, compare equivalent tasks under the same constraints.
+2. Match each criterion to evidence from the implementation, an observed workflow or an existing review. Reuse specialist findings rather than repeating the review. Use `dot-lab` only for missing behavioural evidence.
+3. Mark each criterion met, unmet or unverified. Missing evidence is not proof of failure.
 
-| Method | Use when | How |
-|---|---|---|
-| Static program analysis | Assessing code quality | Run the project's linters, type checkers, and analysers; report findings by severity. |
-| Guideline conformity analysis | Standards apply | Check against the relevant guidelines: project rules, style guides, accessibility, security, privacy. |
-| Peer review | Others will rely on or reuse the work | Ask another agent or the user to review against stated criteria; address each point. |
-| Product review | Before release to users | Walk through the product as it will ship and list what is not ready. |
-| Benchmark test | Comparing with similar products | Run a standard workload or checklist on yours and the alternatives. |
-| Ethical check | Decisions affect people | Check the design against differing norms and values: privacy, fairness, consent. |
-| Pitch | The contribution must be explained | State the problem, the solution, and why it beats the alternatives in a few sentences. |
+Lead with the most consequential gap, its evidence and a concrete correction. State what could not be assessed. Avoid a score unless the criteria define how to calculate it.
 
-Set the criteria before the review starts, so the result is measured against them rather than against impressions.
-
-Done when every criterion has a verdict with evidence, and each failure has a recommended fix.
-
-Report per criterion: the standard or comparison, the verdict, and the evidence.
-
-Based on ictresearchmethods.nl (HBO-i, CC0).
+Based on the DOT framework at ictresearchmethods.nl (HBO-i, CC0).

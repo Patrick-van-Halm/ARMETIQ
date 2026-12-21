@@ -6,10 +6,10 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
-use crate::{SessionSummary, workspace::Workspace};
+use crate::{Host, SessionSummary, run_blocking, session_pool::Spare, workspace::Workspace};
 
 pub(crate) fn app_data(app: &AppHandle) -> Result<PathBuf, String> {
     // Let off-screen development checks use throwaway history and preferences.
@@ -279,14 +279,37 @@ pub(crate) fn session_is_archived(dir: &Path) -> Result<bool, String> {
         .map_err(|err| format!("Could not read session archive status: {err}"))
 }
 
-/// Read saved summaries without switching the active workspace or pruning its sessions.
+/// Read one checkout's saved summaries without switching workspaces or pruning history.
 #[tauri::command]
 pub(crate) async fn list_checkout_sessions(
     app: AppHandle,
+    host: State<'_, Host>,
     checkout: PathBuf,
 ) -> Result<Vec<SessionSummary>, String> {
-    let dir = workspace_sessions(&app_data(&app)?, &checkout)?;
-    crate::run_blocking(move || load_sessions(&dir)).await
+    let host = host.inner().clone();
+    let data = app_data(&app)?;
+    run_blocking(move || {
+        let dir = workspace_sessions(&data, &checkout)?;
+        let sessions = load_sessions(&dir)?;
+        // Sample after the read so a spare created during the scan stays hidden too.
+        let hidden_id = host
+            .lock()?
+            .spare
+            .as_ref()
+            .and_then(Spare::hidden_id)
+            .map(str::to_owned);
+        Ok(visible_sessions(sessions, hidden_id.as_deref()))
+    })
+    .await
+}
+
+/// The pre-started session stays hidden until it is opened.
+pub(crate) fn visible_sessions(
+    mut sessions: Vec<SessionSummary>,
+    hidden_id: Option<&str>,
+) -> Vec<SessionSummary> {
+    sessions.retain(|session| hidden_id != Some(session.id.as_str()));
+    sessions
 }
 
 pub(crate) fn load_sessions(dir: &Path) -> Result<Vec<SessionSummary>, String> {

@@ -59,15 +59,9 @@ export function SkillRows({
                 <p className="text-sm font-medium">
                   <ExtendingText>{skill.name}</ExtendingText>
                 </p>
-                {skill.builtin ? (
-                  <p className="truncate text-xs text-muted-foreground">
-                    Built into ARMETIQ
-                  </p>
-                ) : (
-                  <p className="font-mono text-xs text-muted-foreground">
-                    <ExtendingText>{displayPath(skill.path)}</ExtendingText>
-                  </p>
-                )}
+                <p className="font-mono text-xs text-muted-foreground">
+                  <ExtendingText>{displayPath(skill.path)}</ExtendingText>
+                </p>
                 {status && (
                   <p className="text-xs text-muted-foreground">
                     {status(skill)}

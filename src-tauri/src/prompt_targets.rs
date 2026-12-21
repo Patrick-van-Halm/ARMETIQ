@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::{
     Host, iterative_prompt, prompt_image, run_blocking,
@@ -23,6 +23,7 @@ pub const SESSION_MENTIONS_TAG: &str = "armetiq_session_mentions";
     reason = "Tauri passes each prompt option as its own command argument."
 )]
 pub fn send_prompt(
+    app: AppHandle,
     host: State<'_, Host>,
     session_id: String,
     process_id: String,
@@ -51,6 +52,9 @@ pub fn send_prompt(
             allow_day_mention == Some(true) && steer_id.is_none() && validation.is_none(),
         )?
     };
+    if steer_id.is_none() && !session.one_off {
+        crate::engine_restart::refresh_agent_before_prompt(&app, session)?;
+    }
     session.process.prompt(
         expanded.as_deref().unwrap_or(&message),
         steer_id.as_deref(),

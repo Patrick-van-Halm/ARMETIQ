@@ -142,6 +142,20 @@ async function workerProcess({ member, skills }, signal) {
   };
 }
 
+export async function loadRepositoryInstructions(member, signal, fallback = "Could not read repository instructions.") {
+  const reply = await invokeHelper(member, "instructions", signal);
+  if (reply.isError) throw new Error(reply.text || fallback);
+  if (reply.text.length > instructionsLimit) throw new Error("Repository instructions exceed the instruction limit.");
+  return reply.text;
+}
+
+async function loadNestedMembers(member, members, addresses, signal) {
+  const reply = await invokeHelper(member, "nestedmembers", signal, members);
+  if (reply.isError) throw new Error(reply.text || "Could not determine stack checkout scope.");
+  return JSON.parse(reply.text).map(({ path, member: index, gitlink }) => ({ path, address: addresses[index], gitlink }))
+    .sort((a, b) => b.path.length - a.path.length);
+}
+
 // One offline Pi tool session per checkout, separate from model-driven repo workers.
 export function createCheckoutRouter(options) {
   return checkoutRouter({ ...options, async prepare(member, members, addresses, skills, signal, previous) {
@@ -154,10 +168,7 @@ export function createCheckoutRouter(options) {
     if (local ? !isAbsolute(cwd) : !cwd.startsWith("/")) throw new Error("The stack helper returned an invalid checkout path.");
     const identity = cwd;
     if (previous?.identity === identity) return previous;
-    const found = await invokeHelper(member, "nestedmembers", signal, members);
-    if (found.isError) throw new Error(found.text || "Could not determine stack checkout scope.");
-    const nested = JSON.parse(found.text).map(({ path, member, gitlink }) => ({ path, address: addresses[member], gitlink }))
-      .sort((a, b) => b.path.length - a.path.length);
+    const nested = await loadNestedMembers(member, members, addresses, signal);
     const args = [...commonArgs, "--tools", checkoutTools.join(","),
       "-e", "builtin:mcp", "-e", "builtin:tool-search", "-e", "builtin:codemode",
       ...extensionArgs(scratch, ["stack-checkout-runtime.js", "overload-retry.js", "token-tools.js", "external-mcp.js"])];
@@ -188,11 +199,7 @@ export async function delegate({ members, ...assignment }, prompt, model, level,
   publish?.({ workerId, phase: "started" });
   try {
     if (assignment.lead && members?.length > 1) {
-      const reply = await invokeHelper(assignment.member, "nestedmembers", signal, members);
-      if (reply.isError) throw new Error(reply.text || "Could not determine stack checkout scope.");
-      assignment.nestedMembers = JSON.parse(reply.text).map(({ path, member, gitlink }) => ({
-        path, address: assignment.addresses[member], gitlink,
-      })).sort((a, b) => b.path.length - a.path.length);
+      assignment.nestedMembers = await loadNestedMembers(assignment.member, members, assignment.addresses, signal);
     }
     return await runPiWorker({
       ...await workerProcess(assignment, signal),

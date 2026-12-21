@@ -10,7 +10,6 @@ mod armetiq_settings;
 mod branch_switch;
 mod branch_watch;
 mod browser;
-mod builtin_skills;
 #[cfg(windows)]
 mod claude_login;
 mod code_graph;
@@ -57,10 +56,11 @@ mod window_lifecycle;
 mod workspace;
 mod worktree_lifecycle;
 mod worktree_preview;
+mod worktree_removal;
 
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -68,9 +68,9 @@ use std::{
 use runtime::PiProcess;
 use serde::Serialize;
 use session_store::{
-    app_data, archive_conversations, archive_marker, archive_session, discard_empty_session_dir,
+    app_data, archive_marker, archive_session, discard_empty_session_dir,
     load_sessions, prune_unused_sessions, session_exists, session_is_archived, valid_id,
-    workspace_sessions, worktrees_directory,
+    visible_sessions, workspace_sessions, worktrees_directory,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -87,6 +87,7 @@ struct HostState {
     provider_setup: Option<(String, PiProcess)>,
     sessions: HashMap<String, RunningSession>,
     spare: Option<session_pool::Spare>,
+    checkout_reservations: HashMap<PathBuf, worktree_removal::RemovalScope>,
 }
 
 struct RunningSession {
@@ -215,6 +216,7 @@ async fn open_workspace(
         let (workspace, mut session_id) = if let Some(id) = stack_id {
             (stack::open(&data, &id)?, None)
         } else if let Some(path) = path {
+            state.require_checkout_available(&path)?;
             let workspace = if switching {
                 select_checkout(&path, state.workspace()?)?
             } else {
@@ -235,6 +237,7 @@ async fn open_workspace(
             };
             restored
         };
+        state.require_workspace_available(&workspace)?;
         let mut process_id = None;
         if let Some((id, known_process)) = known_sessions.get(&workspace.root)
             && valid_id(id)
@@ -290,6 +293,7 @@ async fn create_worktree(
         let projects = desktop_preferences::worktree_projects(app)?;
         let state = host.lock()?;
         let workspace = state.workspace()?.clone();
+        state.require_worktree_layout_available(&workspace.main_root)?;
         if workspace.stack_name.is_some() {
             return stack::create_worktrees(
                 &data,
@@ -323,9 +327,11 @@ async fn rename_worktree(
     run_blocking(move || {
         let mut state = host.lock()?;
         let workspace = state.workspace()?;
+        state.require_checkout_available(&root)?;
         if workspace.stack_name.is_some() {
             let data = app_data(&app)?;
             let group = stack::GroupManagement::load(workspace, &root)?;
+            state.require_scope_available(&group.removal_scope()?)?;
             if group.branch() != name.trim() {
                 group.require_idle(&data, &state)?;
             }
@@ -340,81 +346,6 @@ async fn rename_worktree(
             workspace.branch = Some(name.clone());
         }
         Ok(name)
-    })
-    .await
-}
-
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
-enum WorktreeRemovalOutcome {
-    Removed { warning: Option<String> },
-    NeedsForce { message: String },
-}
-
-#[tauri::command]
-async fn remove_worktree(
-    app: AppHandle,
-    host: State<'_, Host>,
-    root: PathBuf,
-    cleanup: bool,
-    expected_branch: Option<String>,
-    clear_conversations: bool,
-    force: bool,
-) -> Result<WorktreeRemovalOutcome, String> {
-    let host = host.inner().clone();
-    let data = app_data(&app)?;
-    run_blocking(move || {
-        let projects = desktop_preferences::worktree_projects(app)?;
-        let mut state = host.lock()?;
-        let stack = state.workspace()?.stack_name.is_some();
-        // The pre-started engine runs inside the checkout and would block its removal.
-        if !stack && state.spare.as_ref().is_some_and(|spare| spare.root() == root) {
-            session_pool::discard(state.spare.take());
-        }
-        let workspace = state.workspace()?;
-        let conversations = workspace_sessions(&data, &root)?;
-        if !clear_conversations {
-            conversation_history::remember_checkout(&data, &root, &workspace.main_root, workspace.stack_name.as_deref())?;
-        }
-        if stack {
-            if cleanup || force {
-                return Err("Stack worktree groups can only be deleted without force.".into());
-            }
-            let group = stack::GroupManagement::load(workspace, &root)?;
-            if expected_branch.as_deref() != Some(group.branch()) {
-                return Err("The saved group branch has changed. Open Delete worktree again.".into());
-            }
-            group.require_idle(&data, &state)?;
-            group.remove(&data, &projects)?;
-        } else {
-            for session in state.sessions.values().filter(|session| session.root == root) {
-                if session.process.is_open()? {
-                    return Err("This worktree still has an open Pi session. Close the blocking session and try again.".into());
-                }
-            }
-            let directory = worktrees_directory(&data, workspace)?;
-            let action = if cleanup { workspace::WorktreeAction::Cleanup } else { workspace::WorktreeAction::Delete };
-            if let workspace::WorktreeRemoval::NeedsForce(message) =
-                workspace::remove_worktree(workspace, &directory, &root, action, force, &projects)?
-            {
-                return Ok(WorktreeRemovalOutcome::NeedsForce { message });
-            }
-        }
-        state.sessions.retain(|_, session| session.root != root);
-        let (result, action) = if clear_conversations {
-            (fs::remove_dir_all(&conversations), "deletion")
-        } else {
-            (archive_conversations(&conversations), "archiving")
-        };
-        let warning = match result {
-            Ok(()) => None,
-            Err(error) if clear_conversations && error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => Some(format!(
-                "Worktree removed, but conversation {action} did not finish at {}: {error}",
-                conversations.display()
-            )),
-        };
-        Ok(WorktreeRemovalOutcome::Removed { warning })
     })
     .await
 }
@@ -468,11 +399,10 @@ async fn list_sessions(
                         for id in removed {
                             browser::remove_session(&app, &data, &workspace.main_root, &id);
                         }
-                        let mut sessions = load_sessions(&dir)?;
-                        // The pre-started session stays hidden until it is opened.
-                        let hidden = spare.and_then(session_pool::Spare::hidden_id);
-                        sessions.retain(|session| hidden != Some(session.id.as_str()));
-                        sessions
+                        visible_sessions(
+                            load_sessions(&dir)?,
+                            spare.and_then(session_pool::Spare::hidden_id),
+                        )
                     };
                     Ok(CheckoutSessions {
                         root,
@@ -511,8 +441,10 @@ async fn change_session_history(
     run_blocking(move || {
         let mut state = host.lock()?;
         let workspace = state.workspace()?;
+        state.require_checkout_available(&checkout)?;
         if checkout != workspace.root {
-            select_checkout(&checkout, workspace)?;
+            let checkout = select_checkout(&checkout, workspace)?;
+            state.require_workspace_available(&checkout)?;
         }
         let data = app_data(&app)?;
         let dir = workspace_sessions(&data, &checkout)?.join(&session_id);
@@ -934,7 +866,7 @@ fn main() {
             open_workspace,
             create_worktree,
             rename_worktree,
-            remove_worktree,
+            worktree_removal::remove_worktree,
             list_sessions,
             session_store::list_checkout_sessions,
             mention_sessions::list_mention_sessions,

@@ -3,11 +3,13 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { isDialogOpen } from "@/lib/modal";
 import { Button } from "../components/ui/button";
 import { InlineError } from "../components/ui/inline-error";
+import { Kbd } from "../components/ui/kbd";
 import {
   type ChatImage,
   IMAGE_ONLY_PROMPT,
   MAX_IMAGES,
 } from "../engine/chat-image";
+import { currentSuggestions } from "../engine/follow-up-suggestions";
 import { firstLoopStep } from "../engine/iterative-prompt";
 import {
   canCompose,
@@ -169,6 +171,26 @@ function SessionComposer({
   const canSaved =
     canMessage && canPersistConversation(state.workspace, session);
   const savedEditing = savedOpen && canSaved && !loopEditing;
+  const suggestions =
+    canMessage &&
+    !loop &&
+    !loopEditing &&
+    !savedEditing &&
+    !state.stopping &&
+    !state.error &&
+    !state.replyError &&
+    !state.steeringId
+      ? currentSuggestions(
+          state.items,
+          // A report can wake the parent without starting a new user request.
+          state.run?.prompt === "" ? 0 : state.run?.firstItem,
+          state.subagents,
+        )
+          ?.filter(
+            (action) => !state.queue.some((item) => item.text === action),
+          )
+          .slice(0, 3)
+      : undefined;
   function closeSaved() {
     setSavedOpen(false);
     requestAnimationFrame(() => prompt.current?.focus({ preventScroll: true }));
@@ -260,6 +282,19 @@ function SessionComposer({
       <form
         className="mx-auto max-w-3xl"
         onKeyDown={(event) => {
+          const suggestion = suggestions?.[Number(event.key) - 1];
+          if (
+            suggestion &&
+            event.altKey &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.shiftKey &&
+            !event.repeat
+          ) {
+            event.preventDefault();
+            pi.sendPrompt({ suggestion });
+            return;
+          }
           if (
             canSaved &&
             event.altKey &&
@@ -312,6 +347,32 @@ function SessionComposer({
         }}
       >
         <QueuedFollowUps pi={pi} supportsImages={supportsImages} />
+        {suggestions?.length ? (
+          <div
+            className="-mx-1 mb-1 flex max-h-36 flex-wrap items-center gap-1.5 overflow-y-auto p-1"
+            aria-live="polite"
+          >
+            <span className="text-xs text-muted-foreground">
+              {isRunning || state.queue.length
+                ? "Add to queue"
+                : "Suggested follow-ups"}
+            </span>
+            {suggestions.map((suggestion, index) => (
+              <Button
+                key={suggestion}
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-auto min-h-7 max-w-full py-1 text-left whitespace-normal"
+                aria-keyshortcuts={`Alt+${index + 1}`}
+                onClick={() => pi.sendPrompt({ suggestion })}
+              >
+                <span className="wrap-anywhere">{suggestion}</span>
+                <Kbd>Alt+{index + 1}</Kbd>
+              </Button>
+            ))}
+          </div>
+        ) : null}
         {modelSettingsError && (
           <InlineError
             compact

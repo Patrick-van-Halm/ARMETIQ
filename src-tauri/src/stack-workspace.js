@@ -6,7 +6,7 @@ import registerMemory from "./memory.js";
 import { registerSkillReader } from "./skill-reading.js";
 import coordinator from "./stack-coordinator.js";
 import { routeCheckout, sharedFileArgs, stackRoots } from "./stack-routing.js";
-import { createCheckoutRouter, instructionsLimit, invokeHelper, problem, toolResult } from "./stack-worker.js";
+import { createCheckoutRouter, loadRepositoryInstructions, problem, toolResult } from "./stack-worker.js";
 import { registerAudit, registerDiscoveryTools } from "./token-tools.js";
 import { readRule, scopeRule, testRule, turnRule } from "./tool-declarations.js";
 import { registerWorkspaceTools } from "./workspace-tools.js";
@@ -103,10 +103,8 @@ export default function (pi) {
       const { member } = repos.get(repo);
       let instructions = "";
       if (!searchAll && !instructed.has(repo)) {
-        const reply = await invokeHelper(member, "instructions", signal);
-        if (reply.isError) throw new Error(reply.text || "Could not load repository instructions.");
-        if (reply.text.length > instructionsLimit) throw new Error("Repository instructions exceed the instruction limit.");
-        if (reply.text.trim()) instructions = `Repository instructions for ${repo} only:\n${reply.text}`;
+        const text = await loadRepositoryInstructions(member, signal, "Could not load repository instructions.");
+        if (text.trim()) instructions = `Repository instructions for ${repo} only:\n${text}`;
         if (instructions && changesCheckout(name, args)) {
           instructed.add(repo);
           return { content: [{ type: "text", text: `Not run. Review these instructions before retrying.\n${instructions}` }], details: { stackRepo: repo }, isError: true };

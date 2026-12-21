@@ -28,7 +28,7 @@ Before declaring a code change complete:
 2. **Run the AI-slop gate.** Run `npm run check:slop`. It runs [`tools/max-file-lines.mjs`](tools/max-file-lines.mjs), then the latest aislop through `npx` with [`.aislop/config.yml`](.aislop/config.yml) and [`knip.json`](knip.json). It must exit 0. Fix new errors and warnings in affected code; file-size warnings are advisory. Suppress a false positive only with a scoped `aislop-ignore-next-line <rule> -- <reason>` comment or a config entry that explains why.
 3. **Validate affected UI in the running app.** For any change that affects the UI, run the app, exercise the changed user flows, and inspect how they look and behave. Check the normal path and any affected loading, empty, or error states. Resize the window to check for clipping or overlap. Use the Tauri app for flows that depend on native features. A passing build or static code review does not count as UI validation.
 
-4. **Benchmark tool changes.** When you add a model-facing tool in `src-tauri/src` or change its name, description, parameters or output, follow [`tools/benchmarks/AGENTS.md`](tools/benchmarks/AGENTS.md).
+4. **Benchmark tool changes.** When you add a model-facing tool in `src-tauri/src` or change its name, description, parameters or output, follow the [public harness benchmark protocol](tools/autoresearch/program.md#tool-change-gate).
 
 Run independent gates such as `npm run check:web` and `npm run check:slop` in parallel on the same final revision. Collect both results even if one fails. Serialize checks that compete for a native window or Cargo build lock.
 

@@ -4,8 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 
 const limit = 1000;
 const source = /\.(?:[cm]?[jt]sx?|rs)$/;
-const excluded =
-  /^(?:src-tauri\/gen|src-tauri\/target|specs|\.serena|\.playwright-mcp|tools\/benchmarks\/projects\/(?:fixtures|solutions|acceptance))\//;
+const excluded = /^(?:src-tauri\/gen|src-tauri\/target|specs|\.serena|\.playwright-mcp)\//;
 
 const files = execFileSync(
   "git",

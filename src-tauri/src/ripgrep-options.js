@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { getAgentDir, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { programFinder } from "./program-finder.js";
 import { redactTranscriptText } from "./transcript-redaction.js";
 
 const run = promisify(execFile);
@@ -110,16 +110,13 @@ export function isRipgrepReadError(stderr) {
   return typeof stderr === "string" && /^rg: [^\r\n]+ \(os error \d+\)(?:\r?\n|$)/.test(stderr);
 }
 
-export async function searchWithRipgrep(original, cwd, signal, exclusions = [], find = false) {
+export async function searchWithRipgrep(original, cwd, signal, { exclusions = [], find = false, workspace = cwd } = {}) {
   const fallback = !original.options?.length;
   const input = { ...original, options: normalizeOptions(original.options ?? []) };
   const invalid = input.options.find((option) => !supported(option));
   if (invalid !== undefined) return result(`Unsupported ripgrep option: ${invalid.split("=", 1)[0]}. Use --flag=value for values.`, true);
 
-  const executable = process.platform === "win32" ? "rg.exe" : "rg";
-  const searchDirs = [join(getAgentDir(), "bin"), ...(process.env.PATH ?? "").split(delimiter)];
-  const binary = searchDirs.filter(isAbsolute).map((dir) => join(dir, executable)).find(existsSync);
-  if (!binary) return result("Ripgrep not found. Install rg or retry without options.", true);
+  if (signal?.aborted) return result("Search cancelled.", true);
 
   const scope = input.path.replace(/^@/, "");
   // Pi expands these spellings before searching. Do not recover against a different path.
@@ -148,7 +145,10 @@ export async function searchWithRipgrep(original, cwd, signal, exclusions = [], 
       : formatRows(rebase(stdout, cwd, root), input.limit, bufferExceeded);
   };
   try {
+    const binary = programFinder(workspace).trustedExecutable("rg", join(getAgentDir(), "bin"));
+    if (!binary) return result("Ripgrep not found. Install rg or retry without options.", true);
     const directory = (await stat(path)).isDirectory();
+    signal?.throwIfAborted();
     const target = directory ? "." : `./${basename(path)}`;
     root = directory ? path : dirname(path);
     const { stdout } = await run(binary, [...command, "--", target], {

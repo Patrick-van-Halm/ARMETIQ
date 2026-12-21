@@ -10,11 +10,11 @@ export const astGrepSetup = "Structural search needs ast-grep on PATH (npm insta
 
 // Uses an installed ast-grep. npm's .cmd shim needs a shell, so its bundled executable is used instead.
 export function findAstGrep(cwd, path = process.env.PATH) {
-  const { directories, executable, outsideWorkspace } = programFinder(cwd, path);
+  const { directories, has, executable, outsideWorkspace } = programFinder(cwd, path);
   const direct = executable("ast-grep");
   if (direct) return direct;
   if (process.platform !== "win32") return undefined;
-  return directories.filter((dir) => outsideWorkspace(join(dir, "ast-grep.cmd"), constants.R_OK))
+  return directories.filter((dir) => has(dir, "ast-grep.cmd") && outsideWorkspace(join(dir, "ast-grep.cmd"), constants.R_OK))
     // Global installs keep the package beside the shim; local ones put the shim in node_modules/.bin.
     .flatMap((dir) => [join(dir, "node_modules", "@ast-grep", "cli", "ast-grep.exe"), join(dirname(dir), "@ast-grep", "cli", "ast-grep.exe")])
     .find((file) => outsideWorkspace(file, constants.X_OK));

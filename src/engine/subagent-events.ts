@@ -1,3 +1,4 @@
+import { splitSuggestions } from "./follow-up-suggestions";
 import {
   type FlowStage,
   type LiveSubagent,
@@ -106,6 +107,7 @@ export function readWorkerRun(value: unknown): SubagentRun | undefined {
     !Array.isArray(run.transcript)
   )
     return undefined;
+  const suggestions = new Set<string>();
   const transcript = run.transcript.flatMap<SubagentEntry>((value: unknown) => {
     const entry = record(value);
     if (typeof entry?.role !== "string" || typeof entry.text !== "string")
@@ -121,10 +123,16 @@ export function readWorkerRun(value: unknown): SubagentRun | undefined {
       (entry.role !== "tool" || !nested || typeof id !== "string" || !id)
     )
       return [];
+    // A reused worker retains its earlier assignments in the same transcript.
+    if (entry.role === "orchestrator") suggestions.clear();
+    const reply =
+      entry.role === "assistant" ? splitSuggestions(entry.text) : null;
+    for (const action of reply?.suggestions ?? subagent?.suggestions ?? [])
+      suggestions.add(action);
     return [
       {
         role: entry.role,
-        text: entry.text,
+        text: reply?.text ?? entry.text,
         ...(typeof id === "string" && id && { id }),
         ...(nested && { nested }),
         ...(subagent && { subagent }),
@@ -149,6 +157,7 @@ export function readWorkerRun(value: unknown): SubagentRun | undefined {
       caseName.trim() && { caseName: caseName.trim() }),
     ...(flow && { flow }),
     transcript,
+    ...(suggestions.size && { suggestions: [...suggestions] }),
   };
 }
 
@@ -193,6 +202,12 @@ export function readSubagentReport(value: unknown): SubagentReport | undefined {
     typeof report?.text !== "string"
   )
     return undefined;
+  // A long worker transcript may have been clipped before the final choices.
+  const reply = splitSuggestions(report.text);
+  if (reply.suggestions.length)
+    run.suggestions = [
+      ...new Set([...reply.suggestions, ...(run.suggestions ?? [])]),
+    ];
   // Session entries carry ISO timestamps; messages carry milliseconds.
   const { timestamp } = message;
   return {
@@ -206,7 +221,7 @@ export function readSubagentReport(value: unknown): SubagentReport | undefined {
             ? message.id
             : crypto.randomUUID(),
     status,
-    text: report.text,
+    text: reply.text,
     durationMs: readDuration(report.durationMs),
     run,
     sentAt: readTimestamp(
@@ -285,7 +300,9 @@ export function applySubagentNotice(
     lastProgressAt: localTime(data?.lastProgressAt) ?? previous?.lastProgressAt,
     result:
       previous?.result ??
-      (typeof data?.result === "string" ? data.result : undefined),
+      (typeof data?.result === "string"
+        ? splitSuggestions(data.result).text
+        : undefined),
     callId: typeof data?.callId === "string" ? data.callId : previous?.callId,
   });
 }

@@ -7,6 +7,7 @@
     "tools/bundle-web-html.mjs"
   ],
   "ignoreDependencies": [
+    "agent-desktop",
     "typebox",
     "@earendil-works/pi-ai",
     "@earendil-works/pi-coding-agent",

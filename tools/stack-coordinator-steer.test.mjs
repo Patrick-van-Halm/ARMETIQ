@@ -14,6 +14,7 @@ const fakeWorker = moduleUrl(`
   export * from ${JSON.stringify(new URL("stack-worker.js", source).href)};
   export const workers = new Map();
   export async function invokeHelper() { return { text: "" }; }
+  export async function loadRepositoryInstructions() { return ""; }
   export function delegate({ repo }, prompt, _model, _level, signal, run) {
     const { onReady } = run;
     const { promise, resolve, reject } = Promise.withResolvers();

@@ -98,12 +98,16 @@ async function removeWorktree(
   refreshSessions: (showLoading: boolean) => Promise<void>,
 ): Promise<WorktreeRemovalOutcome | { status: "blocked"; message: string }> {
   const state = readState();
-  if (!state.workspace || !canChangeSession(state))
+  if (
+    !state.workspace ||
+    !canChangeSession(state) ||
+    state.removingWorktrees.includes(root)
+  )
     return {
       status: "blocked",
       message: "Wait for the current action to finish and try again.",
     };
-  update((s) => ({ ...s, operation: "worktree" }));
+  update((s) => ({ ...s, removingWorktrees: [...s.removingWorktrees, root] }));
   try {
     const result = await invoke<WorktreeRemovalOutcome>("remove_worktree", {
       root,
@@ -124,7 +128,11 @@ async function removeWorktree(
       message: errorText(error, "Could not remove the worktree."),
     };
   } finally {
-    await refreshSessions(false);
-    update((s) => ({ ...s, operation: null }));
+    update((s) => ({
+      ...s,
+      removingWorktrees: s.removingWorktrees.filter((item) => item !== root),
+    }));
+    if (readState().workspace?.mainRoot === state.workspace.mainRoot)
+      void refreshSessions(false);
   }
 }

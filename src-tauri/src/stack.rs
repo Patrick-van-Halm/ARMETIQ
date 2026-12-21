@@ -59,6 +59,9 @@ pub struct Stack {
 #[derive(Deserialize, Serialize)]
 struct Group {
     branch: String,
+    // Existing folders retain the stack positions used to name them at creation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    slots: Vec<usize>,
     members: Vec<Member>,
 }
 
@@ -320,6 +323,7 @@ fn checkout_workspace(
         branch,
         initialized: false,
         linked: root != main,
+        nested: false,
         stack_name: Some(stack.name.clone()),
         stack_repos: members
             .iter()
@@ -401,6 +405,14 @@ fn named_file_members(members: Vec<Member>) -> Vec<(String, Member)> {
             }
             (name, member)
         })
+        .collect()
+}
+
+pub(crate) fn checkout_member_roots(root: &Path, main: &Path) -> Result<Vec<PathBuf>, String> {
+    let (stack, group) = snapshot(root, main)?;
+    group.map_or(stack.members, |group| group.members)
+        .iter()
+        .map(|member| virtual_member_root(&member.target, &member.path))
         .collect()
 }
 
@@ -653,6 +665,7 @@ pub fn create_worktrees(
         })
         .collect();
     let group = Group {
+        slots: Vec::new(),
         branch: branch.clone(),
         members: members
             .iter()

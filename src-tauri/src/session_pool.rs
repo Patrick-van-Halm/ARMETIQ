@@ -24,11 +24,12 @@ pub(crate) struct Spare {
 }
 
 impl Spare {
-    fn serves(&self, workspace: &Workspace) -> bool {
+    fn serves(&self, workspace: &Workspace, data: &Path) -> bool {
         self.session.root == workspace.root
             && self.session.main_root == workspace.main_root
             && self.workspace.stack_name == workspace.stack_name
             && self.session.process.is_open().unwrap_or(false)
+            && !self.session.process.has_stale_agent_pin(data)
     }
 
     pub(crate) fn dir(&self) -> &Path {
@@ -84,9 +85,10 @@ pub(crate) fn claim(
     state: &mut HostState,
     workspace: &Workspace,
     resume_id: Option<&str>,
+    data: &Path,
 ) -> Option<String> {
     let spare = state.spare.take_if(|spare| {
-        spare.serves(workspace)
+        spare.serves(workspace, data)
             && !state.sessions.contains_key(&spare.id)
             && match resume_id {
                 Some(id) => spare.resume && spare.id == id,
@@ -147,7 +149,23 @@ fn prepare_restore(app: &AppHandle) -> Result<(), String> {
     }
     let data = app_data(app)?;
     if let Some((workspace, Some(id))) = restore_workspace(&data, None)? {
+        state.require_workspace_available(&workspace)?;
         state.spare = Some(start(app, &workspace, Some(id))?);
+    }
+    Ok(())
+}
+
+pub(crate) fn invalidate_agent_pins(app: &AppHandle, data: &Path) -> Result<(), String> {
+    let host = app.state::<Host>();
+    let mut state = host.lock()?;
+    let stale = state
+        .spare
+        .take_if(|spare| spare.session.process.has_stale_agent_pin(data));
+    let replace = stale.is_some() && state.workspace.is_some();
+    drop(state);
+    discard(stale);
+    if replace {
+        refill(app);
     }
     Ok(())
 }
@@ -169,6 +187,7 @@ pub(crate) fn reset(app: &AppHandle) {
 }
 
 fn fill(app: &AppHandle, replace: bool) -> Result<(), String> {
+    let data = app_data(app)?;
     let host = app.state::<Host>().inner().clone();
     let mut guard = host.lock()?;
     let state = &mut *guard;
@@ -177,7 +196,7 @@ fn fill(app: &AppHandle, replace: bool) -> Result<(), String> {
             || !state
                 .workspace
                 .as_ref()
-                .is_some_and(|workspace| !spare.resume && spare.serves(workspace))
+                .is_some_and(|workspace| !spare.resume && spare.serves(workspace, &data))
     });
     let result = match (&state.spare, &state.workspace) {
         (None, Some(workspace)) => {

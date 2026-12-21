@@ -6,20 +6,35 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct Route {
     agent: String,
     validators: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Flow {
-    Routes { routes: Vec<Route> },
-    Legacy { stages: Vec<Vec<String>> },
+    Routes {
+        routes: Vec<Route>,
+        #[serde(
+            default,
+            rename = "unlinkedValidators",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        unlinked_validators: Vec<String>,
+    },
+    Legacy {
+        stages: Vec<Vec<String>>,
+    },
 }
 
 impl Flow {
     pub(super) fn validate(&mut self, cases: &mut [Case]) -> Result<(), String> {
         match self {
             Self::Legacy { stages } => validate_stages(stages, cases),
-            Self::Routes { routes } => validate_routes(routes, cases),
+            Self::Routes {
+                routes,
+                unlinked_validators,
+            } => validate_routes(routes, unlinked_validators, cases),
         }
     }
 
@@ -44,21 +59,30 @@ impl Flow {
                 routes.push(Route {
                     agent: name.clone(),
                     validators: Vec::new(),
+                    next: None,
                 });
             }
         }
         for case in cases {
             case.validates = None;
         }
-        *self = Self::Routes { routes };
+        *self = Self::Routes {
+            routes,
+            unlinked_validators: Vec::new(),
+        };
         Ok(())
     }
 }
 
-fn validate_routes(routes: &mut [Route], cases: &[Case]) -> Result<(), String> {
+fn validate_routes(
+    routes: &mut [Route],
+    unlinked_validators: &mut [String],
+    cases: &[Case],
+) -> Result<(), String> {
     let names: HashSet<_> = cases.iter().map(|case| case.name.as_str()).collect();
     let mut agents = HashSet::new();
     let mut validators = HashSet::new();
+    let mut successors = HashMap::new();
     for route in routes {
         route.agent = route.agent.trim().to_owned();
         if !names.contains(route.agent.as_str()) || !agents.insert(route.agent.as_str()) {
@@ -66,6 +90,10 @@ fn validate_routes(routes: &mut [Route], cases: &[Case]) -> Result<(), String> {
                 "Missing or duplicate workflow agent '{}'.",
                 route.agent
             ));
+        }
+        if let Some(next) = &mut route.next {
+            *next = next.trim().to_owned();
+            successors.insert(route.agent.as_str(), next.as_str());
         }
         let mut seen = HashSet::new();
         for name in &mut route.validators {
@@ -79,14 +107,21 @@ fn validate_routes(routes: &mut [Route], cases: &[Case]) -> Result<(), String> {
             validators.insert(name.as_str());
         }
     }
-    if agents.is_empty()
+    for name in unlinked_validators {
+        *name = name.trim().to_owned();
+        if !names.contains(name.as_str()) || !validators.insert(name.as_str()) {
+            return Err(format!(
+                "Missing, duplicate, or already linked validator '{name}'."
+            ));
+        }
+    }
+    if (agents.is_empty() && validators.is_empty())
         || !agents.is_disjoint(&validators)
         || agents.len() + validators.len() != cases.len()
     {
-        return Err(
-            "Assign each case as either an agent or a validator on at least one route.".into(),
-        );
+        return Err("Assign each case as either an agent or a validator.".into());
     }
+    validate_successors(successors, &agents)?;
     for case in cases {
         if case.validates.is_some() {
             return Err(
@@ -104,6 +139,28 @@ fn validate_routes(routes: &mut [Route], cases: &[Case]) -> Result<(), String> {
                     ));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_successors(
+    mut successors: HashMap<&str, &str>,
+    agents: &HashSet<&str>,
+) -> Result<(), String> {
+    for &start in agents {
+        let mut agent = start;
+        let mut path = HashSet::new();
+        // A removed edge was either checked on a previous walk or belongs to this path.
+        while let Some(next) = successors.remove(agent) {
+            if !agents.contains(next) {
+                return Err(format!("Next step '{next}' for '{agent}' is not an agent."));
+            }
+            path.insert(agent);
+            if path.contains(next) {
+                return Err(format!("Next steps form a cycle through '{next}'."));
+            }
+            agent = next;
         }
     }
     Ok(())
@@ -207,12 +264,69 @@ mod tests {
             ("Design", json!(["Missing"])),
         ] {
             let mut invalid = flow.clone();
-            let Flow::Routes { routes } = &mut invalid else {
+            let Flow::Routes { routes, .. } = &mut invalid else {
                 unreachable!()
             };
             routes[0].agent = agent.into();
             routes[0].validators = serde_json::from_value(validators).unwrap();
             assert!(invalid.validate(&mut cases).is_err());
+        }
+    }
+
+    #[test]
+    fn next_steps_persist_and_must_form_acyclic_agent_paths() {
+        let mut cases: Vec<Case> = ["Design", "Build", "Docs", "Review", "Verify"]
+            .into_iter()
+            .map(|name| serde_json::from_value(json!({"name":name,"description":name,"provider":"local","id":"test","effort":"off"})).unwrap())
+            .collect();
+        let mut wire = json!({"routes":[
+            {"agent":"Design","validators":["Review","Verify"],"next":" Build "},
+            {"agent":"Build","validators":[],"next":"Docs"},
+            {"agent":"Docs","validators":[]}
+        ]});
+        let mut flow: Flow = serde_json::from_value(wire.clone()).unwrap();
+        flow.validate(&mut cases).unwrap();
+        wire["routes"][0]["next"] = json!("Build");
+        assert_eq!(serde_json::to_value(&flow).unwrap(), wire);
+
+        for (route, target) in [(0, "Review"), (0, "Missing"), (0, "Design"), (2, "Design")] {
+            let mut invalid = wire.clone();
+            invalid["routes"][route]["next"] = json!(target);
+            let mut flow: Flow = serde_json::from_value(invalid.clone()).unwrap();
+            assert!(flow.validate(&mut cases).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn unlinked_validators_persist_without_routes_and_must_be_exclusive() {
+        let mut cases: Vec<Case> = ["Review", "Verify"]
+            .into_iter()
+            .map(|name| serde_json::from_value(json!({"name":name,"description":name,"provider":"local","id":"test","effort":"off"})).unwrap())
+            .collect();
+        let mut flow: Flow =
+            serde_json::from_value(json!({"routes":[],"unlinkedValidators":[" Review ","Verify"]}))
+                .unwrap();
+        flow.validate(&mut cases).unwrap();
+        assert_eq!(
+            serde_json::to_value(&flow).unwrap(),
+            json!({"routes":[],"unlinkedValidators":["Review","Verify"]})
+        );
+
+        let mixed =
+            json!({"routes":[{"agent":"Review","validators":[]}],"unlinkedValidators":["Verify"]});
+        let mut flow: Flow = serde_json::from_value(mixed.clone()).unwrap();
+        flow.validate(&mut cases).unwrap();
+        assert_eq!(serde_json::to_value(&flow).unwrap(), mixed);
+
+        for invalid in [
+            json!({"routes":[],"unlinkedValidators":["Review"]}),
+            json!({"routes":[],"unlinkedValidators":["Review","Verify","Unknown"]}),
+            json!({"routes":[],"unlinkedValidators":["Review","Verify"," Review "]}),
+            json!({"routes":[{"agent":"Review","validators":[]}],"unlinkedValidators":["Review","Verify"]}),
+            json!({"routes":[{"agent":"Review","validators":["Verify"]}],"unlinkedValidators":["Verify"]}),
+        ] {
+            let mut flow: Flow = serde_json::from_value(invalid.clone()).unwrap();
+            assert!(flow.validate(&mut cases).is_err(), "{invalid}");
         }
     }
 }

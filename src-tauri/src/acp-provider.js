@@ -57,7 +57,8 @@ export function createAcpProvider(agent) {
     return state.starting;
   }
 
-  async function open(request, messages, signal) {
+  async function open(request, signal, shared = false) {
+    const { messages } = request;
     const connection = await connect(signal);
     signal?.throwIfAborted();
     const session = new AcpSession({ connection, tools: request.tools, toolServer });
@@ -75,12 +76,14 @@ export function createAcpProvider(agent) {
         });
         await agent.configure?.(connection, session.sessionId, request);
       });
+      // Record what was sent, not what the mutable transcript contains after relay.
+      const seen = shared ? messages.map(fingerprint) : null;
+      session.prompt(firstPrompt(messages, takesSystemPrompt ? "" : system, capabilities?.promptCapabilities?.image, agent.toolCallName));
+      return { session, seen };
     } catch (error) {
       session.close();
       throw error;
     }
-    session.prompt(firstPrompt(messages, takesSystemPrompt ? "" : system, capabilities?.promptCapabilities?.image, agent.toolCallName));
-    return session;
   }
 
   function continuationReason(current, signature, messages, users, results) {
@@ -106,18 +109,21 @@ export function createAcpProvider(agent) {
     const users = added.filter((message) => message.role === "user");
     usage.armetiqContinuation = continuationReason(current, signature, messages, users, results);
     if (usage.armetiqContinuation === "continued") {
+      // Reuse the prefix just validated against this request, not message identities.
+      const seen = state.seen.concat(added.map(fingerprint));
       for (const message of added) {
         if (message.role === "toolResult") current.answer(message.toolCallId, toolResult(message));
       }
       const acceptsImages = current.connection.info.agentCapabilities?.promptCapabilities?.image;
       if (users.length) current.prompt(users.flatMap((message) => promptContent(message.content, acceptsImages)));
-      return { session: current, shared: true };
+      return { session: current, seen };
     }
     current?.close();
     state.session = null;
-    state.session = await open(request, messages, signal);
+    const lease = await open(request, signal, true);
+    state.session = lease.session;
     state.signature = signature;
-    return { session: state.session, shared: true };
+    return lease;
   }
 
   function streamSimple(requestModel, context, options) {
@@ -162,14 +168,16 @@ export function createAcpProvider(agent) {
           lease = await prepare(payload, options?.signal, output.usage);
         } else {
           output.usage.armetiqContinuation = isolatedReason;
-          lease = { session: await open(payload, payload.messages, options?.signal), shared: false };
+          lease = await open(payload, options?.signal);
         }
         options?.signal?.addEventListener("abort", abort, { once: true });
         options?.signal?.throwIfAborted();
         stream.push({ type: "start", partial: output });
         await relay(lease.session, payload, output, stream, requestModel.contextWindow);
-        if (lease.shared) state.seen = [...payload.messages, output].map(fingerprint);
-        else lease.session.close();
+        if (lease.seen) {
+          lease.seen.push(fingerprint(output));
+          state.seen = lease.seen;
+        } else lease.session.close();
         stream.push({ type: "done", reason: output.stopReason, message: output });
       } catch (error) {
         // A failed session cannot be trusted to match the transcript, so the next turn replays it.

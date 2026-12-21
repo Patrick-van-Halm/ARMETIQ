@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::workspace::WorktreeRemoval;
+
 fn git(runner: &Runner<'_>, cwd: &str, args: &[&str]) -> String {
     text(runner.git(cwd, args).unwrap())
         .unwrap()
@@ -82,18 +84,17 @@ fn assert_group_refuses_unsafe_changes(
             .unwrap_err()
             .contains("untracked")
     );
-    assert!(
-        edit.remove(data, &Projects::new())
-            .unwrap_err()
-            .contains("untracked")
-    );
+    assert!(matches!(
+        edit.remove(data, &Projects::new(), false).unwrap(),
+        WorktreeRemoval::NeedsForce(message) if message.contains("untracked")
+    ));
     assert_eq!(git(runner, first, &["branch", "--show-current"]), "feature");
     assert_eq!(fs::read_to_string(&untracked).unwrap(), "keep me");
     fs::remove_file(untracked).unwrap();
 
     git(runner, last, &["switch", "older"]);
     assert!(
-        edit.remove(data, &Projects::new())
+        edit.remove(data, &Projects::new(), true)
             .unwrap_err()
             .contains("registration or checked-out branch")
     );
@@ -110,7 +111,7 @@ fn assert_group_refuses_unsafe_changes(
     let unrelated = Path::new(last).join("unrelated");
     fs::write(&unrelated, "leave this folder alone").unwrap();
     assert!(
-        edit.remove(data, &Projects::new())
+        edit.remove(data, &Projects::new(), true)
             .unwrap_err()
             .contains("another worktree")
     );
@@ -199,7 +200,7 @@ fn selective_group_uses_requested_bases_and_preserves_work_when_managed() {
     assert_eq!(git(&runner, last, &["branch", "--show-current"]), "renamed");
     let edit = GroupManagement::load(&main, &root).unwrap();
     assert_eq!(edit.branch(), "renamed");
-    edit.remove(data, &Projects::new()).unwrap();
+    edit.remove(data, &Projects::new(), false).unwrap();
     assert!(!root.join(GROUP).exists() && !Path::new(first).exists() && !Path::new(last).exists());
     for index in [0, 2] {
         assert!(
@@ -215,6 +216,75 @@ fn selective_group_uses_requested_bases_and_preserves_work_when_managed() {
 }
 
 #[test]
+fn force_removes_saved_group_after_branch_loss_without_deleting_surviving_refs() {
+    let fixture = tempfile::tempdir().unwrap();
+    let data = fixture.path();
+    let runner = Runner {
+        target: &Target::Local,
+        trust_dir: data,
+    };
+    let stack = save(data, "Fixture", &fixture_members(&runner)).unwrap();
+    let main = open(data, &stack.id).unwrap();
+    let projects = Projects::new();
+    let root = create_worktrees(data, &main, "example", "feature", "", None, &projects).unwrap();
+    let (_, Some(group)) = snapshot(&root, &main.root).unwrap() else {
+        panic!("group not saved")
+    };
+    let [dangling, detached, dirty] = group.members.as_slice() else {
+        panic!("expected three checkouts")
+    };
+    let edit = GroupManagement::load(&main, &root).unwrap();
+    git(&runner, &detached.path, &["switch", "--detach"]);
+    assert!(edit.remove(data, &projects, true).is_err());
+    for member in [dangling, detached] {
+        git(
+            &runner,
+            &member.path,
+            &["update-ref", "-d", "refs/heads/feature"],
+        );
+    }
+    let untracked = Path::new(&dirty.path).join("artifact.txt");
+    fs::write(&untracked, "keep until confirmed").unwrap();
+    let WorktreeRemoval::NeedsForce(message) = edit.remove(data, &projects, false).unwrap() else {
+        panic!("removal should need confirmation")
+    };
+    assert!(message.contains("branch no longer exists"), "{message}");
+    assert!(message.contains("detached"), "{message}");
+    assert!(message.contains("untracked"), "{message}");
+    assert!(root.join(GROUP).is_file());
+    assert!(
+        group
+            .members
+            .iter()
+            .all(|member| Path::new(&member.path).is_dir())
+    );
+    assert_eq!(
+        fs::read_to_string(&untracked).unwrap(),
+        "keep until confirmed"
+    );
+
+    assert!(matches!(
+        edit.remove(data, &projects, true),
+        Ok(WorktreeRemoval::Removed)
+    ));
+    assert!(!root.join(GROUP).exists());
+    assert!(
+        group
+            .members
+            .iter()
+            .all(|member| !Path::new(&member.path).exists())
+    );
+    assert_eq!(
+        git(
+            &runner,
+            &stack.members[2].path,
+            &["branch", "--list", "--format=%(refname:short)", "feature"],
+        ),
+        "feature"
+    );
+}
+
+#[test]
 fn editing_stack_membership_preserves_groups_and_skill_scopes() {
     let folder = tempfile::tempdir().unwrap();
     let data = folder.path();
@@ -226,19 +296,26 @@ fn editing_stack_membership_preserves_groups_and_skill_scopes() {
     let main = open(data, &before.id).unwrap();
     let dir = main.root.clone();
     let group = create_selected_group(data, &main);
-    let mut state = crate::HostState {
-        workspace: Some(main.clone()),
-        ..Default::default()
-    };
+    let host = crate::Host::default();
+    host.lock().unwrap().workspace = Some(main.clone());
+    let projects = Projects::new();
     let remaining = || vec![before.members[0].clone(), before.members[2].clone()];
-    let mut apply = |members| {
-        membership::apply(data, &dir, &before.id, &before.members, members, &mut state)
+    let apply = |members| {
+        membership::apply(
+            data,
+            &dir,
+            &before.id,
+            &before.members,
+            members,
+            membership::Edit {
+                host: &host,
+                projects: &projects,
+                force: false,
+                app: None,
+            },
+        )
     };
-    assert!(matches!(apply(remaining()), Err(err) if err.contains("used by a stack worktree")));
-    GroupManagement::load(&main, &group)
-        .unwrap()
-        .remove(data, &Projects::new())
-        .unwrap();
+    let original = checkout(&group, &dir).unwrap();
 
     let settings = data.join("skill-settings.json");
     fs::write(
@@ -255,13 +332,121 @@ fn editing_stack_membership_preserves_groups_and_skill_scopes() {
 
     fs::remove_dir_all(&before.members[1].path).unwrap();
     let members = membership::resolve_members(data, remaining().iter()).unwrap();
-    let (after, changed) = apply(members).unwrap();
-    assert!(changed);
+    let membership::StackUpdate::Saved(after) = apply(members).unwrap() else {
+        panic!("Shifting a repository must not require force")
+    };
+    let shifted = checkout(&group, &dir).unwrap();
+    assert_eq!(
+        shifted.stack_members[1].root,
+        original.stack_members[1].root
+    );
+    GroupManagement::load(&main, &group)
+        .unwrap()
+        .remove(data, &projects, false)
+        .unwrap();
     assert_eq!((&after.id, &after.name), (&before.id, &before.name));
     assert_eq!(after.members, remaining());
     assert!(matches!(apply(remaining()), Err(err) if err.contains("repositories have changed")));
-    assert_eq!(state.workspace.unwrap().stack_members.len(), 2);
+    assert_eq!(
+        host.lock()
+            .unwrap()
+            .workspace
+            .as_ref()
+            .unwrap()
+            .stack_members
+            .len(),
+        2
+    );
     assert_eq!(list(data).unwrap()[0].members, after.members);
+}
+
+#[test]
+fn stack_edit_removes_only_dropped_checkouts_after_preflighting_all_groups() {
+    let fixture = tempfile::tempdir().unwrap();
+    let data = fixture.path();
+    let runner = Runner {
+        target: &Target::Local,
+        trust_dir: data,
+    };
+    let before = save(data, "Fixture", &fixture_members(&runner)).unwrap();
+    let main = open(data, &before.id).unwrap();
+    let host = crate::Host::default();
+    host.lock().unwrap().workspace = Some(main.clone());
+    let projects = Projects::new();
+    let group = create_selected_group(data, &main);
+    let worktrees = checkout(&group, &main.root).unwrap().stack_members;
+    let single = create_worktrees(
+        data,
+        &main,
+        "single",
+        "only",
+        "",
+        Some(WorktreeSelection {
+            checkout: main.root.clone(),
+            members: vec![WorktreeMemberSelection {
+                index: 0,
+                base: String::new(),
+            }],
+        }),
+        &projects,
+    )
+    .unwrap();
+    let only = checkout(&single, &main.root)
+        .unwrap()
+        .stack_members
+        .remove(0)
+        .root;
+    fs::write(only.join("local.txt"), "untracked").unwrap();
+    let kept = &worktrees[1].root;
+    fs::write(kept.join("keep.txt"), "untouched").unwrap();
+    let apply = |force| {
+        membership::apply(
+            data,
+            &main.root,
+            &before.id,
+            &before.members,
+            before.members[1..].to_vec(),
+            membership::Edit {
+                host: &host,
+                projects: &projects,
+                force,
+                app: None,
+            },
+        )
+    };
+    assert!(matches!(
+        apply(false).unwrap(),
+        membership::StackUpdate::Confirmation(_)
+    ));
+    assert!(worktrees[0].root.is_dir() && only.join("local.txt").is_file());
+    assert_eq!(list(data).unwrap()[0].members, before.members);
+    assert!(matches!(
+        apply(true).unwrap(),
+        membership::StackUpdate::Saved(_)
+    ));
+    assert!(!worktrees[0].root.exists() && !only.exists() && !single.join(GROUP).exists());
+    let remaining = checkout(&group, &main.root).unwrap().stack_members;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(&remaining[0].root, kept);
+    assert_eq!(
+        fs::read_to_string(kept.join("keep.txt")).unwrap(),
+        "untouched"
+    );
+    GroupManagement::load(&main, &group).unwrap();
+    assert_eq!(
+        git(
+            &runner,
+            &before.members[0].path,
+            &[
+                "branch",
+                "--list",
+                "--format=%(refname:short)",
+                "feature",
+                "only"
+            ]
+        ),
+        "feature\nonly"
+    );
 }
 
 #[test]
@@ -299,7 +484,7 @@ fn group_lifecycle_uses_original_member_settings_and_stops_before_removal_on_fai
     assert!(!group.stack_members[2].root.join("setup.txt").exists());
 
     let edit = GroupManagement::load(&main, &root).unwrap();
-    let error = edit.remove(data, &projects).unwrap_err();
+    let error = edit.remove(data, &projects, false).unwrap_err();
     assert!(
         error.contains("Before-remove command on line 1 failed"),
         "{error}"
@@ -313,5 +498,5 @@ fn group_lifecycle_uses_original_member_settings_and_stops_before_removal_on_fai
                 .iter()
                 .all(|member| member.root.is_dir())
     );
-    edit.remove(data, &Projects::new()).unwrap();
+    edit.remove(data, &Projects::new(), false).unwrap();
 }

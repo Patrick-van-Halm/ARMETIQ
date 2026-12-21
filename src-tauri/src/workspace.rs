@@ -16,12 +16,43 @@ pub struct Workspace {
     pub branch: Option<String>,
     pub initialized: bool,
     pub linked: bool,
+    #[serde(skip)]
+    pub(crate) nested: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_name: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stack_repos: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stack_members: Vec<StackMember>,
+}
+
+impl Workspace {
+    pub(crate) fn project(
+        selected_path: PathBuf,
+        checkout_root: PathBuf,
+        main_root: PathBuf,
+        branch: Option<String>,
+        initialized: bool,
+    ) -> Self {
+        // Git discovers the enclosing checkout, but project and session paths stay local.
+        let nested = selected_path != checkout_root;
+        Self {
+            linked: !nested && checkout_root != main_root,
+            nested,
+            root: selected_path.clone(),
+            main_root: if nested {
+                selected_path.clone()
+            } else {
+                main_root
+            },
+            selected_path,
+            branch,
+            initialized,
+            stack_name: None,
+            stack_repos: Vec::new(),
+            stack_members: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -98,6 +129,9 @@ pub fn create_worktree(
     prefix: &str,
     projects: &Projects,
 ) -> Result<PathBuf, String> {
+    if workspace.nested {
+        return Err("Open the repository root to create a worktree.".into());
+    }
     let name = name.trim();
     let name = if name.is_empty() {
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -264,16 +298,20 @@ pub struct Checkout {
     pub locked: bool,
 }
 
+#[derive(Debug)]
 pub enum WorktreeRemoval {
     Removed,
     NeedsForce(String),
 }
+
+pub(crate) const MISSING_WORKTREE_BRANCH: &str = "This worktree's branch no longer exists. Copy any files you want to keep before deleting it.";
 
 pub fn remove_worktree(
     workspace: &Workspace,
     directory: &Path,
     root: &Path,
     action: WorktreeAction,
+    expected_branch: Option<&str>,
     force: bool,
     projects: &Projects,
 ) -> Result<WorktreeRemoval, String> {
@@ -281,7 +319,7 @@ pub fn remove_worktree(
         return Err("Switch to Main or another checkout before deleting this worktree.".into());
     }
     let main = open_checkout(&workspace.main_root, &workspace.main_root)?;
-    let validate = || -> Result<(), String> {
+    let validate = || -> Result<Option<String>, String> {
         let registered = list_checkouts(&main, directory)?
             .into_iter()
             .find(|checkout| checkout.root == root && checkout.worktree_action == Some(action))
@@ -291,8 +329,25 @@ pub fn remove_worktree(
         if registered.locked {
             return Err("This worktree is locked in Git. Unlock it before removing it.".into());
         }
+        let branch = if action == WorktreeAction::Delete {
+            let checkout = open_checkout(root, &workspace.main_root)?;
+            if !checkout.linked {
+                return Err("Only linked worktrees can be deleted.".into());
+            }
+            checkout.branch
+        } else {
+            registered.branch.clone()
+        };
+        if registered
+            .branch
+            .as_ref()
+            .is_some_and(|registered| branch.as_ref() != Some(registered))
+            || expected_branch.is_some_and(|expected| branch.as_deref() != Some(expected))
+        {
+            return Err("The worktree branch changed. Reopen the dialog and try again.".into());
+        }
         // A detached checkout is safe to remove only when its commit is kept by a branch or tag.
-        if registered.branch.is_none()
+        if branch.is_none()
             && (action == WorktreeAction::Cleanup
                 || checked_git(
                     root,
@@ -309,12 +364,9 @@ pub fn remove_worktree(
         {
             return Err("ARMETIQ cannot remove this detached worktree because its commit is not on any branch or tag. Create a branch for it first.".into());
         }
-        if action == WorktreeAction::Delete && !open_checkout(root, &workspace.main_root)?.linked {
-            return Err("Only linked worktrees can be deleted.".into());
-        }
-        Ok(())
+        Ok(branch)
     };
-    validate()?;
+    let mut branch = validate()?;
     let path = if ssh(root) {
         crate::remote_server::ssh_worktrees::linux_path(root)?
     } else {
@@ -323,15 +375,26 @@ pub fn remove_worktree(
             .to_owned()
     };
     let path = path.as_str();
-    let remove = || checked_git(&main.root, &["worktree", "remove", "--", path]);
     if action == WorktreeAction::Cleanup {
-        remove()?;
+        checked_git(&main.root, &["worktree", "remove", "--", path])?;
         return Ok(WorktreeRemoval::Removed);
     }
     // A force retry confirms the normal attempt, which already ran the configured cleanup.
     if !force && Lifecycle::new(projects, &workspace.main_root, None).before_remove(root)? {
-        validate()?;
+        branch = validate()?;
     }
+    let missing_branch = if let Some(branch) = branch {
+        let reference = format!("refs/heads/{branch}");
+        let args = ["show-ref", "--verify", "--quiet", &reference];
+        let output = git(root, &args)?;
+        match output.status.code() {
+            Some(0) => false,
+            Some(1) if output.stderr.is_empty() => true,
+            _ => return Err(git_error(&args, &output)),
+        }
+    } else {
+        false
+    };
     // Git's non-forced removal still deletes ignored files, so check those too.
     let status = checked_git(
         root,
@@ -344,23 +407,31 @@ pub fn remove_worktree(
             "--ignore-submodules=none",
         ],
     )?;
-    let failure = if status.stdout.is_empty() {
-        match remove() {
-            Ok(_) => return Ok(WorktreeRemoval::Removed),
-            Err(error) => error,
-        }
+    let risk = if missing_branch {
+        Some(MISSING_WORKTREE_BRANCH)
+    } else if !status.stdout.is_empty() {
+        Some("This worktree has changes or extra files. Commit or move them before deleting it. Ignored files count too.")
     } else {
-        "This worktree has changes or extra files. Commit or move them before deleting it. Ignored files count too.".into()
+        None
     };
-    if !force {
-        return Ok(WorktreeRemoval::NeedsForce(failure));
-    }
-    // A single --force still respects Git's worktree lock.
-    checked_git(&main.root, &["worktree", "remove", "--force", "--", path])?;
+    match (force, risk) {
+        (false, Some(message)) => return Ok(WorktreeRemoval::NeedsForce(message.into())),
+        // A single --force still respects Git's worktree lock.
+        (true, Some(_)) => checked_git(&main.root, &["worktree", "remove", "--force", "--", path])?,
+        (_, None) => checked_git(&main.root, &["worktree", "remove", "--", path])?,
+    };
     Ok(WorktreeRemoval::Removed)
 }
 
 pub fn list_checkouts(workspace: &Workspace, directory: &Path) -> Result<Vec<Checkout>, String> {
+    if workspace.nested {
+        return Ok(vec![Checkout {
+            root: workspace.root.clone(),
+            branch: head_branch(&workspace.root)?,
+            worktree_action: None,
+            locked: false,
+        }]);
+    }
     if ssh(&workspace.root) {
         return crate::remote_server::ssh_worktrees::checkouts(workspace, directory);
     }
@@ -484,24 +555,20 @@ fn resolve(path: &Path, missing: MissingRepo) -> Result<Workspace, String> {
 
     let git_dir = git_directory(&selected_path, "--absolute-git-dir")?;
     let common_dir = git_directory(&selected_path, "--git-common-dir")?;
-    let linked = git_dir != common_dir;
-    let main_root = if linked {
-        main_worktree(&root, &common_dir)?
+    let main_root = if git_dir != common_dir {
+        main_worktree(&selected_path, &root, &common_dir)?
     } else {
         root.clone()
     };
 
-    Ok(Workspace {
-        branch: head_branch(&root)?,
+    let branch = head_branch(&selected_path)?;
+    Ok(Workspace::project(
         selected_path,
         root,
         main_root,
+        branch,
         initialized,
-        linked,
-        stack_name: None,
-        stack_repos: Vec::new(),
-        stack_members: Vec::new(),
-    })
+    ))
 }
 
 /// The checkout's current local branch, or `None` for a detached HEAD.
@@ -613,8 +680,8 @@ fn linked_worktree_path(record: &[&[u8]]) -> Option<PathBuf> {
     worktree_path(record).ok()
 }
 
-fn main_worktree(root: &Path, common_dir: &Path) -> Result<PathBuf, String> {
-    let output = checked_git(root, &["worktree", "list", "--porcelain", "-z"])?;
+fn main_worktree(selected: &Path, root: &Path, common_dir: &Path) -> Result<PathBuf, String> {
+    let output = checked_git(selected, &["worktree", "list", "--porcelain", "-z"])?;
     let fields: Vec<_> = output.stdout.split(|&byte| byte == 0).collect();
     let mut records = fields.split(|field| field.is_empty());
     let main = records
@@ -788,208 +855,4 @@ fn git_error(args: &[&str], output: &Output) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn path_search_lists_nested_folders_once_and_respects_git_ignores() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path();
-        assert_eq!(open(root, false).unwrap_err(), NOT_GIT_REPOSITORY);
-        assert!(!root.join(".git").exists());
-        open(root, true).unwrap();
-        fs::create_dir_all(root.join("src/my folder")).unwrap();
-        fs::create_dir(root.join("ignored")).unwrap();
-        fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
-        for path in [
-            "src/my folder/one.rs",
-            "src/my folder/two.rs",
-            "ignored/one.rs",
-        ] {
-            fs::write(root.join(path), "").unwrap();
-        }
-
-        assert_eq!(
-            find_paths(root, "FOLDER").unwrap(),
-            [
-                "src/my folder/",
-                "src/my folder/one.rs",
-                "src/my folder/two.rs"
-            ]
-        );
-        assert_eq!(
-            find_paths(root, "src\\").unwrap(),
-            [
-                "src/",
-                "src/my folder/",
-                "src/my folder/one.rs",
-                "src/my folder/two.rs"
-            ]
-        );
-        assert!(find_paths(root, "ignored").unwrap().is_empty());
-    }
-
-    #[test]
-    fn worktree_folder_and_prefixed_branch_are_separate() {
-        let fixture = tempfile::tempdir().unwrap();
-        let main = fixture.path().join("main");
-        let directory = fixture.path().join("worktrees");
-        fs::create_dir(&main).unwrap();
-        let workspace = open(&main, true).unwrap();
-        checked_git(
-            &main,
-            &[
-                "-c",
-                "user.name=Armetiq Test",
-                "-c",
-                "user.email=armetiq@example.invalid",
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "Fixture",
-            ],
-        )
-        .unwrap();
-
-        let projects = Projects::new();
-        create_worktree(
-            &workspace, &directory, "login", "fix/auth", "team/", &projects,
-        )
-        .unwrap();
-        create_worktree(&workspace, &directory, "docs", "", "team/", &projects).unwrap();
-        create_worktree(&workspace, &directory, "", "", "team/", &projects).unwrap();
-
-        let branch_at = |folder: &str| open(&directory.join(folder), true).unwrap().branch.unwrap();
-        assert_eq!(branch_at("login"), "team/fix/auth");
-        assert_eq!(branch_at("docs"), "team/docs");
-        let generated = fs::read_dir(&directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .find(|folder| folder.starts_with("armetiq-"))
-            .unwrap();
-        assert_eq!(branch_at(&generated), format!("team/{generated}"));
-        assert!(
-            create_worktree(
-                &workspace, &directory, "other", "fix/auth", "team/", &projects
-            )
-            .is_err()
-        );
-        assert!(!directory.join("other").exists());
-        let login = canonical_directory(&directory.join("login")).unwrap();
-        rename_worktree(&workspace, &login, "team/fix/auth", "team/fix/Auth").unwrap();
-        assert_eq!(branch_at("login"), "team/fix/Auth");
-    }
-
-    #[test]
-    fn restores_linked_checkout_without_falling_back_to_main() {
-        let fixture = tempfile::tempdir().unwrap();
-        let data = fixture.path().join("app-data");
-        let main = fixture.path().join("main");
-        fs::create_dir(&main).unwrap();
-        let main_workspace = open(&main, true).unwrap();
-        checked_git(
-            &main,
-            &[
-                "-c",
-                "user.name=Armetiq Test",
-                "-c",
-                "user.email=armetiq@example.invalid",
-                "commit",
-                "--allow-empty",
-                "--no-gpg-sign",
-                "-m",
-                "Fixture",
-            ],
-        )
-        .unwrap();
-        let linked = main.join("linked");
-        checked_git(&main, &["worktree", "add", "--detach", "linked"]).unwrap();
-        assert!(restore(&data).unwrap().is_none());
-        remember(&data, &main_workspace, Some("previous-session")).unwrap();
-        remember(
-            &data,
-            &open(&linked, true).unwrap(),
-            Some("selected-session"),
-        )
-        .unwrap();
-
-        let (restored, session_id) = restore(&data).unwrap().unwrap();
-        assert_eq!(session_id.as_deref(), Some("selected-session"));
-        assert_eq!(restored.root, canonical_directory(&linked).unwrap());
-        assert_eq!(restored.main_root, canonical_directory(&main).unwrap());
-        assert!(restored.linked);
-        assert_eq!(
-            list_checkouts(&restored, &data)
-                .unwrap()
-                .into_iter()
-                .map(|checkout| (checkout.root, checkout.branch))
-                .collect::<Vec<_>>(),
-            [
-                (restored.main_root.clone(), main_workspace.branch),
-                (restored.root.clone(), None)
-            ]
-        );
-        assert_eq!(
-            open_checkout(&restored.main_root, &restored.main_root)
-                .unwrap()
-                .root,
-            restored.main_root
-        );
-
-        // Without its marker, this directory still resolves to the main repo in Git.
-        fs::remove_file(linked.join(".git")).unwrap();
-        assert!(restore(&data).is_err());
-        assert!(!linked.join(".git").exists());
-    }
-
-    #[test]
-    fn removes_external_detached_worktree_only_when_its_commit_is_kept() {
-        let fixture = tempfile::tempdir().unwrap();
-        let main = fixture.path().join("main");
-        fs::create_dir(&main).unwrap();
-        let workspace = open(&main, true).unwrap();
-        let commit = |root: &Path| {
-            let args = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
-            let args = [
-                &args[..],
-                &["commit", "--allow-empty", "--no-gpg-sign", "-m", "x"],
-            ]
-            .concat();
-            checked_git(root, &args).unwrap();
-        };
-        commit(&main);
-        let managed = fixture.path().join("managed");
-        for name in ["kept", "lost"] {
-            let path = fixture.path().join(name);
-            checked_git(
-                &main,
-                &["worktree", "add", "--detach", path.to_str().unwrap()],
-            )
-            .unwrap();
-        }
-        commit(&fixture.path().join("lost"));
-
-        let checkouts = list_checkouts(&workspace, &managed).unwrap();
-        assert_eq!(checkouts.len(), 3);
-        assert!(
-            checkouts[1..]
-                .iter()
-                .all(|c| c.worktree_action == Some(WorktreeAction::Delete))
-        );
-        let remove = |name: &str| {
-            let root = canonical_directory(&fixture.path().join(name)).unwrap();
-            remove_worktree(
-                &workspace,
-                &managed,
-                &root,
-                WorktreeAction::Delete,
-                false,
-                &Projects::new(),
-            )
-        };
-        assert!(remove("lost").is_err());
-        assert!(matches!(remove("kept"), Ok(WorktreeRemoval::Removed)));
-        assert!(!fixture.path().join("kept").exists());
-    }
-}
+mod tests;

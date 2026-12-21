@@ -12,7 +12,6 @@ export function AgentFlowCase({
   id,
   role,
   value,
-  orphanNames,
   duplicate,
   models,
   nameOf,
@@ -24,7 +23,6 @@ export function AgentFlowCase({
   id: string;
   role: "agent" | "validator";
   value: AgentCase;
-  orphanNames: string[];
   duplicate: boolean;
   models: ModelSettings["models"];
   nameOf: (provider: string) => string;
@@ -112,13 +110,6 @@ export function AgentFlowCase({
           <p className="wrap-anywhere text-sm">
             Remove <strong>{value.name.trim() || `this ${role}`}</strong> from
             the workflow?
-            {orphanNames.length > 0 && (
-              <>
-                {" "}
-                This also removes its unshared validators:{" "}
-                {orphanNames.join(", ")}.
-              </>
-            )}
           </p>
           <div className="flex flex-wrap gap-2">
             <Button

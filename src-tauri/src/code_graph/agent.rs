@@ -1,4 +1,4 @@
-use super::{RepoScan, relationships::Kind, scan_repos};
+use super::{RepoScan, ScanMode, relationships::Kind, scan_repos};
 use crate::{
     api_map::{self, Repo},
     stack,
@@ -180,7 +180,11 @@ fn scan(request: Request, repos: Vec<Repo>, trust: &Path) -> Result<Response, St
     };
     let accepts = |index| selected.is_none_or(|selected| selected == index);
     // Resolve package identities across the entire stack before filtering the output.
-    let scans = scan_repos(repos, trust, true)?;
+    let mode = match request.section {
+        Section::Overview => ScanMode::Connections,
+        Section::Dependencies => ScanMode::Dependencies,
+    };
+    let scans = scan_repos(repos, trust, mode)?;
     for (index, scan) in scans.into_iter().enumerate() {
         let id = &ids[index];
         // Errors in non-selected repositories can suppress connections to the selected project.

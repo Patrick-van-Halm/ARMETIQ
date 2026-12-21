@@ -1,6 +1,7 @@
 import { ListCollapse } from "lucide-react";
 import { useMemo } from "react";
 import { useToast } from "../components/ui/toast";
+import { visibleProgress } from "../engine/follow-up-suggestions";
 import type {
   AssistantAuthor,
   CompactionMarker,
@@ -157,7 +158,7 @@ export function AssistantReply({
       )}
       {liveText && (
         <div aria-live="off">
-          <Markdown text={liveText} />
+          <Markdown text={visibleProgress(liveText)} />
         </div>
       )}
       {/* One card for what the reply did: checks first, then the changed files. */}

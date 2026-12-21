@@ -1,0 +1,58 @@
+{
+  "camelcase-caseless-word-boundary": {
+    "repo": "sindresorhus/camelcase",
+    "base": "6b271bd43045a6c6f71e815bb7bf24f964767c46",
+    "prompt": "Fix camelcase so an uppercase Latin letter after a letter from a script without case can begin a new word. For example, `用户ID` should become `用户Id`, and converting `用户-id` a second time should not change the result. Do not treat punctuation or digits as caseless letters, and keep the `preserveConsecutiveUppercase` option working.",
+    "split": "dev",
+    "fixed": "c02f56b1557506103280d96496b1ff8f96803f8c"
+  },
+  "jsep-empty-computed-member": {
+    "repo": "EricSmekens/jsep",
+    "base": "d0cf015b08b5b3f16e6645be97402186932a555d",
+    "prompt": "Fix JSEP accepting empty computed member access such as `items[]`. Reject empty or whitespace-only bracket contents, including after a chained member access. Keep valid computed property expressions and standalone empty array literals working.",
+    "split": "dev",
+    "fixed": "70b8ea6942380feec8ad49b876dec8a7c125ea31"
+  },
+  "nanoid-fractional-custom-size": {
+    "repo": "ai/nanoid",
+    "base": "ccb0e6ee5582eeb241ed3ea361eb98d5c5c7aea4",
+    "prompt": "Fix fractional ID sizes in NanoID's custom random generator for power-of-two alphabets. A request for 4.5 characters should produce four characters, using the supplied random bytes correctly rather than indexing them with fractional positions. Fix the Node and browser implementations, keeping integer and zero sizes working.",
+    "split": "dev",
+    "fixed": "0b2cec58ffd5ddc45978bf75a3bab46f53c76128"
+  },
+  "underscore-null-numeric-extrema": {
+    "repo": "jashkenas/underscore",
+    "base": "9239e2999aa32d7c70efcb930e27fb4c0d977246",
+    "prompt": "Fix Underscore's `max` and `min` on a null or undefined collection when the iteratee is numeric. They should return the same empty-collection values as when no iteratee is supplied. Preserve numeric property access on nonempty collections of tuples, and ordinary numeric extrema.",
+    "split": "dev",
+    "fixed": "db2025c3c55b3e0cac2b46dd01ee103d4c9e7b1a"
+  },
+  "js-yaml-sorted-anchor-order": {
+    "repo": "nodeca/js-yaml",
+    "base": "eb45fb172aa121678c2280c1b57beb639bc23e90",
+    "prompt": "Fix js-yaml dumping shared objects with `sortKeys`. Sorting must still order mapping keys, but a reference must not appear before its anchor just because its key sorts first. The resulting YAML should load again with shared identity and cycles intact. Preserve support for a custom key comparator and for dumping without sorting.",
+    "split": "holdout",
+    "fixed": "01abfe7809762de78060bae74d9de84352280fb8"
+  },
+  "pako-fixed-strategy-stored-block": {
+    "repo": "nodeca/pako",
+    "base": "938123ef24bb8ab05b853b444e2b310e10bbe220",
+    "prompt": "Fix Pako's DEFLATE block selection when using the `Z_FIXED` strategy. If storing a block uncompressed would be smaller than encoding it with fixed Huffman codes, use a stored block. The strategy must still allow fixed blocks for compressible input and must not emit dynamic Huffman blocks.",
+    "split": "holdout",
+    "fixed": "0e2ae06d76267c625569faacfc6f0681ec1c65ac"
+  },
+  "path-to-regexp-empty-text-tokens": {
+    "repo": "pillarjs/path-to-regexp",
+    "base": "8877f41873e37a30258d3935feaf1d2679321735",
+    "prompt": "Fix `stringify` in path-to-regexp for manually assembled token data containing empty text tokens. If a parameter or wildcard name is followed by empty text and then identifier characters, the stringified pattern must still parse back with the original name. Keep names unquoted where a following slash or end of pattern already delimits them.",
+    "split": "holdout",
+    "fixed": "7dd6f8f7bd63ae8bffca0968144508228dc61729"
+  },
+  "semver-long-range-build-metadata": {
+    "repo": "npm/node-semver",
+    "base": "5f3ca133e040210b6ea80c350a1d61d9da02e722",
+    "prompt": "Fix node-semver ranges containing long build metadata such as a SHA-based build identifier. Build metadata should not affect the normalized range or make a valid comparator fail, including in compound ranges and hyphen ranges. Preserve prerelease behavior and support both strict and loose parsing.",
+    "split": "holdout",
+    "fixed": "17aa702d91166472b197a2ea768f085083bee2e4"
+  }
+}

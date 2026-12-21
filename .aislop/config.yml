@@ -11,6 +11,7 @@ engines:
   security: true
 
 quality:
+  # knip.json ignores agent-desktop: Tauri bundles its Windows executable as a resource, not a JS import.
   knip: always
   # Warn on large files. The 1,000-line hard limit is tools/max-file-lines.mjs,
   # run by `npm run check:slop`.
@@ -36,10 +37,6 @@ exclude:
   - .playwright-mcp
   - .serena
   - specs
-  # Snapshots of other personal projects used as benchmark fixtures, kept byte-for-byte.
-  - tools/benchmarks/projects/fixtures
-  - tools/benchmarks/projects/solutions
-  - tools/benchmarks/projects/acceptance
 
 ci:
   failBelow: 70

@@ -93,7 +93,7 @@ export function registerCodeGraph(pi, readContracts) {
     label: "Code Graph",
     description: native
       ? "Resolve direct dependencies and npm aliases to exact lockfile versions and release URLs, or inspect project connections and API contracts. Read-only."
-      : "Find matching or missing HTTP routes and calls, destination hosts, env vars and message topics. Read-only.",
+      : 'section:"contracts" finds missing HTTP routes, calls, hosts, env vars and message topics. Read-only.',
     parameters: Type.Object({ ...graphParameters, section }, { additionalProperties: false }),
     async execute(_id, input, signal, _update, ctx) {
       if (input.section === "contracts" || !native) {

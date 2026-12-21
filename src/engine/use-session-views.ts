@@ -41,7 +41,10 @@ import {
   recordTraceEvent,
   syncTraceQueue,
 } from "./run-trace";
-import { withCheckoutSessions } from "./session-list-cache";
+import {
+  createSessionListRefreshes,
+  withCheckoutSessions,
+} from "./session-list-cache";
 import { steerParts } from "./steer-recall";
 
 const recallId = () => `armetiq-recall-${crypto.randomUUID()}`;
@@ -63,7 +66,7 @@ export function useSessionViews(
 ) {
   const background = useRef(new Map<string, SessionView>());
   const viewing = useRef(false);
-  const listRequest = useRef(0);
+  const [listRefreshes] = useState(createSessionListRefreshes);
   const [savedSessions] = useState(rememberedSessions);
   const lastSessions = useRef(savedSessions);
   const checkoutLists = useRef(new Map<string, CheckoutSessions[]>());
@@ -74,35 +77,32 @@ export function useSessionViews(
     async (showLoading = true) => {
       const { workspace, listener } = current.current;
       if (!workspace || listener !== "ready") return;
-      const request = ++listRequest.current;
       if (showLoading)
         update((s) => ({ ...s, listing: true, listError: null }));
-      try {
-        const checkouts = await invoke<CheckoutSessions[]>("list_sessions", {
-          workspaceRoot: workspace.root,
-        });
-        if (
-          request !== listRequest.current ||
-          current.current.workspace?.mainRoot !== workspace.mainRoot
-        )
-          return;
-        checkoutLists.current.set(workspace.mainRoot, checkouts);
-        rememberRemoteCheckouts(workspace, checkouts);
-        update((s) => ({ ...s, listing: false, listError: null, checkouts }));
-      } catch (error) {
-        if (
-          request !== listRequest.current ||
-          current.current.workspace?.mainRoot !== workspace.mainRoot
-        )
-          return;
-        update((s) => ({
-          ...s,
-          listing: false,
-          listError: errorText(error, "Could not load sessions."),
-        }));
-      }
+      await listRefreshes.discover(workspace.mainRoot, async (isCurrent) => {
+        const canApply = () =>
+          isCurrent() &&
+          current.current.workspace?.mainRoot === workspace.mainRoot;
+        if (!canApply()) return;
+        try {
+          const checkouts = await invoke<CheckoutSessions[]>("list_sessions", {
+            workspaceRoot: workspace.root,
+          });
+          if (!canApply()) return;
+          checkoutLists.current.set(workspace.mainRoot, checkouts);
+          rememberRemoteCheckouts(workspace, checkouts);
+          update((s) => ({ ...s, listing: false, listError: null, checkouts }));
+        } catch (error) {
+          if (!canApply()) return;
+          update((s) => ({
+            ...s,
+            listing: false,
+            listError: errorText(error, "Could not load sessions."),
+          }));
+        }
+      });
     },
-    [current, update],
+    [current, listRefreshes, update],
   );
 
   useLayoutEffect(() => {
@@ -128,8 +128,7 @@ export function useSessionViews(
     };
   }, [conversationVisible, current, update]);
 
-  const pendingCheckouts = useRef(new Map<string, symbol>());
-  const refreshSessionOwner = useCallback(
+  const refreshSessionCheckout = useCallback(
     async (processId: string) => {
       const state = current.current;
       const owner =
@@ -138,40 +137,31 @@ export function useSessionViews(
           : sessionWorkspaces.current.get(processId);
       if (!owner) return;
       const { root, mainRoot } = owner;
-      const request = Symbol();
-      pendingCheckouts.current.set(root, request);
       try {
-        if (state.workspace?.mainRoot === mainRoot) {
-          await refreshSessions(false);
-          // Switching workspaces invalidates an in-flight foreground listing.
-          if (current.current.workspace?.mainRoot === mainRoot) return;
-        }
-        const sessions = await invoke<CheckoutSessions["sessions"]>(
-          "list_checkout_sessions",
-          { checkout: root },
+        await listRefreshes.refreshCheckout(
+          owner,
+          () =>
+            invoke<CheckoutSessions["sessions"]>("list_checkout_sessions", {
+              checkout: root,
+            }),
+          (sessions) => {
+            const state = current.current;
+            const foreground = state.workspace?.mainRoot === mainRoot;
+            const previous = foreground
+              ? state.checkouts
+              : checkoutLists.current.get(mainRoot);
+            if (foreground && !previous?.some((item) => item.root === root))
+              return;
+            const checkouts = withCheckoutSessions(previous, owner, sessions);
+            checkoutLists.current.set(mainRoot, checkouts);
+            update((s) => (foreground ? { ...s, checkouts } : { ...s }));
+          },
         );
-        if (
-          pendingCheckouts.current.get(root) !== request ||
-          current.current.workspace?.mainRoot === mainRoot
-        )
-          return;
-        checkoutLists.current.set(
-          mainRoot,
-          withCheckoutSessions(
-            checkoutLists.current.get(mainRoot),
-            owner,
-            sessions,
-          ),
-        );
-        update((s) => ({ ...s }));
       } catch (error) {
-        console.error("Could not refresh background sessions", error);
-      } finally {
-        if (pendingCheckouts.current.get(root) === request)
-          pendingCheckouts.current.delete(root);
+        console.error("Could not refresh checkout sessions", error);
       }
     },
-    [current, refreshSessions, update],
+    [current, listRefreshes, update],
   );
 
   const updateSession = useCallback(
@@ -319,28 +309,31 @@ export function useSessionViews(
     return true;
   }
 
-  function sendPrompt(fromQueue = false) {
+  function sendPrompt(
+    source: "draft" | "queue" | { suggestion: string } = "draft",
+  ) {
     const s = current.current;
     if (!canCompose(s) || s.run?.loop) return;
-    if (!s.run) {
-      void dispatchPrompt(s, fromQueue ? "queue" : "draft");
-    } else if (!fromQueue && s.draft.trim() && !s.stopping) {
-      if (s.draftImages.length && !s.modelSettings?.supportsImages) return;
-      const item = {
-        id: crypto.randomUUID(),
-        text: s.draft,
-        images: s.draftImages,
-      };
-      update((view) => ({
-        ...view,
-        draft: "",
-        draftImages: [],
-        queue: [...view.queue, item],
-        // Queuing counts as a send for the session list order.
-        lastUserMessageAt: Date.now(),
-      }));
-      markTraceQueued(item.id);
+    if (!s.run && typeof source === "string") {
+      void dispatchPrompt(s, source);
+      return;
     }
+    if (source === "queue" || s.stopping) return;
+    const text = source === "draft" ? s.draft : source.suggestion;
+    const images = source === "draft" ? s.draftImages : [];
+    if (!text.trim() || (images.length && !s.modelSettings?.supportsImages))
+      return;
+    const item = { id: crypto.randomUUID(), text, images };
+    update((view) => ({
+      ...view,
+      ...(source === "draft" && { draft: "", draftImages: [] }),
+      queue: [...view.queue, item],
+      // Queuing counts as a send for the session list order.
+      lastUserMessageAt: Date.now(),
+    }));
+    markTraceQueued(item.id);
+    if (!s.run && !s.queue.length)
+      void dispatchPrompt(current.current, "queue");
   }
 
   async function continueAfterLimit(quota: ChatQuota, automatic = false) {
@@ -750,7 +743,7 @@ export function useSessionViews(
     getSessionView,
     changeSessionHistory,
     archiveWorktreeSessions,
-    refreshSessionOwner,
+    refreshSessionCheckout,
     refreshSessions,
   };
 }

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
+import { installedServers } from "../src-tauri/src/lsp-servers.js";
+import { findAstGrep } from "../src-tauri/src/structural-search.js";
 
 // Pi supplies these imports in production. The direct execution path uses real child processes.
 const source = new URL("../src-tauri/src/", import.meta.url);
@@ -30,6 +32,25 @@ async function run(t, args, signal) {
   await writeFile(join(cwd, "fixture.txt"), "workspace marker");
   return check.execute("check", args, signal, undefined, { cwd });
 }
+
+test("server and structural discovery reject workspace aliases and refresh PATH in order", async t => {
+  const root = await mkdtemp(join(tmpdir(), "armetiq-path-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [cwd, alias, first, last] = ["project", "alias", "first bin", "last"].map(name => join(root, name));
+  await Promise.all([mkdir(cwd), mkdir(first), mkdir(last)]);
+  await symlink(cwd, alias, "junction");
+  const path = [cwd, alias, `"${first}"`, last].join(delimiter);
+  const env = { ARMETIQ_LSP_TOOLS_DIR: join(root, "managed") };
+  const file = (dir, name) => join(dir, process.platform === "win32" ? `${name}.exe` : name);
+  const discover = () => [installedServers(cwd, path, env).python?.executable, findAstGrep(cwd, path)];
+  const files = dir => [file(dir, "pyright-langserver"), file(dir, "ast-grep")];
+  for (const dir of [cwd, last, first]) {
+    await Promise.all(files(dir).map(entry => writeFile(entry, "", { mode: 0o755 })));
+    assert.deepEqual(discover(), dir === cwd ? [undefined, undefined] : files(dir));
+  }
+  await Promise.all(files(first).map(entry => unlink(entry)));
+  assert.deepEqual(discover(), files(last));
+});
 
 test("runs in the workspace with literal argv and reports the program exit and stderr", async (t) => {
   const literal = ["two words", "", 'a"b', "a&b|c", "$HOME", "%PATH%", "dir space\\\\", "*.mjs"];

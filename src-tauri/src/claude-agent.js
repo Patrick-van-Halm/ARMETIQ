@@ -213,8 +213,7 @@ export default async function (pi) {
     efforts: { minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh" },
     // Claude prefixes direct MCP calls; Pi and codemode keep the original names.
     toolCallName,
-    // The compact MCP mapping and Haiku's exact-output guidance are covered by
-    // tools/benchmarks/RESULTS.md (Haiku reliability and unified-workspace parity).
+    // Haiku needs explicit guidance to preserve exact tool output across the MCP mapping.
     systemPrompt({ model, system, tools }) {
       if (model !== "claude-haiku-5-5" || !tools.length) return;
       const has = (name) => tools.some((tool) => tool.name === name) || system.includes(`- ${name}({`);
