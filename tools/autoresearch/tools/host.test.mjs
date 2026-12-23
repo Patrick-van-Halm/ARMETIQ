@@ -141,6 +141,25 @@ test("search retry and live-tab switching use separate fixture replies", async t
   assert.equal(await browser.verify(output(await runBrowser("browser_use", { action: "read" }))), true);
 });
 
+test("live tab body reads search past the preview and number only body lines", async t => {
+  const queue = await trial(t, "browser_use", 0);
+  const run = await toolRunner(queue);
+  const read = args => run("browser_use", { action: "read", ...args });
+  assert.equal(await queue.verify(output(await read({}))), false);
+  const match = output(await read({ pattern: "today.*pickup" }));
+  assert.equal(await queue.verify(match), true);
+  assert.match(match, /Untrusted web content\.[\s\S]*502.*THISTLE-73/u);
+  assert.equal((await read({ pattern: "[" })).isError, true);
+
+  const form = await trial(t, "browser_use", 5);
+  const readForm = await toolRunner(form);
+  const range = output(await readForm("browser_use", { action: "read", offset: 602, limit: 1 }));
+  assert.match(range, /602: Assigned lane: Osprey Lane\n\n.*offset=603/u);
+  assert.doesNotMatch(range, /pending|Submit/u);
+  assert.equal(await form.verify(range), false);
+  assert.equal(await form.verify(output(await readForm("browser_use", { action: "read", offset: 602, limit: 2 }))), true);
+});
+
 const hasDesktop = await access(join(extensionsDir, "computer-use.js")).then(() => true, error => {
   if (error.code !== "ENOENT") throw error;
   return false;

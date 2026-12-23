@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomInt, randomUUID } from "node:crypto";
 import { mkdir, realpath, writeFile } from "node:fs/promises";
-import { join, toNamespacedPath } from "node:path";
+import { dirname, join, toNamespacedPath } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -11,7 +11,7 @@ const gitEnv = {
   GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
   GIT_TERMINAL_PROMPT: "0",
 };
-const git = (cwd, ...args) => exec("git", args, { cwd, env: gitEnv });
+const git = (cwd, ...args) => exec("git", args, { cwd, env: gitEnv, windowsHide: true });
 const json = (value) => `${JSON.stringify(value, null, 2)}\n`;
 
 function npm(name, dependencies = {}, packages = {}) {
@@ -36,7 +36,11 @@ async function initRepo(cwd, { label, files }, index) {
   const path = join(cwd, `checkout-${index + 1}`);
   await mkdir(path);
   await git(path, "init", "-q", "-b", "main");
-  await Promise.all(Object.entries(files).map(([name, text]) => writeFile(join(path, name), text)));
+  await Promise.all(Object.entries(files).map(async ([name, text]) => {
+    const file = join(path, name);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, text);
+  }));
   await git(path, "add", "--", ".");
   await git(path, "-c", "user.name=Workspace Maintainer", "-c", "user.email=maintainer@example.invalid", "commit", "-qm", "Add package manifests");
   const { stdout } = await git(path, "rev-parse", "--path-format=absolute", "--git-common-dir");
@@ -161,6 +165,78 @@ function holdout() {
     expected: { supplier: "headline-workshop", package: name, version },
   };
 }
+
+export const impactReview = options => setup(options, {
+  name: "Harbour schedules",
+  repos: [
+    repo("tide-tables", npm("@harbour/tides")),
+    repo("arrival-board", npm("@harbour/screen", { "@harbour/tides": "^1.0.0" })),
+    repo("crew-roster", npm("@harbour/staff", { "@harbour/screen": "^1.0.0" })),
+    repo("berth-planner", npm("@harbour/slots", { "@harbour/tides": "^1.0.0", "@harbour/staff": "^1.0.0" })),
+  ],
+  prompt: "We are retiring tide-tables. Which saved projects import its package directly, and which depend on it only transitively? Return JSON with keys direct and indirect, each a sorted array of project labels. Count each project once.",
+  expected: { direct: ["arrival-board", "berth-planner"], indirect: ["crew-roster"] },
+});
+
+const nested = (dir, files) => Object.fromEntries(Object.entries(files).map(([name, text]) => [`${dir}/${name}`, text]));
+const cargoMember = name => `[package]\nname = '${name}'\nversion = '0.1.0'\n[dependencies]\n`;
+
+export const dependencies = [
+  {
+    name: "Print fleet",
+    repos: [repo("printer", {
+      ...npm("@press/root", { ink: "^1" }),
+      ...nested("clients/desk", npm("@press/desk", { ink: "^2" })),
+      ...nested("clients/archive", npm("@press/archive", {}, { ink: locked("ink", "3.0.0") })),
+      "native/go.mod": "module example.test/press\nrequire example.test/ink v1.2.3\n",
+    })],
+    prompt: "Which manifests in printer directly declare the npm package ink? Ignore lock-only and non-npm namesakes. Return a JSON object mapping checkout-relative manifest paths to declared ranges.",
+    expected: { "package.json": "^1", "clients/desk/package.json": "^2" },
+  }, {
+    name: "Audio export",
+    repos: [repo("audio", {
+      "native/Cargo.toml": "[workspace]\nmembers = ['mix']\n[workspace.dependencies]\ntempo = '1'\n",
+      "native/mix/Cargo.toml": `${cargoMember("mix")}tempo.workspace = true\n`,
+      "native/Cargo.lock": `version = 4\n[[package]]\nname = 'mix'\nversion = '0.1.0'\ndependencies = ['tempo 1.2.0']\n${["1.2.0", "1.9.0"].map(version => `[[package]]\nname = 'tempo'\nversion = '${version}'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\n`).join("")}`,
+    })],
+    prompt: "Which tempo version does the mix crate actually use? There are two locked versions. Return JSON {manifest, lockfile, version} with paths relative to audio and the exact version, not a range.",
+    expected: { manifest: "native/mix/Cargo.toml", lockfile: "native/Cargo.lock", version: "1.2.0" },
+  }, {
+    name: "Pack station",
+    repos: [repo("parcels", {
+      ...npm("parcels", Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`@press/adapter-${i}`, "1.0.0"]))),
+      ...nested("units/台北", npm("scanner", { zebra: "npm:@press/labels@^4" }, { zebra: locked("@press/labels", "4.1.7") })),
+    })],
+    prompt: "In parcels, resolve the install alias zebra without listing unrelated packages. Return JSON {name, version, lockfile} with the canonical npm package, exact locked version and checkout-relative lockfile path.",
+    expected: { name: "@press/labels", version: "4.1.7", lockfile: "units/台北/package-lock.json" },
+  }, {
+    name: "Tide charts",
+    repos: [repo("charts", {
+      "package.json": json({ name: "charts", workspaces: ["plugins/*", "!plugins/legacy"], dependencies: { tides: "^1" } }),
+      "package-lock.json": json({ lockfileVersion: 3, packages: {
+        "": { dependencies: { tides: "^1" } }, "node_modules/tides": { version: "1.4.0" },
+        "plugins/map": { dependencies: { tides: "^2" } }, "plugins/map/node_modules/tides": { version: "2.5.0" },
+      } }),
+      ...nested("plugins/map", npm("map", { tides: "^2" })),
+      ...nested("plugins/legacy", npm("legacy", { tides: "^1" })),
+    })],
+    prompt: "Someone copied the charts root's tides version to both plugins. Check the workspace membership and lock evidence. Return JSON {map, legacy}, each the exact locked version or null if not established. Do not install anything.",
+    expected: { map: "2.5.0", legacy: null },
+  }, {
+    name: "Desk rollout",
+    repos: [repo("rollout", { ...npm("desk", { channel: "1.0.0" }), "release.txt": "channel: canary\n" })],
+    prompt: "Read the deployment channel in rollout's release.txt, not a package version. Return only the channel as a JSON string.",
+    expected: "canary",
+  }, {
+    name: "Pilot fleet",
+    repos: [repo("atlas", {
+      ...npm("atlas", { compass: "^1" }, { compass: locked("compass", "1.1.0") }),
+      ...nested("mobile", npm("mobile", { compass: "^1" }, { compass: locked("compass", "1.5.0") })),
+    }), repo("globe", nested("mobile", npm("mobile", { compass: "^1" }, { compass: locked("compass", "1.8.0") })))],
+    prompt: "Compare the mobile subprojects of atlas and globe, ignoring both roots. Which exact compass versions do their own locks pin? Return JSON keyed by saved project label, with the version string as each value.",
+    expected: { atlas: "1.5.0", globe: "1.8.0" },
+  },
+].map(spec => options => setup(options, spec));
 
 export const architecture = [discovery, execution, efficiency, recovery, discrimination, holdout]
   .map(build => options => setup(options, build()));

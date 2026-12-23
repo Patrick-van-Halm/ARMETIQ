@@ -55,6 +55,23 @@ export function numberRange(text, offset = 1) {
   return `${numbered(splitLines(body), offset)}${note ? `\n\n${note[1]}` : ""}`;
 }
 
+// In-memory sources have no Pi file reader to select the range before numbering.
+export function readTextRange(text, offset = 1, limit = 2000) {
+  const lines = splitLines(text);
+  if (offset > lines.length) throw new Error(`Offset ${offset} is beyond end of body (${lines.length} lines total).`);
+  const start = offset - 1;
+  let end = start;
+  let bytes = 0;
+  while (end < lines.length && end - start < Math.min(limit, 2000)) {
+    bytes += Buffer.byteLength(lines[end]) + 1;
+    if (bytes > viewBytes) break;
+    end++;
+  }
+  if (end === start) throw new Error(`Line ${offset} exceeds 50 KB. Use pattern to find an excerpt.`);
+  const note = end < lines.length ? `\n\n[Showing lines ${offset}-${end} of ${lines.length}. Use offset=${end + 1} to continue.]` : "";
+  return numbered(lines.slice(start, end), offset) + note;
+}
+
 // The outermost declarations in lines [from, to), with their line numbers.
 export function outline(lines, from, to, max = 40) {
   const heads = [];

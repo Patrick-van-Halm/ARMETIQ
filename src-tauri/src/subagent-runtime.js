@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Type } from "typebox";
 import { modelUsage, usageNumbers } from "./name-session.js";
-import { findingsGuidance } from "./output-style.js";
+import { findingsGuidance, trackContextBranch } from "./output-style.js";
 import { redactTranscriptText, redactTranscriptValue } from "./transcript-redaction.js";
 
 // Drives one subagent worker: its own tools, the records it streams back, and one turn at a time.
@@ -27,23 +27,44 @@ export function workerCheckpoints(entries) {
 export function checkpointWorker(pi, sub, outcome) {
   if (!sub.slot || sub.validator) return;
   pi.appendEntry(checkpointType, redactTranscriptValue({
-    id: sub.id, slot: sub.slot, caseName: sub.caseName, strictTarget: sub.strictTarget,
+    id: sub.id, attemptId: sub.assignment?.attemptId, slot: sub.slot, caseName: sub.caseName, strictTarget: sub.strictTarget,
     provider: sub.model.provider, model: sub.model.id, efforts: sub.efforts, target: sub.target,
     task: sub.task.slice(0, 300), outcome: outcome.slice(0, 500),
   }));
 }
 
-export function workerRecall(messages, checkpoints) {
-  const visible = new Set(messages.filter(({ customType }) => customType === "armetiq-subagent").map(({ details }) => details?.subagent?.id));
-  const latest = new Map();
-  for (const checkpoint of checkpoints) {
+function mergeWorkerCheckpoints(latest, entries) {
+  for (const checkpoint of workerCheckpoints(entries)) {
     latest.delete(checkpoint.id);
     latest.set(checkpoint.id, checkpoint);
   }
+  return latest;
+}
+
+export function workerRecaller() {
+  const checkpointsFor = trackContextBranch((entries) => mergeWorkerCheckpoints(new Map(), entries), mergeWorkerCheckpoints);
+  return (messages, session) => workerRecall(messages, checkpointsFor(session));
+}
+
+function workerRecall(messages, latest) {
+  if (!latest.size) return undefined;
+  // Upstream hooks and context edits can change visibility, so use the current projection.
+  const visible = new Set();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const { customType, details } = messages[i];
+    if (customType !== "armetiq-subagent") continue;
+    const id = details?.subagent?.id;
+    const checkpoint = latest.get(id);
+    // Older checkpoints have no attempt ID; retain their worker-ID matching.
+    if (checkpoint && (checkpoint.attemptId === undefined || checkpoint.attemptId === details?.attemptId)) visible.add(id);
+    if (visible.size === latest.size) return undefined;
+  }
   const missing = [...latest.values()].filter(({ id }) => !visible.has(id)).slice(-6);
-  if (!missing.length) return undefined;
   const content = `Prior subagent reports (use an ID only if you need to continue its work):\n${missing.map(({ id, task, outcome }) => `- ${id}: ${task}\n  Outcome: ${outcome}`).join("\n")}`;
-  return { messages: [...messages, { role: "custom", customType: "armetiq-worker-recall", content, display: false, timestamp: Date.now() }] };
+  // Pi converts custom messages to user input. Keep history before the active conversation,
+  // not after each tool result where it looks like a new request and breaks prefix reuse.
+  const recall = { role: "custom", customType: "armetiq-worker-recall", content, display: false, timestamp: messages[0]?.timestamp ?? 0 };
+  return { messages: [recall, ...messages] };
 }
 
 export function workerSessionArgs(sub, ctx) {

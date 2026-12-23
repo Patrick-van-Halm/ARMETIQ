@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { CodeNavigator, excludedWorkspaceGlobs, findTsServer } from "./code-navigation.js";
-import { registerCodeTool } from "./code-tool.js";
+import { registerCodeTool, serverApproval } from "./code-tool.js";
 import { registerCodeGraph } from "./graph-tool.js";
 import { auditInstructions } from "./instruction-audit.js";
 import { localContracts } from "./local-contracts.js";
@@ -18,7 +18,7 @@ import { LspNavigator } from "./lsp-navigation.js";
 import { offerLanguageServerSetup } from "./lsp-install.js";
 import { installedServers } from "./lsp-servers.js";
 import { MutationChecker, noteEdits } from "./mutation-check.js";
-import { followUpGuidance, restorePlanCheckpoint, sessionOutputStyle } from "./output-style.js";
+import { followUpGuidance, planCheckpointRestorer, sessionOutputStyle } from "./output-style.js";
 import { isRipgrepReadError, ripgrepOptions, searchWithRipgrep, workspacePath } from "./ripgrep-options.js";
 import { clipScriptOutput, plainCodemodeResult } from "./codemode-output.js";
 import { enclosingBlocks } from "./enclosing-blocks.js";
@@ -253,11 +253,12 @@ export default function (pi) {
     }
   });
   // Keep Pi's stored session and tool execution unchanged; adjust only the model's view.
+  const restorePlanCheckpoint = planCheckpointRestorer();
   pi.on("context_with_system", ({ messages }, ctx) => {
     const revised = reviseSystemMessages(messages, pi.getActiveTools());
     return {
-      messages: process.env.ARMETIQ_SUBAGENT_ROLE !== "worker" && revised.some(({ role }) => role === "compactionSummary")
-        ? restorePlanCheckpoint(revised, ctx.sessionManager.getBranch())
+      messages: process.env.ARMETIQ_SUBAGENT_ROLE !== "worker"
+        ? restorePlanCheckpoint(revised, ctx.sessionManager)
         : revised,
     };
   });
@@ -382,7 +383,7 @@ export default function (pi) {
 
   registerCodeTool(pi, cwd, navigator, external, servers, stackCheckout ? setupServers : undefined);
   registerAudit(pi, cwd);
-  registerCodeGraph(pi, (signal) => localContracts(cwd, signal));
+  registerCodeGraph(pi, (signal, project) => localContracts(cwd, signal, project), { cwd, navigator: { typescript: navigator, external }, serverApproval });
 }
 
 export function registerAudit(pi, cwd) {

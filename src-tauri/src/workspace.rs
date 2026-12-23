@@ -304,7 +304,8 @@ pub enum WorktreeRemoval {
     NeedsForce(String),
 }
 
-pub(crate) const MISSING_WORKTREE_BRANCH: &str = "This worktree's branch no longer exists. Copy any files you want to keep before deleting it.";
+pub(crate) const MISSING_WORKTREE_BRANCH: &str =
+    "This worktree's branch no longer exists. Copy any files you want to keep before deleting it.";
 
 pub fn remove_worktree(
     workspace: &Workspace,
@@ -410,7 +411,9 @@ pub fn remove_worktree(
     let risk = if missing_branch {
         Some(MISSING_WORKTREE_BRANCH)
     } else if !status.stdout.is_empty() {
-        Some("This worktree has changes or extra files. Commit or move them before deleting it. Ignored files count too.")
+        Some(
+            "This worktree has changes or extra files. Commit or move them before deleting it. Ignored files count too.",
+        )
     } else {
         None
     };

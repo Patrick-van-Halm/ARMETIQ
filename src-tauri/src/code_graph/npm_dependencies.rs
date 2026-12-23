@@ -1,4 +1,4 @@
-use super::relationships::{ExternalPackage, Kind};
+use super::relationships::{ExternalPackage, Kind, VersionEvidence};
 use reqwest::Url;
 use semver::{Version, VersionReq};
 use serde_json::Value;
@@ -12,15 +12,20 @@ const GROUPS: [&str; 4] = [
     "peerDependencies",
 ];
 
-pub(super) fn parse(package_json: &str, lockfile: Option<&str>) -> Vec<ExternalPackage> {
+pub(super) fn parse(
+    manifest_path: &str,
+    package_json: &str,
+    lockfile: Option<(&str, &str)>,
+    importer: &str,
+) -> Vec<ExternalPackage> {
     let Ok(manifest) = serde_json::from_str::<Value>(package_json.trim_start_matches('\u{feff}'))
     else {
         return Vec::new();
     };
-    let lock = lockfile.and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let lock = lockfile.and_then(|(_, text)| serde_json::from_str::<Value>(text).ok());
     let mut seen = BTreeSet::new();
-    let mut dependencies = BTreeMap::new();
-    for (install_name, declared) in declarations(&manifest) {
+    let mut dependencies = BTreeMap::<_, ExternalPackage>::new();
+    for (group, install_name, declared) in declarations(&manifest) {
         if !seen.insert(install_name) || !package_name(install_name) {
             continue;
         }
@@ -36,58 +41,93 @@ pub(super) fn parse(package_json: &str, lockfile: Option<&str>) -> Vec<ExternalP
         if !registry_spec(spec) {
             continue;
         }
-
-        let entry = lock
+        let lookup = lock
             .as_ref()
-            .and_then(|lock| lock_entry(lock, install_name));
-        if entry.is_some_and(|(_, entry, _)| !public_entry(entry)) {
+            .map(|lock| lock_entry(lock, importer, install_name));
+        if lookup.as_ref().is_some_and(|entry| {
+            entry.as_ref().is_ok_and(|(_, entry, importer_spec)| {
+                importer_spec.is_none_or(|spec| spec == declared) && !public_entry(entry)
+            })
+        }) {
             continue;
         }
         let exact = Version::parse(spec.strip_prefix('v').unwrap_or(spec)).ok();
-        let version = if lockfile.is_none() {
-            exact
-        } else {
-            entry.and_then(|(lock_version, entry, root_spec)| {
-                let version = locked_version(lock_version, entry, name, alias)?;
-                if root_spec.is_some_and(|root_spec| root_spec != declared) {
-                    return None;
-                }
-                let compatible = if let Some(exact) = &exact {
-                    Some(exact == &version)
-                } else {
-                    range_matches(spec, &version)
-                };
-                compatible.unwrap_or(root_spec.is_some()).then_some(version)
-            })
+        let evidence = match (lockfile, lookup) {
+            (None, _) => exact.map_or(
+                VersionEvidence::Unresolved("no applicable npm lockfile found or readable"),
+                |version| VersionEvidence::Declared(version.to_string()),
+            ),
+            (Some(_), None) => VersionEvidence::Unresolved("npm lockfile is not valid JSON"),
+            (Some(_), Some(Err(reason))) => VersionEvidence::Unresolved(reason),
+            (Some(_), Some(Ok((lock_version, entry, importer_spec)))) => {
+                let version = locked_version(lock_version, entry, name, alias).filter(|version| {
+                    let has_importer = lock
+                        .as_ref()
+                        .and_then(|lock| lock.get("packages"))
+                        .is_some_and(|packages| {
+                            packages.get(importer).is_some() || manifest.get("workspaces").is_some()
+                        });
+                    if importer_spec.is_some_and(|importer_spec| importer_spec != declared)
+                        || (has_importer && importer_spec.is_none())
+                    {
+                        return false;
+                    }
+                    exact
+                        .as_ref()
+                        .map(|exact| exact == version)
+                        .or_else(|| range_matches(spec, version))
+                        .unwrap_or(importer_spec.is_some())
+                });
+                version.map_or(
+                    VersionEvidence::Unresolved(
+                        "npm lock entry conflicts with the declaration or is unsupported",
+                    ),
+                    |version| VersionEvidence::Locked(version.to_string()),
+                )
+            }
         };
-        let aliases: &mut Vec<_> = dependencies
-            .entry((name, version.map(|v| v.to_string()), declared))
-            .or_default();
+        let key = format!("{group}.{install_name}");
+        let mut package = ExternalPackage::new(
+            Kind::Npm,
+            name,
+            declared,
+            manifest_path,
+            key,
+            lockfile.map(|(path, _)| path),
+            evidence,
+        );
         if alias {
-            aliases.push(install_name.to_owned());
+            package.aliases.push(install_name.to_owned());
+        }
+        match dependencies.entry((name, package.version.clone(), declared)) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(package);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let existing = slot.get_mut();
+                if existing.version_reason != package.version_reason {
+                    existing.version_reason =
+                        Some("npm declarations have conflicting or unsupported lock evidence");
+                }
+                existing.declaration_key.push_str(", ");
+                existing.declaration_key.push_str(&package.declaration_key);
+                existing.aliases.extend(package.aliases);
+                existing.aliases.sort_unstable();
+            }
         }
     }
-    dependencies
-        .into_iter()
-        .map(|((name, version, spec), mut aliases)| {
-            aliases.sort_unstable();
-            ExternalPackage {
-                ecosystem: Kind::Npm,
-                name: name.to_owned(),
-                version,
-                spec: spec.to_owned(),
-                aliases,
-            }
-        })
-        .collect()
+    dependencies.into_values().collect()
 }
 
-fn declarations(manifest: &Value) -> impl Iterator<Item = (&str, &str)> {
+fn declarations(manifest: &Value) -> impl Iterator<Item = (&'static str, &str, &str)> {
     GROUPS
-        .iter()
-        .filter_map(|&group| manifest.get(group)?.as_object())
-        .flatten()
-        .filter_map(|(name, spec)| Some((name.as_str(), spec.as_str()?)))
+        .into_iter()
+        .filter_map(|group| Some((group, manifest.get(group)?.as_object()?)))
+        .flat_map(|(group, entries)| {
+            entries
+                .iter()
+                .filter_map(move |(name, spec)| Some((group, name.as_str(), spec.as_str()?)))
+        })
 }
 
 fn package_name(name: &str) -> bool {
@@ -135,24 +175,54 @@ fn registry_spec(spec: &str) -> bool {
 
 fn lock_entry<'a>(
     lock: &'a Value,
+    importer: &str,
     install_name: &str,
-) -> Option<(u64, &'a Value, Option<&'a str>)> {
-    let lock_version = lock.get("lockfileVersion")?.as_u64()?;
-    let (entry, root_spec) = match lock_version {
-        1 => (lock.get("dependencies")?.get(install_name)?, None),
+) -> Result<(u64, &'a Value, Option<&'a str>), &'static str> {
+    let missing = "dependency has no applicable npm lock entry";
+    let unsupported = "npm lockfile version or format does not support this importer";
+    let lock_version = lock
+        .get("lockfileVersion")
+        .and_then(Value::as_u64)
+        .ok_or(unsupported)?;
+    let (entry, importer_spec) = match lock_version {
+        1 if importer.is_empty() => (
+            lock.get("dependencies")
+                .and_then(|entries| entries.get(install_name))
+                .ok_or(missing)?,
+            None,
+        ),
         2 | 3 => {
-            let packages = lock.get("packages")?;
-            let entry = packages.get(format!("node_modules/{install_name}"))?;
-            let root_spec = packages.get("").and_then(|root| {
-                declarations(root)
-                    .find(|(key, _)| *key == install_name)
-                    .map(|(_, spec)| spec)
+            let packages = lock.get("packages").ok_or(unsupported)?;
+            let importer_spec = packages.get(importer).and_then(|entry| {
+                declarations(entry)
+                    .find(|(_, key, _)| *key == install_name)
+                    .map(|(_, _, spec)| spec)
             });
-            (entry, root_spec)
+            if !importer.is_empty() && importer_spec.is_none() {
+                return Err(
+                    "workspace npm lockfile does not declare this dependency for the importer",
+                );
+            }
+            let mut location = importer;
+            let entry = loop {
+                let path = if location.is_empty() {
+                    format!("node_modules/{install_name}")
+                } else {
+                    format!("{location}/node_modules/{install_name}")
+                };
+                if let Some(entry) = packages.get(&path) {
+                    break entry;
+                }
+                if location.is_empty() {
+                    return Err(missing);
+                }
+                location = location.rsplit_once('/').map_or("", |(parent, _)| parent);
+            };
+            (entry, importer_spec)
         }
-        _ => return None,
+        _ => return Err(unsupported),
     };
-    Some((lock_version, entry, root_spec))
+    Ok((lock_version, entry, importer_spec))
 }
 
 fn public_entry(entry: &Value) -> bool {
@@ -242,6 +312,21 @@ fn range_matches(spec: &str, version: &Version) -> Option<bool> {
 mod tests {
     use super::*;
 
+    fn fixture(manifest: &str, lock: Option<&str>) -> Vec<ExternalPackage> {
+        let mut packages = parse(
+            "package.json",
+            manifest,
+            lock.map(|text| ("package-lock.json", text)),
+            "",
+        );
+        for package in &mut packages {
+            package.declaration_key.clear();
+            package.lockfile = None;
+            package.version_reason = None;
+        }
+        packages
+    }
+
     fn dependency(name: &str, version: Option<&str>, spec: &str) -> ExternalPackage {
         ExternalPackage {
             ecosystem: Kind::Npm,
@@ -249,6 +334,10 @@ mod tests {
             version: version.map(str::to_owned),
             spec: spec.into(),
             aliases: Vec::new(),
+            manifest_path: "package.json".into(),
+            declaration_key: String::new(),
+            lockfile: None,
+            version_reason: None,
         }
     }
 
@@ -269,7 +358,7 @@ mod tests {
             "node_modules/private":{"version":"1.2.0","resolved":"https://example.test/private.tgz"}
         }}"#;
         assert_eq!(
-            parse(manifest, Some(lock)),
+            fixture(manifest, Some(lock)),
             vec![
                 dependency("bad-version", None, "1.2"),
                 dependency("mismatch", None, "^2"),
@@ -294,7 +383,7 @@ mod tests {
             "node_modules/wrong":{"name":"thing","version":"1.2.0"}}}"#;
         for lock in [v1_lock, v2_lock] {
             assert_eq!(
-                parse(manifest, Some(lock)),
+                fixture(manifest, Some(lock)),
                 vec![
                     ExternalPackage {
                         aliases: vec!["alias".into()],
@@ -320,7 +409,7 @@ mod tests {
             "devDependencies":{"exact":"1.2.3-beta.1"},
             "optionalDependencies":{"same":"npm:exact@1.2.3-beta.1","duplicate":"npm:exact@1.2.3-beta.1"}}"#;
         assert_eq!(
-            parse(manifest, None),
+            fixture(manifest, None),
             vec![
                 dependency("exact", Some("1.2.3-beta.1"), "1.2.3-beta.1"),
                 ExternalPackage {

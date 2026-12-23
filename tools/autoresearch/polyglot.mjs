@@ -35,7 +35,7 @@ const flags = ["-I", "-B", "-S", "-X", "utf8"];
 // Read once per batch. Neither the upstream .git directory nor .meta solutions reach a trial.
 export async function loadExercises(ids, controls = false) {
   // Resolve before dropping PATH; never search the candidate checkout for an interpreter.
-  const { stdout } = await exec(python, [...flags, "-c", "import sys, unittest; print(sys.executable)"], { timeout: 5000 });
+  const { stdout } = await exec(python, [...flags, "-c", "import sys, unittest; print(sys.executable)"], { timeout: 5000, windowsHide: true });
   const interpreter = stdout.trim();
   const dir = await mkdtemp(join(tmpdir(), "armetiq-aider-"));
   try {
@@ -87,7 +87,7 @@ export async function setupExercise(task, root, sandboxed = false) {
       // Execute only the submitted module with fresh trusted tests, never a modified test file.
       const grade = async (directory, { command, args, env }) => {
         await materialize(directory, await readFile(join(cwd, source)));
-        const { stdout } = await exec(command, args, { cwd: directory, env, timeout: 15_000 });
+        const { stdout } = await exec(command, args, { cwd: directory, env, timeout: 15_000, windowsHide: true });
         return stdout.trimEnd().endsWith("ARMETIQ verification passed");
       };
       try {

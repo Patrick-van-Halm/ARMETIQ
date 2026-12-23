@@ -17,6 +17,14 @@ const result = (used_percent) => Response.json({
   credits: { has_credits: true, balance: "150" },
 });
 
+test("only hosted Codex confirms an explicit usage limit without a reset time", () => {
+  const model = { provider: "openai-codex", id: "fixture", baseUrl: "https://chatgpt.com/backend-api" };
+  const failure = { provider: model.provider, model: model.id, errorMessage: "Codex error: The usage limit has been reached" };
+  assert.equal(quotaEvidence(model, failure)?.confirmed, true);
+  assert.equal(quotaEvidence({ ...model, baseUrl: "https://example.com" }, failure), undefined);
+  assert.equal(quotaEvidence(model, { ...failure, errorMessage: "Codex error: Too many requests" }), undefined);
+});
+
 test("a delayed Codex quota probe cannot read a different account", async (t) => {
   const model = { provider: "openai-codex", id: "fixture", baseUrl: "https://chatgpt.com/backend-api" };
   let account = "account-one";

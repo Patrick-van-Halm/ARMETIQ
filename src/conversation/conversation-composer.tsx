@@ -112,10 +112,9 @@ function SessionComposer({
         : state.subagents,
     [stack, state.items, state.run?.firstItem, state.subagents],
   );
-  const compactionStatus =
-    operation === "summarize"
-      ? "Compacting with the current model…"
-      : state.autoCompaction && compactionMessages[state.autoCompaction];
+  const compactionStatus = state.compacting
+    ? "Compacting with the current model…"
+    : state.autoCompaction && compactionMessages[state.autoCompaction];
   const active = modelSettings?.active;
   const supportsImages = modelSettings?.supportsImages === true;
   const hasContent = hasComposerContent(state.draft, draftImages.length);
@@ -347,32 +346,6 @@ function SessionComposer({
         }}
       >
         <QueuedFollowUps pi={pi} supportsImages={supportsImages} />
-        {suggestions?.length ? (
-          <div
-            className="-mx-1 mb-1 flex max-h-36 flex-wrap items-center gap-1.5 overflow-y-auto p-1"
-            aria-live="polite"
-          >
-            <span className="text-xs text-muted-foreground">
-              {isRunning || state.queue.length
-                ? "Add to queue"
-                : "Suggested follow-ups"}
-            </span>
-            {suggestions.map((suggestion, index) => (
-              <Button
-                key={suggestion}
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-auto min-h-7 max-w-full py-1 text-left whitespace-normal"
-                aria-keyshortcuts={`Alt+${index + 1}`}
-                onClick={() => pi.sendPrompt({ suggestion })}
-              >
-                <span className="wrap-anywhere">{suggestion}</span>
-                <Kbd>Alt+{index + 1}</Kbd>
-              </Button>
-            ))}
-          </div>
-        ) : null}
         {modelSettingsError && (
           <InlineError
             compact
@@ -426,7 +399,36 @@ function SessionComposer({
             chat’s context.
           </p>
         )}
-        <div className="rounded-xl border border-border bg-card shadow-float transition-colors focus-within:border-primary/50">
+        {suggestions?.length ? (
+          <div className="follow-up-tray relative mx-[clamp(2rem,10%,6rem)] rounded-t-3xl border border-b-0 border-primary/50 bg-background px-2 pt-2">
+            <div className="max-h-48 overflow-y-auto" aria-live="polite">
+              {isRunning || state.queue.length ? (
+                <span className="px-2 text-xs text-muted-foreground">
+                  Add to queue
+                </span>
+              ) : (
+                <span className="sr-only">Suggested follow-ups</span>
+              )}
+              {suggestions.map((suggestion, index) => (
+                <Button
+                  key={suggestion}
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-auto min-h-8 w-full justify-between gap-3 py-1 text-left whitespace-normal focus-visible:ring-inset"
+                  aria-keyshortcuts={`Alt+${index + 1}`}
+                  onClick={() => pi.sendPrompt({ suggestion })}
+                >
+                  <span className="wrap-anywhere">{suggestion}</span>
+                  <Kbd>Alt+{index + 1}</Kbd>
+                </Button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+        <div
+          className={`rounded-xl border bg-card shadow-float transition-colors focus-within:border-primary/50 ${suggestions?.length ? "border-primary/50" : "border-border"}`}
+        >
           {loopEditing && (
             <IterativePromptPanel
               plan={state.loopPlan}

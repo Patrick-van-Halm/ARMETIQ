@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { measure, decide } from "./score.mjs";
+import { measure, measureScreen, decide } from "./score.mjs";
 import { inventory, jobsFor, packs } from "./catalog.mjs";
 
 function batch(split = "dev") {
@@ -78,7 +78,10 @@ test("ledger keeps the incumbent after a loss and checks both holdout snapshots"
   }
   assert.equal(record("dev", "start", "a", 100).decision, "baseline");
   assert.equal(record("dev", "loss", "b", 120).decision, "discard");
+  assert.equal(record("dev", "repeat", "b", 120).plateau, false);
   assert.equal(record("dev", "win", "c", 80).against, "start");
+  assert.equal(record("dev", "tie", "d", 80).plateau, false);
+  assert.equal(record("dev", "slower", "e", 100).plateau, true);
   record("holdout", "control", "a", 100);
   assert.throws(() => record("holdout", "wrong", "b", 80), /snapshot/);
   assert.equal(record("holdout", "final", "c", 80).decision, "keep");
@@ -98,6 +101,22 @@ test("account for stack reads, not writes; prefer reuse without rewarding cache 
   worker.cacheRead += 10;
   rows.at(-1).agentTokens += 10;
   assert.equal(decide(best, measure("dev", rows)).decision, "discard");
+});
+
+test("adaptive screening ignores timing and cannot be scored as a serial finalist", () => {
+  const rows = batch();
+  Object.assign(rows[0].configuration, { execution: "sandboxed", runtime: "pinned" });
+  for (const row of rows) Object.assign(row, { parallelism: "adaptive", execution: "sandboxed" });
+  const best = measureScreen(rows);
+  assert.throws(() => measureScreen([...rows, { type: "early-rejection" }]), /partial/);
+  assert.throws(() => measure("dev", rows), /serial/);
+  for (const row of rows.slice(1)) row.promptMs = 1;
+  assert.equal(decide(best, measureScreen(rows)).decision, "discard");
+  rows[1].usage.input--;
+  rows[1].agentTokens--;
+  assert.equal(decide(best, measureScreen(rows)).decision, "keep");
+  for (const row of rows) row.parallelism = 1;
+  assert.throws(() => decide(best, measure("dev", rows)), /conditions changed/);
 });
 
 test("faster answers cannot compensate for shifting failures to another case", () => {

@@ -49,6 +49,10 @@ function registerGit(pi, cwd) {
       if (action === "status") {
         const status = await git(["status", "--porcelain=v1", "--branch", "--untracked-files=all", ...scope], root, signal);
         if (!status.ok) return text(firstLine(status.stderr), true);
+        // Untracked files contribute neither a HEAD diff nor cross-session edit warnings.
+        if (!path && status.stdout.split("\n").every((row) => !row || row.startsWith("## ") || row.startsWith("?? "))) {
+          return text(cleanStatus(status.stdout));
+        }
         const stat = await git(["diff", "--shortstat", "HEAD", ...scope], root, signal);
         const summary = stat.ok && stat.stdout.trim() ? `\n${stat.stdout.trim().replace(/ changed|\(\+\)|\(-\)/g, "")}` : "";
         return text(cleanStatus(status.stdout) + summary + await otherSessionEdits(root, status.stdout));

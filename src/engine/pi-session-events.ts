@@ -194,6 +194,8 @@ export function applyEvent(
   if (event.type === "host_engine_restarted" && state.session?.connected) {
     return {
       ...state,
+      compacting: false,
+      afterCompact: null,
       modelSettings: null,
       modelSettingsError: null,
       chatQuota: null,
@@ -206,6 +208,8 @@ export function applyEvent(
     const finished = finishRun(state);
     return {
       ...finished,
+      compacting: false,
+      afterCompact: null,
       chatQuota: null,
       subagents: interruptWorkers(finished.subagents),
       historyParts: null,
@@ -216,6 +220,7 @@ export function applyEvent(
         connected: false,
         idleDisconnect:
           !state.run &&
+          !state.compacting &&
           !state.stopping &&
           !state.providerAuth &&
           !state.dialogs.length,

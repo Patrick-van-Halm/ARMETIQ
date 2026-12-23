@@ -1,21 +1,8 @@
-import {
-  BookOpen,
-  Check,
-  ImagePlus,
-  Maximize2,
-  Minimize2,
-  Settings2,
-} from "lucide-react";
+import { BookOpen, ImagePlus, Maximize2, Minimize2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { HoverCard } from "@/components/ui/hover-card";
+import { Kbd } from "@/components/ui/kbd";
 import { MAX_IMAGES } from "../engine/chat-image";
 import {
   readConversationSetting,
@@ -66,6 +53,7 @@ export function ComposerTools({
   onModifiedEnterChange: (modifiedEnter: boolean) => void;
 }) {
   const imagePicker = useRef<HTMLInputElement>(null);
+  const sendKey = modifiedEnter ? "Ctrl/⌘+Enter" : "Enter";
   const expandLabel = expanded ? "Collapse composer" : "Expand composer";
   return (
     <div className="flex flex-wrap items-center gap-1 px-2 pb-1">
@@ -129,39 +117,27 @@ export function ComposerTools({
           </Button>
         </HoverCard>
       )}
-      <div className="ml-auto">
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost"
-              aria-label="Composer options"
-            >
-              <Settings2 aria-hidden="true" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-max">
-            <DropdownMenuLabel>Send message with</DropdownMenuLabel>
-            {[
-              [false, "Enter", "Shift+Enter adds a new line"],
-              [true, "Ctrl/⌘+Enter", "Enter adds a new line"],
-            ].map(([value, label, hint]) => (
-              <DropdownMenuItem
-                key={String(value)}
-                onSelect={() => onModifiedEnterChange(value === true)}
-              >
-                <Check
-                  aria-hidden="true"
-                  className={modifiedEnter === value ? "" : "invisible"}
-                />
-                <span>{label}</span>
-                <span className="text-xs text-muted-foreground">{hint}</span>
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
+      <HoverCard
+        side="top"
+        align="end"
+        className="text-muted-foreground"
+        content={
+          modifiedEnter
+            ? "Enter adds a new line"
+            : "Shift+Enter adds a new line"
+        }
+      >
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          className="ml-auto px-1"
+          aria-label={`Send with ${sendKey}. Change send shortcut`}
+          onClick={() => onModifiedEnterChange(!modifiedEnter)}
+        >
+          <Kbd>{sendKey}</Kbd>
+        </Button>
+      </HoverCard>
     </div>
   );
 }

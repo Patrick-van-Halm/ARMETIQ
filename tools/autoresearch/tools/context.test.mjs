@@ -171,6 +171,31 @@ test("receipt export is single-use; captures expire and cannot cross sessions", 
   assert.equal((await page.execute("three", { id })).isError, true);
 });
 
+test("repeat-until runs resume at milestones but not after verification, Stop or stalled replies", () => {
+  const { hooks } = register(verdictExtension);
+  const user = content => hooks.get("message_start")({ message: { role: "user", content } });
+  const finish = (text, toolResults = []) => hooks.get("turn_end")({
+    outcome: "completed", entries: [], toolResults,
+    message: { stopReason: "stop", content: [{ type: "text", text }] },
+  }, { hasPendingMessages: () => false });
+  user("Why did you stop looping until completion?");
+  assert.equal(finish("Status"), undefined);
+  user("Alright continue working on this. Do not stop until fully implemented");
+  assert.equal(finish("Tests passed. Seven handoffs remain.").continue, true);
+  finish("", [{}]);
+  assert.equal(finish("Plan checkpoint: closed").continue, true);
+  finish("", [{}]);
+  assert.equal(finish("Loop verified: Replay showed zero handoffs."), undefined);
+  user("Continue until seamless is achieved");
+  assert.equal(finish("Loop blocked: Need access to the second device."), undefined);
+  user("Can you keep testing until all tests pass?");
+  assert.equal(finish("One test failed.").continue, true);
+  assert.equal(finish("Repeating the same status"), undefined);
+  user("Keep testing and fixing until all tests pass");
+  hooks.get("agent_settled")({ aborted: true });
+  assert.equal(finish("Unrelated reply"), undefined);
+});
+
 test("formal verdict requires one production submission with the evidence-backed polarity", async t => {
   const inputs = await scratch(t);
   const wire = register(verdictExtension);

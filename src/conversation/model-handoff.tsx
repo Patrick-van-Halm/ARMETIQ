@@ -1,7 +1,6 @@
-import { useEffect, useRef } from "react";
 import { canCompose, canUseSession } from "../engine/pi-workspace-state";
 import type { usePiWorkspace } from "../engine/use-pi-workspace";
-import { needsCompaction, type Selection } from "../models/handoff";
+import { needsCompaction } from "../models/handoff";
 import { ModelControls } from "./model-controls";
 
 export function ModelHandoff({
@@ -12,34 +11,8 @@ export function ModelHandoff({
   nameOf: (provider: string) => string;
 }) {
   const { state, loadModelSettings } = pi;
-  const { modelSettings, operation, autoCompaction, session } = state;
-  const afterCompact = useRef<{
-    sessionId: string;
-    selection: Selection;
-  } | null>(null);
+  const { modelSettings, session } = state;
   const disabled = !canUseSession(state);
-
-  // The compact command acknowledges dispatch before the terminal response releases the composer.
-  useEffect(() => {
-    if (!afterCompact.current || operation === "summarize") return;
-    const { sessionId, selection } = afterCompact.current;
-    afterCompact.current = null;
-    if (
-      autoCompaction === "finished" &&
-      !state.error &&
-      !disabled &&
-      session?.connected &&
-      session.id === sessionId
-    )
-      void loadModelSettings(selection);
-  }, [
-    autoCompaction,
-    operation,
-    state.error,
-    disabled,
-    session,
-    loadModelSettings,
-  ]);
 
   return (
     <ModelControls
@@ -55,8 +28,7 @@ export function ModelHandoff({
           needsCompaction(modelSettings, change, state.contextTokens)
         ) {
           if (!canCompose(state) || state.steeringId) return;
-          afterCompact.current = { sessionId: session.id, selection: change };
-          void pi.summarize();
+          void pi.summarize(change);
           return;
         }
         void loadModelSettings(change);

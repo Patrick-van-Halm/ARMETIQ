@@ -19,16 +19,18 @@ const dateTime = new Intl.DateTimeFormat(undefined, {
   minute: "2-digit",
 });
 
-function ResetRow({
+export function ResetRow({
   processId,
   provider,
   reset,
   disabled,
+  onRedeemed,
 }: {
   processId: string | undefined;
   provider: string;
   reset: UsageReset;
   disabled: boolean;
+  onRedeemed?: () => void;
 }) {
   const toast = useToast();
   const [confirming, setConfirming] = useState(false);
@@ -70,13 +72,14 @@ function ResetRow({
     setError(null);
     try {
       const result = await redeemUsageReset(processId, provider, reset.id);
-      if (result.ok)
+      if (result.ok) {
+        onRedeemed?.();
         toast.show({
           id: "usage-reset",
           tone: "success",
           message: result.message,
         });
-      else setError(result.message);
+      } else setError(result.message);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -99,14 +102,14 @@ function ResetRow({
           </p>
         </div>
         {confirming ? (
-          <div ref={areaRef} className="flex items-center gap-1">
+          <div ref={areaRef} className="flex flex-wrap items-center gap-1">
             <span className="text-xs text-muted-foreground">
               Use it now? This can’t be undone.
             </span>
             <Button
               ref={confirmRef}
               size="sm"
-              disabled={busy}
+              disabled={busy || disabled}
               onClick={() => void redeem()}
             >
               {busy && (

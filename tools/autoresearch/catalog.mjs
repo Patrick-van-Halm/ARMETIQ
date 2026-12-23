@@ -40,12 +40,14 @@ export function inventory(pack = "all") {
 // The scorer and runner must agree on every expected attempt, including failed rounds.
 export function jobsFor(split, pack) {
   const cases = inventory(pack)[split];
+  const action = /^tool:\w+:action:(\w+)$/.exec(pack)?.[1];
+  if (cases.tools?.length === 0) throw new Error(`No ${split} cases for ${pack}.`);
   const jobs = [];
   for (let round = 1; round <= rounds; round++) {
     for (const [suite, ids] of Object.entries(cases)) {
       for (const id of ids) jobs.push({
         suite, case: id, variant: suite === "stack" ? "current" : "production", round,
-        ...(suite === "tools" && toolIdentity(id)),
+        ...(suite === "tools" && toolIdentity(id, action)),
       });
     }
   }

@@ -45,6 +45,7 @@ export function usePiProvider(
       update((s) => ({
         ...s,
         operation: "settings",
+        afterCompact: change === s.afterCompact ? null : s.afterCompact,
         modelSettingsError: null,
       }));
       let modelSettingsError: string | null = null;
@@ -195,12 +196,19 @@ export function usePiProvider(
     returnedTo.current = processId;
     const s = readState();
     if (
+      !s.afterCompact &&
       s.sentModel &&
       canUseSession(s) &&
       !showsSelection(s.modelSettings, s.sentModel)
     )
       void loadModelSettings(s.sentModel);
   }, [processId, loaded, readState, loadModelSettings]);
+
+  // A background compaction must apply its selection only when that chat is active.
+  const pendingSelection = canUseSession(state) ? state.afterCompact : null;
+  useEffect(() => {
+    if (pendingSelection) void loadModelSettings(pendingSelection);
+  }, [pendingSelection, loadModelSettings]);
 
   const needsModelSettings = Boolean(
     state.session?.connected &&

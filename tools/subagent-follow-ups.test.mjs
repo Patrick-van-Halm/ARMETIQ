@@ -58,7 +58,7 @@ const hooks = registerHooks({
 const { default: registerSubagent } = await import(new URL("subagent.js", source)).finally(() => hooks.deregister());
 const { workers } = await import(workerUrl);
 
-async function setup(t, entries = []) {
+async function setup(t, entries = [], persist = false) {
   const dir = await mkdtemp(join(tmpdir(), "armetiq-subagent-"));
   const config = {
     ARMETIQ_SUBAGENT_ARGS: join(dir, "args.json"),
@@ -81,7 +81,7 @@ async function setup(t, entries = []) {
     cwd: dir,
     model: { name: "Fixture" },
     modelRegistry: { getAvailable: () => [] },
-    sessionManager: { getEntries: () => entries, getBranch: () => entries, getSessionFile: () => undefined },
+    sessionManager: { getEntries: () => entries, getBranch: () => entries, getSessionFile: () => persist ? join(dir, "session.jsonl") : undefined },
     ui: { notify: (message) => notices.push(message) },
   };
   const emit = (event, data) => handlers.get(event)?.(data, ctx);
@@ -106,6 +106,36 @@ async function setup(t, entries = []) {
   await setImmediate();
   return { worker: workers.pop(), execute, ctx, followUp: (task) => execute(task, id), reports, notices, emit };
 }
+
+test("recalled reports precede the active conversation as tool results arrive", async (t) => {
+  const data = { id: "3", task: "Check the build", outcome: "Passed" };
+  const { emit } = await setup(t, [{ type: "custom", customType: "armetiq-subagent-checkpoint", data }]);
+  const user = { role: "user", content: "Check the tests", timestamp: 100 };
+  const result = { role: "toolResult", toolCallId: "check", content: [] };
+  const first = emit("context", { messages: [user] }).messages;
+  const next = emit("context", { messages: [user, result] }).messages;
+  assert.equal(first.at(-1), user);
+  assert.match(first[0].content, /Check the build/);
+  assert.deepEqual(next, [...first, result]);
+  const visible = { customType: "armetiq-subagent", details: { subagent: data } };
+  assert.equal(emit("context", { messages: [visible, user] }), undefined);
+});
+
+test("a visible older report does not hide a follow-up checkpoint", async (t) => {
+  const { worker, followUp, reports, emit } = await setup(t, [], true);
+  await followUp("Check the updated build");
+  worker.finish("Initial build result");
+  await setImmediate();
+  worker.finish("Updated build passed");
+  await setImmediate();
+
+  const visible = (report) => ({ customType: "armetiq-subagent", details: report });
+  const earlier = visible(reports[0]);
+  const latest = visible(reports[1]);
+  const recalled = emit("context", { messages: [earlier] });
+  assert.match(recalled?.messages[0].content ?? "", /Updated build passed/);
+  assert.equal(emit("context", { messages: [earlier, latest] }), undefined);
+});
 
 test("a restored allocation advances the worker ID without making it resumable", async (t) => {
   const entries = [{ type: "custom", customType: "armetiq-subagent-allocated", data: { id: "3" } }];

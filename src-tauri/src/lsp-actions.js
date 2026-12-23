@@ -1,5 +1,5 @@
 import { editsFromWorkspaceEdit } from "./code-edits.js";
-import { SymbolLookupError } from "./code-navigation.js";
+import { reuseCodeEvidence, SymbolLookupError } from "./code-navigation.js";
 import { locationsOf } from "./lsp-locations.js";
 import { inside } from "./lsp-roots.js";
 
@@ -26,13 +26,21 @@ function callRows(project, workspace, calls, direction) {
   return { rows, external };
 }
 
-async function calls(project, document, navigate, { position, direction, workspace, signal }) {
+export async function prepareHierarchy(project, document, navigate, position, signal) {
   if (!document.capabilities.callHierarchyProvider) {
     throw new SymbolLookupError(`The ${project.server.label} server does not provide call hierarchy. Use code action=references.`);
   }
-  const items = await navigate("textDocument/prepareCallHierarchy", { position });
-  const item = Array.isArray(items) ? items[0] : items;
-  if (!item) throw new SymbolLookupError("The language server found no callable symbol there. Use code action=references.");
+  return reuseCodeEvidence(
+    () => [project, "callHierarchy", document.uri, document.version, position.line, position.character], signal, async () => {
+      const items = await navigate("textDocument/prepareCallHierarchy", { position });
+      const prepared = Array.isArray(items) ? items : items ? [items] : [];
+      if (!prepared.length) throw new SymbolLookupError("The language server found no callable symbol there. Use code action=references.");
+      return prepared;
+    });
+}
+
+async function calls(project, document, navigate, { position, direction, workspace, signal }) {
+  const [item] = await prepareHierarchy(project, document, navigate, position, signal);
   const method = direction === "callers" ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls";
   return callRows(project, workspace, await project.client.request(method, { item }, signal), direction);
 }

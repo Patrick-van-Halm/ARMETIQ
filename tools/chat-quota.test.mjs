@@ -14,7 +14,7 @@ const hooks = registerHooks({
 });
 const { applyEvent } = await import("../src/engine/pi-session-events.ts");
 const { emptySession } = await import("../src/engine/pi-workspace-state.ts");
-const { chatQuotaNotice, invalidateChatQuota, recoverableChatQuota } = await import("../src/engine/chat-quota.ts");
+const { chatQuotaNotice, invalidateChatQuota, recoverableChatQuota, retryableNetworkReply } = await import("../src/engine/chat-quota.ts");
 const { shouldSuggestDone } = await import("../src/todos/todo-sessions.ts");
 hooks.deregister();
 
@@ -63,6 +63,20 @@ test("Pi's provider-neutral quota reaches chat recovery, but work already starte
     assert.equal(quota.account?.provider, target.provider);
     assert.equal(quota.speed, "default");
   }
+});
+
+test("only the current settled network interruption can be retried manually", () => {
+  const started = event(initialView(), { type: "agent_start" });
+  const reply = event(started, { type: "message_end", message: {
+    role: "assistant", provider: target.provider, model: target.id, timestamp: Date.now(),
+    content: [], stopReason: "error", errorMessage: "ECONNRESET: The socket connection was closed unexpectedly.",
+  } });
+  assert.equal(retryableNetworkReply(reply), null);
+  const failed = event(reply, { type: "agent_settled" });
+  assert.ok(retryableNetworkReply(failed));
+  assert.equal(recoverableChatQuota(failed), null);
+  assert.equal(retryableNetworkReply({ ...failed, error: "Another error" }), null);
+  assert.equal(retryableNetworkReply(event(reply, { type: "agent_settled", aborted: true })), null);
 });
 
 test("chat rejects stale quota notices and keeps generic errors and ambiguous history manual", () => {

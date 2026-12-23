@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
 
@@ -42,11 +42,21 @@ function captureTimeout(timeout) {
   return duration;
 }
 
-function argumentsFor(args, options) {
-  if (Array.isArray(args)) return [args, options ?? {}];
-  if (args == null) return [[], options ?? {}];
-  if (typeof args === "object") return [[], args];
-  throw new TypeError("Child process arguments must be an array");
+const isGit = (command) => /^git(?:\.exe)?$/i.test(basename(command));
+
+function argumentsFor(command, args, options) {
+  if (args != null && !Array.isArray(args)) {
+    if (typeof args !== "object") throw new TypeError("Child process arguments must be an array");
+    options = args;
+    args = [];
+  }
+  const opts = { ...options, windowsHide: true };
+  const scratch = process.env.ARMETIQ_SANDBOX_STDIO_DIR;
+  // Git must stop before it tries to stat the inaccessible parent of a plain project.
+  if (scratch && isAbsolute(scratch) && isGit(command)) {
+    opts.env = { ...(opts.env ?? process.env), GIT_CEILING_DIRECTORIES: dirname(scratch).replaceAll("\\", "/") };
+  }
+  return [args ?? [], opts];
 }
 
 function slots(stdio) {
@@ -192,7 +202,7 @@ function attachOutput(child, capture, limit) {
 }
 
 export function spawn(command, args, options) {
-  const [argv, opts] = argumentsFor(args, options);
+  const [argv, opts] = argumentsFor(command, args, options);
   const stdio = slots(opts.stdio);
   if (stdio[0] === "pipe") {
     throw failure('Async piped stdin is unsupported; set stdio[0] to "ignore", "inherit", or an open descriptor');
@@ -243,7 +253,7 @@ export function execFile(command, args, options, callback) {
     options = undefined;
   }
   if (callback != null && typeof callback !== "function") throw new TypeError("callback must be a function");
-  const [argv, opts] = argumentsFor(args, options);
+  const [argv, opts] = argumentsFor(command, args, options);
   if (opts.shell) throw failure("Sandboxed execFile does not support a shell");
   const limit = maxCaptureSize(opts.maxBuffer);
   const encoding = opts.encoding === undefined ? "utf8" : opts.encoding;
@@ -252,9 +262,11 @@ export function execFile(command, args, options, callback) {
     collectExecFile(child, command, argv, { killSignal: opts.killSignal, limit, encoding, callback });
     return child;
   };
-  // These native helpers read exactly one request through EOF. Start only after
-  // stdin.end() so a growing regular file cannot deliver a premature EOF.
-  if (argv.length === 1 && ["--armetiq-code-graph", "--stack-tool"].includes(argv[0])) {
+  // Code Graph sends a finite list of blob IDs to Git. Like the native helpers,
+  // these batches must wait for stdin.end() to avoid a premature EOF.
+  const snapshotBatch = isGit(command) &&
+    argv.at(-2) === "cat-file" && ["--batch", "--batch-check=%(objectname) %(objectsize)"].includes(argv.at(-1));
+  if (snapshotBatch || (argv.length === 1 && ["--armetiq-code-graph", "--stack-tool"].includes(argv[0]))) {
     return finiteStdin(start, opts, callback, encoding);
   }
   return start();
@@ -379,7 +391,7 @@ function inputBuffer(input, encoding) {
 }
 
 export function spawnSync(command, args, options) {
-  const [argv, opts] = argumentsFor(args, options);
+  const [argv, opts] = argumentsFor(command, args, options);
   const stdio = slots(opts.stdio);
   if (opts.input != null && stdio[0] !== "pipe") throw failure("spawnSync input requires piped stdin");
   if (!stdio.includes("pipe")) return nativeSpawnSync(command, argv, opts);
@@ -415,7 +427,7 @@ export function spawnSync(command, args, options) {
 }
 
 export function execFileSync(command, args, options) {
-  const [argv, opts] = argumentsFor(args, options);
+  const [argv, opts] = argumentsFor(command, args, options);
   if (opts.shell) throw failure("Sandboxed execFileSync does not support a shell");
   const result = spawnSync(command, argv, opts);
   if (result.error || result.status !== 0 || result.signal !== null) {

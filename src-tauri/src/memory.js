@@ -18,11 +18,18 @@ function recallKey(ctx) {
 function originalMessage(messages, user) {
   const index = messages.indexOf(user);
   if (index >= 0) return index;
-  // Pi may project the transcript into new objects. Do not bind to a different prompt.
-  const matches = (message) => message.role === "user" && message.timestamp === user.timestamp &&
-    JSON.stringify(message.content) === JSON.stringify(user.content);
-  const first = messages.findIndex(matches);
-  return first === messages.findLastIndex(matches) ? first : -1;
+  // Pi may clone the transcript. Only bind a unique match, even for repeated timestamps.
+  let content;
+  let found = -1;
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    if (message.role !== "user" || message.timestamp !== user.timestamp) continue;
+    content ??= JSON.stringify(user.content);
+    if (JSON.stringify(message.content) !== content) continue;
+    if (found >= 0) return -1;
+    found = i;
+  }
+  return found;
 }
 
 async function refreshRecall(turn, openedStore) {

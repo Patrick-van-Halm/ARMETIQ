@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -144,6 +145,32 @@ function flatten(items, depth = 0, parent = null) {
 }
 
 export class SymbolLookupError extends Error {}
+
+// The body and call directions share evidence only within one context action.
+const contextEvidence = new AsyncLocalStorage();
+export const withCodeContext = (run) => contextEvidence.run(new WeakMap(), run);
+
+export async function reuseCodeEvidence(key, signal, read) {
+  const scope = contextEvidence.getStore();
+  if (!scope) return read();
+  signal?.throwIfAborted();
+  const entry = key();
+  if (!entry) return read();
+  const [owner, ...parts] = entry;
+  if (!scope.has(owner)) scope.set(owner, new Map());
+  const values = scope.get(owner);
+  const id = JSON.stringify(parts);
+  if (values.has(id)) return values.get(id);
+  const value = await read();
+  signal?.throwIfAborted();
+  values.set(id, value);
+  return value;
+}
+
+export function codeFileRevision(file) {
+  const info = statSync(file, { bigint: true, throwIfNoEntry: false });
+  return info && `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+}
 
 let workspacePathGuard;
 let workspaceSearchGlobs;
@@ -305,9 +332,17 @@ export class CodeNavigator {
   }
 
   async locate(symbol, path, signal) {
-    const rows = await this.candidates(symbol, path, signal);
-    if (rows.length > 1) throw this.ambiguous(symbol, rows);
-    return rows[0];
+    return reuseCodeEvidence(() => {
+      // A project-wide lookup can change even when its previous declaration file does not.
+      if (!path) return undefined;
+      const file = this.file(path);
+      const revision = codeFileRevision(file);
+      return revision && [this.server, "locate", file, revision, symbol];
+    }, signal, async () => {
+      const rows = await this.candidates(symbol, path, signal);
+      if (rows.length > 1) throw this.ambiguous(symbol, rows);
+      return rows[0];
+    });
   }
 
   ambiguous(symbol, rows) {

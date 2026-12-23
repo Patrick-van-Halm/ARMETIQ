@@ -12,20 +12,20 @@ import { observeTools, toolGrade } from "./tool-metrics.mjs";
 test("targeted packs cover each mode once, disjoint from end-to-end", () => {
   const { tools, caseCount, toolCount } = coverage();
   assert.equal(toolCount, 42);
-  assert.equal(caseCount, 258);
+  assert.equal(caseCount, 300);
   const all = new Set();
   for (const split of ["dev", "holdout"]) {
     const jobs = jobsFor(split, "tools");
     const packed = Object.keys(tools).flatMap(name => jobsFor(split, `tool:${name}`));
     const key = job => `${job.case}/${job.round}`;
     assert.deepEqual(packed.map(key).sort(), jobs.map(key).sort());
-    const graph = ["contracts", "architecture"].flatMap(mode => jobsFor(split, `tool:code_graph:${mode}`));
+    const graph = ["contracts", "architecture", "dependencies", "evidence", "imports", "impact", "languages", "changes", "trace"].flatMap(mode => jobsFor(split, `tool:code_graph:${mode}`));
     assert.deepEqual(graph.map(key).sort(), jobsFor(split, "tool:code_graph").map(key).sort());
     for (const job of [...jobs, ...jobsFor(split, "all")]) all.add(key(job));
   }
-  assert.equal(all.size, 326 * 3);
+  assert.equal(all.size, 368 * 3);
   for (const [name, stats] of Object.entries(tools)) {
-    const modes = name === "code_graph" ? 2 : 1;
+    const modes = name === "code_graph" ? 9 : 1;
     assert.deepEqual(stats, { devUse: 4 * modes, holdoutUse: modes, avoid: modes, total: 6 * modes });
   }
 });

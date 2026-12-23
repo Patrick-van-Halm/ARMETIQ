@@ -60,12 +60,20 @@ async function importGraph(navigator, cwd, changed, isTest, signal) {
   return found;
 }
 
-async function nameMatches(cwd, changed, tests, known, signal) {
+export const isAffectedTestFile = (file) => testFile.test(file);
+
+export function testNameMatcher(changed) {
   const stems = [...new Set(changed.map((file) => basename(file, extname(file))))]
     .filter((stem) => stem.length >= 3 && !genericStems.has(stem.toLowerCase()));
-  const found = new Map();
-  if (!stems.length) return found;
+  if (!stems.length) return null;
   const patterns = stems.map((stem) => [stem, new RegExp(`(^|[^\\w-])${escape(stem)}([^\\w-]|$)`)]);
+  return (text) => patterns.find(([, pattern]) => pattern.test(text))?.[0];
+}
+
+async function nameMatches(cwd, changed, tests, known, signal) {
+  const found = new Map();
+  const match = testNameMatcher(changed);
+  if (!match) return found;
   for (const test of tests.slice(0, maxTestFiles)) {
     signal?.throwIfAborted();
     if (known.has(test)) continue;
@@ -73,8 +81,8 @@ async function nameMatches(cwd, changed, tests, known, signal) {
     const info = await stat(file).catch(() => null);
     if (!info?.isFile() || info.size > maxTestBytes) continue;
     const text = await readFile(file, { encoding: "utf8", signal }).catch(() => "");
-    const hit = patterns.find(([, pattern]) => pattern.test(text));
-    if (hit) found.set(test, `mentions ${hit[0]}`);
+    const hit = match(text);
+    if (hit) found.set(test, `mentions ${hit}`);
   }
   return found;
 }
@@ -102,8 +110,8 @@ export async function affectedTests({ cwd, path, navigator, signal }) {
     if (!changed.length) return "No changed files. Pass path to check one file.";
   }
   const files = (await git(cwd, ["ls-files", "-co", "--exclude-standard", "-z"], signal)).split("\0").filter(Boolean);
-  const tests = files.filter((file) => testFile.test(file) && !workspacePathProblem(join(cwd, file)));
-  const isTest = (file) => testFile.test(file);
+  const tests = files.filter((file) => isAffectedTestFile(file) && !workspacePathProblem(join(cwd, file)));
+  const isTest = isAffectedTestFile;
   const direct = new Map(changed.filter(isTest).map((file) => [file, "changed"]));
   const graph = navigator ? await importGraph(navigator, cwd, changed, isTest, signal) : new Map();
   for (const file of direct.keys()) graph.delete(file);

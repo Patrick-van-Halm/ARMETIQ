@@ -31,8 +31,8 @@ function add(target, usage) {
 }
 
 // Keep counters only. Never persist messages, commands, tool arguments or worker transcripts.
-export function observe({ target, titleExpected = true } = {}) {
-  const tools = observeTools(target);
+export function observe({ target, titleExpected = true, ...context } = {}) {
+  const tools = observeTools(target, context);
   const children = new Map();
   const child = id => {
     if (!id) throw new Error("Unidentified subagent usage.");

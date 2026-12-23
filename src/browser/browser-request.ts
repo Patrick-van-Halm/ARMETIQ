@@ -30,7 +30,8 @@ export function isBrowserTabLock(
 
 export type BrowserRequest =
   | { action: "search" | "open" | "new_tab"; input: string }
-  | { action: "read" | "screenshot" | "tabs" | BrowserDiagnostic }
+  | { action: "read"; body?: boolean }
+  | { action: "screenshot" | "tabs" | BrowserDiagnostic }
   | { action: BrowserTabLock }
   | { action: "switch_tab" | "close_tab"; tab: number }
   | { action: "emulate"; preview: PreviewRequest | null }
@@ -173,6 +174,7 @@ export function readBrowserRequest(
     return null;
   const [action, ...parts] = dialog.title.slice(prefix.length).split(":");
   const input = parts.join(":");
+  if (action === "read" && input === "body") return { action, body: true };
   if (action === "emulate") return { action, preview: readPreview(input) };
   if (
     (action === "read" ||

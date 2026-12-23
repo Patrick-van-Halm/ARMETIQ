@@ -57,6 +57,21 @@ async function runInAppContainer(t, script, nativeHelper) {
   assert.equal(result.status, 0, `${result.error ?? ""}\n${result.stdout}\n${result.stderr}`);
 }
 
+test("nested console launches stay hidden even when the caller requests a window", { skip }, async t => {
+  await runInAppContainer(t, `
+    const launch = childProcess.ChildProcess.prototype.spawn;
+    let checked = 0;
+    childProcess.ChildProcess.prototype.spawn = function(options) {
+      assert.equal(options.windowsHide, true);
+      checked++;
+      return launch.call(this, options);
+    };
+    const child = spawn(executable, ['-v'], { windowsHide: false, stdio: 'ignore' });
+    assert.equal((await once(child, 'close'))[0], 0);
+    assert.equal(checked, 1);
+  `);
+});
+
 test("async nested output is streamed inside the job, with normal child close and timeout", { skip, timeout: 20_000 }, async (t) => {
   await runInAppContainer(t, `
     assert.equal(spawn, childProcess.spawn);
@@ -143,6 +158,44 @@ test("execFile uses sandboxed capture for callback and promisified callers", { s
       encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
     }), 'ok');
     assert.throws(() => execFileSync(executable, ['-e', 'process.exitCode = 37']), { status: 37 });
+  `);
+});
+
+test("Git discovery stops inside the attempt and still finds nested repositories", { skip }, async (t) => {
+  const git = join(process.env.ProgramFiles, "Git/mingw64/bin/git.exe");
+  await runInAppContainer(t, `
+    const git = ${JSON.stringify(git)};
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync("project/client", { recursive: true });
+    const options = { cwd: "project/client", env: { SystemRoot: process.env.SystemRoot } };
+    await assert.rejects(promisify(execFile)(git, ["grep", "--untracked", "fetch"], options), /not a git repository/i);
+    mkdirSync("project/.git/objects", { recursive: true });
+    mkdirSync("project/.git/refs");
+    writeFileSync("project/.git/HEAD", "ref: refs/heads/main\\n");
+    assert.equal(execFileSync(git, ["rev-parse", "--show-prefix"], options).toString().trim(), "client/");
+  `);
+});
+
+test("Git snapshot batches receive all object IDs before EOF", { skip, timeout: 25_000 }, async (t) => {
+  const git = join(process.env.ProgramFiles, "Git/mingw64/bin/git.exe");
+  await runInAppContainer(t, `
+    const git = ${JSON.stringify(git)};
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(".git/objects", { recursive: true });
+    mkdirSync(".git/refs");
+    writeFileSync(".git/HEAD", "ref: refs/heads/main\\n");
+    const data = Buffer.from([0, 0xff, 10]);
+    const id = execFileSync(git, ["hash-object", "-w", "--stdin"], { input: data }).toString().trim();
+    const batch = flag => new Promise((resolve, reject) => {
+      const child = execFile(git, ["-c", "core.fsmonitor=false", "cat-file", flag], { encoding: "buffer", timeout: 5000 },
+        (error, stdout) => error ? reject(error) : resolve(stdout));
+      child.stdin.on("error", reject);
+      child.stdin.write(id + "\\n");
+      child.stdin.end(id + "\\n");
+    });
+    assert.equal((await batch("--batch-check=%(objectname) %(objectsize)")).toString(), (id + " 3\\n").repeat(2));
+    const blob = Buffer.concat([Buffer.from(id + " blob 3\\n"), data, Buffer.from("\\n")]);
+    assert.deepEqual(await batch("--batch"), Buffer.concat([blob, blob]));
   `);
 });
 

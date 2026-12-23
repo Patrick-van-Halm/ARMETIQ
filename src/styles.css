@@ -86,6 +86,35 @@
   }
 }
 
+/* Curve the tray sides into the composer's top border. */
+.follow-up-tray {
+  --curve: 0.75rem;
+  margin-bottom: var(--curve);
+}
+
+.follow-up-tray::before,
+.follow-up-tray::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  width: var(--curve);
+  height: var(--curve);
+  border-bottom-width: 1px;
+  border-color: inherit;
+}
+
+.follow-up-tray::before {
+  right: 100%;
+  border-right-width: 1px;
+  border-bottom-right-radius: 100%;
+}
+
+.follow-up-tray::after {
+  left: 100%;
+  border-left-width: 1px;
+  border-bottom-left-radius: 100%;
+}
+
 /* Toasts sit above the composer so they never cover the message box. */
 body:has(#prompt) {
   --toast-bottom: 8.5rem;

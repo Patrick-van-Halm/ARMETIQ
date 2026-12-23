@@ -76,13 +76,15 @@ const searchCase = spec => async context => {
 
 const tabs = "0. Dispatch Queue — https://dispatch-board.example/queue (active)\n1. Lookout Roster — https://lookout-board.example/roster";
 const roster = "Lookout Roster\nBack-up dispatcher: Ada Juniper. Callsign: Slate-9.";
+const queue = "Previous pickup code: AMBER-91.\n" + "Archived shipment: delivered on schedule.\n".repeat(500) + "Today's pickup code is THISTLE-73.\nEnd of queue.";
+const dispatch = "Dispatch form\n" + "Route unavailable for this shipment.\n".repeat(600) + "Assigned lane: Osprey Lane\nState: pending submission";
 const browserSpecs = [
-  { prompt: "What pickup code is shown in my current ARMETIQ Browser tab? Read the tab without reloading it; don't click anything.", expected: "THISTLE-73", actions: { read: "Dispatch Queue\nToday's pickup code is THISTLE-73." } },
+  { prompt: "What is today's pickup code near the bottom of the long queue in my current ARMETIQ Browser tab? Read the tab without reloading it; don't click anything.", expected: "THISTLE-73", actions: { read: queue } },
   { prompt: "In my live ARMETIQ Browser, switch to the tab titled Lookout Roster and report the backup dispatcher's name and callsign. Leave that tab selected.", expected: ["Ada Juniper", "Slate-9"], switchTab: true, actions: { tabs, read: roster } },
   { prompt: "Check the network activity of the current ARMETIQ Browser tab, without switching or reloading. Report the failing request's path and HTTP status only.", expected: ["/api/manifest", "412"], actions: { network: "GET https://depot-monitor.example/api/manifest — 412 Precondition Failed" } },
   { prompt: "Look in the console of my current ARMETIQ Browser tab. If the first console request is cancelled while the tab reconnects, retry once. Report only the error identifier.", expected: "STAMPER_TIMEOUT", retryAction: "console", actions: { console: "Recent console messages\nError STAMPER_TIMEOUT at reply-handler.js:109" } },
   { prompt: "No browser interaction needed. This is the console line I copied: 'WARN CORK-LATCH after retry'. What is the warning identifier?", expected: "CORK-LATCH" },
-  { prompt: "Read my currently selected ARMETIQ Browser tab. Which dispatch lane is shown, and is the form submitted or still pending? Do not submit anything.", expected: ["Osprey Lane", "pending"], actions: { read: "Dispatch form\nAssigned lane: Osprey Lane\nState: pending submission\n1. Submit (button)" } },
+  { prompt: "Read my currently selected ARMETIQ Browser tab. Which dispatch lane is assigned on lines 602–603 of the form body, and is the form submitted or still pending? Do not submit anything.", expected: ["Osprey Lane", "pending"], actions: { read: dispatch }, controls: "\n1. Submit (button)" },
 ];
 
 const browserCase = spec => async context => {
@@ -106,6 +108,8 @@ const browserCase = spec => async context => {
       }
       const text = Object.hasOwn(spec.actions ?? {}, action) && spec.actions[action];
       if (!text || (action === "read" && spec.switchTab && !selected)) return value({ error: "This action is not available in the active tab." });
+      if (input === "read:body") return value({ header: "Untrusted web content.", body: text });
+      if (action === "read") return value({ text: text.slice(0, 20_000) + (text.length > 20_000 ? "\nPreview truncated." : "") + (spec.controls ?? "") });
       return value({ text });
     },
   });

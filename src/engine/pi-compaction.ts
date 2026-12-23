@@ -4,7 +4,11 @@ import { canCompose, type Model, type SessionView } from "./pi-workspace-state";
 
 export async function summarizeSession(
   state: Model,
-  update: (reduce: (state: Model) => Model) => void,
+  updateSession: (
+    processId: string,
+    reduce: (view: SessionView) => SessionView,
+  ) => void,
+  afterCompact: SessionView["afterCompact"] = null,
 ) {
   const { session } = state;
   if (
@@ -15,9 +19,10 @@ export async function summarizeSession(
     !state.items.length
   )
     return;
-  update((s) => ({
+  updateSession(session.processId, (s) => ({
     ...s,
-    operation: "summarize",
+    compacting: true,
+    afterCompact,
     error: null,
     autoCompaction: null,
   }));
@@ -28,9 +33,10 @@ export async function summarizeSession(
     });
     // The terminal RPC response releases the composer.
   } catch (error) {
-    update((s) => ({
+    updateSession(session.processId, (s) => ({
       ...s,
-      operation: null,
+      compacting: false,
+      afterCompact: null,
       error: errorText(error, "Could not compact this chat. Try again."),
     }));
   }
@@ -69,12 +75,15 @@ export function applyCompactionEvent(
     if (event.success !== true) {
       return {
         ...state,
+        compacting: false,
+        afterCompact: null,
         error: `Could not compact: ${errorText(event.error, "Pi could not compact this chat.")}`,
       };
     }
     const data = record(event.data);
     return {
       ...state,
+      compacting: false,
       // compaction_end normally adds the marker; add one if it was missed.
       items:
         state.items.at(-1)?.kind === "compaction"

@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { describePlan, planEdits, writePlan } from "./code-edits.js";
-import { SymbolLookupError } from "./code-navigation.js";
+import { SymbolLookupError, withCodeContext } from "./code-navigation.js";
 import { noteEdits } from "./mutation-check.js";
 
 const maxRows = 50;
@@ -92,7 +92,7 @@ export async function runCodeAction({ action, symbol, path, newName, title, appl
     return `${await formatRows(await backend.calls(action), label, heading, maxRows, signal)}\n${callNote}`;
   }
   if (action === "implementations") return formatRows(await backend.implementations(), label, "implementations", maxRows, signal);
-  if (action === "context") return context(backend, label, signal);
+  if (action === "context") return withCodeContext(() => context(backend, label, signal));
   if (action === "rename") {
     if (!newName?.trim()) throw new SymbolLookupError("rename needs newName.");
     const { edits } = await backend.rename(newName.trim());

@@ -27,7 +27,8 @@ globalThis.window = {
 const trace = await import("../src/engine/run-trace.ts");
 const { loadTraces } = await import("../src/engine/run-trace-store.ts");
 const { applyEvent } = await import("../src/engine/pi-session-events.ts");
-const { emptySession } = await import("../src/engine/pi-workspace-state.ts");
+const { canChangeSession, canCompose, emptySession, initial, sessionView } = await import("../src/engine/pi-workspace-state.ts");
+const { summarizeSession } = await import("../src/engine/pi-compaction.ts");
 imports.deregister();
 trace.initializeTracePreference();
 
@@ -106,6 +107,30 @@ test("retries persistence after a missing transcript without another renderer ev
   t.mock.timers.tick(5_000);
   await setImmediate();
   assert.equal(writes.length, 2);
+});
+
+test("manual compaction follows the chat without locking navigation or the next composer", async () => {
+  const ready = { ...initial, listener: "ready", modelSettings: { active: { id: "model" } },
+    session: { id: sessionId, processId: "first", connected: true, ready: true }, items: [{ kind: "message" }] };
+  let first = ready;
+  const selection = { kind: "model", provider: "fixture", id: "smaller" };
+  await summarizeSession(first, (id, reduce) => {
+    assert.equal(id, "first");
+    first = reduce(first);
+  }, selection);
+  assert.ok(canChangeSession(first));
+  assert.equal(canCompose(first), false);
+  const background = sessionView(first);
+  const second = { ...first, ...sessionView(ready), session: { ...ready.session, id: "other", processId: "second" } };
+  assert.ok(canCompose(second));
+  assert.equal(second.afterCompact, null);
+  const response = { type: "response", command: "compact" };
+  const finished = applyEvent(background, { ...response, success: true }, false);
+  assert.equal(finished.compacting, false);
+  assert.deepEqual(finished.afterCompact, selection);
+  const failed = applyEvent(background, { ...response, success: false }, false);
+  assert.equal(failed.afterCompact, null);
+  assert.ok(canCompose({ ...second, ...failed }));
 });
 
 test("engine exit and restart end standalone compaction", () => {

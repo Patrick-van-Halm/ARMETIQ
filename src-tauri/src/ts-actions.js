@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { editsFromTsChanges } from "./code-edits.js";
-import { SymbolLookupError } from "./code-navigation.js";
+import { codeFileRevision, reuseCodeEvidence, SymbolLookupError } from "./code-navigation.js";
 
 const maxDiagnosticRequests = 20;
 const external = (file) => /\/node_modules\/|\.d\.[cm]?ts$/.test(file);
@@ -28,9 +28,15 @@ async function located(nav, symbol, path, signal) {
 // Rows use 1-based lines and columns. A caller is shown at its call site; a callee at its declaration.
 export async function tsCalls(nav, symbol, path, direction, signal) {
   const at = await located(nav, symbol, path, signal);
-  const prepared = await nav.server.request("prepareCallHierarchy", at, signal);
-  const item = Array.isArray(prepared) ? prepared[0] : prepared;
-  if (!item) throw new SymbolLookupError(`${symbol} is not callable. Use code action=references.`);
+  const item = await reuseCodeEvidence(() => {
+    const revision = codeFileRevision(at.file);
+    return revision && [nav.server, "callHierarchy", at.file, revision, at.line, at.offset];
+  }, signal, async () => {
+    const prepared = await nav.server.request("prepareCallHierarchy", at, signal);
+    const selected = Array.isArray(prepared) ? prepared[0] : prepared;
+    if (!selected) throw new SymbolLookupError(`${symbol} is not callable. Use code action=references.`);
+    return selected;
+  });
   const start = item.selectionSpan.start;
   const command = direction === "callers" ? "provideCallHierarchyIncomingCalls" : "provideCallHierarchyOutgoingCalls";
   const calls = await nav.server.request(command, { file: item.file, line: start.line, offset: start.offset }, signal);

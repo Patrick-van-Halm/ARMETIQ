@@ -23,6 +23,7 @@ export function canCloseOneOff(view: SessionView): boolean {
     Boolean(view.session && (view.session.ready || !view.session.connected)) &&
     !view.unread &&
     !view.run &&
+    !view.compacting &&
     !view.dialogs.length &&
     !view.providerAuth
   );
@@ -59,7 +60,8 @@ export function otherWorkspaceSessions(
       continue;
     }
     if (workspace.mainRoot === state.workspace?.mainRoot) continue;
-    if (!view.run && !view.unread && !view.dialogs.length) continue;
+    if (!view.run && !view.compacting && !view.unread && !view.dialogs.length)
+      continue;
     const title = backgroundSessionTitle(
       checkoutLists.get(workspace.mainRoot),
       workspace.root,

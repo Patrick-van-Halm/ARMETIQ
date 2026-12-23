@@ -55,13 +55,14 @@ function readWindow(value: unknown): UsageWindow[] {
 function readReset(value: unknown): UsageReset[] {
   const item = record(value);
   const id = text(item?.id);
-  if (!id) return [];
+  const expiresAt = number(item?.expiresAt);
+  if (!id || (expiresAt !== null && expiresAt <= Date.now())) return [];
   return [
     {
       id,
       title: text(item?.title) ?? "Full reset",
       description: text(item?.description),
-      expiresAt: number(item?.expiresAt),
+      expiresAt,
     },
   ];
 }
@@ -83,6 +84,7 @@ function readUsage(value: unknown): ProviderUsage | null {
 }
 
 type UsageStatus = {
+  supportsResets: boolean;
   refreshing: boolean;
   failed: boolean;
   hoverRefreshMs: number | null;
@@ -175,6 +177,7 @@ function receiveUsage(payload: unknown, snapshot = false) {
   else delete readings[provider];
   if (update?.connected === true) {
     statuses[provider] = {
+      supportsResets: update.supportsResets === true,
       refreshing: update.refreshing === true,
       failed: update.failed === true,
       hoverRefreshMs: number(update.hoverRefreshMs),

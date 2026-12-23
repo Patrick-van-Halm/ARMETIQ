@@ -1,27 +1,40 @@
-use std::collections::{HashMap, HashSet};
-
-use semver::{Version, VersionReq};
+use semver::Version;
+use std::collections::HashSet;
 use toml::{Table, Value};
 
-use super::ecosystems::Ecosystem;
+use super::{
+    ecosystems::Ecosystem,
+    relationships::{ExternalPackage, VersionEvidence},
+};
+
+mod cargo;
+pub(super) use cargo::{has_cargo_declarations, packages as cargo};
 
 type Dependency = (String, Option<String>, String);
 
-pub(super) fn parse(
-    ecosystem: Ecosystem,
-    manifest: &str,
-    lockfile: Option<&str>,
-) -> Vec<Dependency> {
+pub(super) fn parse(ecosystem: Ecosystem, path: &str, manifest: &str) -> Vec<ExternalPackage> {
     let mut dependencies = match ecosystem {
-        Ecosystem::Cargo => toml::from_str(manifest)
-            .ok()
-            .map_or_else(Vec::new, |manifest| cargo(&manifest, lockfile)),
         Ecosystem::Go => go(manifest),
         Ecosystem::Python => toml::from_str(manifest).ok().map_or_else(Vec::new, python),
+        Ecosystem::Cargo => return Vec::new(),
     };
     dependencies.sort_unstable();
     dependencies.dedup();
     dependencies
+        .into_iter()
+        .map(|(name, version, spec)| {
+            let evidence = version.map_or(
+                VersionEvidence::Unresolved("no supported lockfile resolver for this declaration"),
+                VersionEvidence::Declared,
+            );
+            let key = match ecosystem {
+                Ecosystem::Go => format!("require {name}"),
+                Ecosystem::Python => name.clone(),
+                Ecosystem::Cargo => unreachable!(),
+            };
+            ExternalPackage::new(ecosystem.into(), &name, &spec, path, key, None, evidence)
+        })
+        .collect()
 }
 
 fn table_values(value: Option<&Value>) -> impl Iterator<Item = &Value> {
@@ -29,123 +42,6 @@ fn table_values(value: Option<&Value>) -> impl Iterator<Item = &Value> {
         .and_then(Value::as_table)
         .into_iter()
         .flat_map(Table::values)
-}
-
-const CRATES_IO_INDEX: &str = "https://github.com/rust-lang/crates.io-index";
-const CRATES_IO_SPARSE: &str = "https://index.crates.io/";
-
-fn cargo(manifest: &Table, lockfile: Option<&str>) -> Vec<Dependency> {
-    let lock = lockfile.and_then(|text| toml::from_str::<Table>(text).ok());
-    let mut locked = HashMap::<_, Vec<_>>::new();
-    for package in lock
-        .as_ref()
-        .and_then(|lock| lock.get("package"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let (Some(name), Some(version)) = (string(package, "name"), string(package, "version"))
-            && let Ok(version) = Version::parse(version)
-        {
-            let public = matches!(
-                string(package, "source").and_then(|source| source.split_once('+')),
-                Some(
-                    ("registry", CRATES_IO_INDEX | CRATES_IO_SPARSE) | ("sparse", CRATES_IO_SPARSE)
-                )
-            );
-            locked.entry(name).or_default().push((version, public));
-        }
-    }
-
-    let patches = ["crates-io", CRATES_IO_INDEX, CRATES_IO_SPARSE]
-        .into_iter()
-        .filter_map(|index| manifest.get("patch")?.get(index)?.as_table());
-    let mut overrides = HashSet::new();
-    for patch in patches {
-        overrides.extend(
-            patch
-                .iter()
-                .map(|(key, value)| string(value, "package").unwrap_or(key)),
-        );
-    }
-    if let Some(replacements) = manifest.get("replace").and_then(Value::as_table) {
-        overrides.extend(
-            replacements
-                .keys()
-                .filter_map(|key| key.split_once(':').map(|(name, _)| name)),
-        );
-    }
-
-    let workspace = manifest
-        .get("workspace")
-        .and_then(|workspace| workspace.get("dependencies"));
-    let mut dependencies = Vec::new();
-    let targets = table_values(manifest.get("target")).filter_map(Value::as_table);
-    for scope in std::iter::once(manifest).chain(targets) {
-        for (group, legacy) in [
-            ("dependencies", "dependencies"),
-            ("dev-dependencies", "dev_dependencies"),
-            ("build-dependencies", "build_dependencies"),
-        ] {
-            let Some(entries) = scope
-                .get(group)
-                .or_else(|| scope.get(legacy))
-                .and_then(Value::as_table)
-            else {
-                continue;
-            };
-            for (key, declaration) in entries {
-                let spec = if declaration.get("workspace").and_then(Value::as_bool) == Some(true) {
-                    let Some(spec) = workspace.and_then(|workspace| workspace.get(key)) else {
-                        continue;
-                    };
-                    spec
-                } else {
-                    declaration
-                };
-                if ["path", "git", "registry-index"]
-                    .iter()
-                    .any(|field| spec.get(field).is_some())
-                    || spec
-                        .get("registry")
-                        .is_some_and(|registry| registry.as_str() != Some("crates-io"))
-                {
-                    continue;
-                }
-                let name = string(spec, "package").unwrap_or(key);
-                if overrides.contains(name) || !package_name(name, b"-_") {
-                    continue;
-                }
-                let Some(version) = spec.as_str().or_else(|| string(spec, "version")) else {
-                    continue;
-                };
-                let Ok(requirement) = VersionReq::parse(version) else {
-                    continue;
-                };
-                let candidates = locked
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(version, _)| requirement.matches(version));
-                if candidates.clone().any(|(_, public)| !public) {
-                    continue;
-                }
-                let mut versions = candidates.map(|(version, _)| version);
-                let exact = match versions.next() {
-                    Some(candidate) => versions
-                        .all(|other| other == candidate)
-                        .then(|| candidate.to_string()),
-                    None => version
-                        .trim()
-                        .strip_prefix('=')
-                        .and_then(|pin| Version::parse(pin.trim()).ok())
-                        .map(|pin| pin.to_string()),
-                };
-                dependencies.push((name.to_owned(), exact, version.to_owned()));
-            }
-        }
-    }
-    dependencies
 }
 
 fn go(manifest: &str) -> Vec<Dependency> {
@@ -395,7 +291,25 @@ fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ecosystem, parse};
+    use super::{Dependency, Ecosystem, cargo, parse};
+
+    fn fixture(ecosystem: Ecosystem, manifest: &str, lock: Option<&str>) -> Vec<Dependency> {
+        let mut rows = if ecosystem == Ecosystem::Cargo {
+            cargo(
+                "Cargo.toml",
+                &toml::from_str(manifest).unwrap(),
+                None,
+                lock.map(|text| ("Cargo.lock", text)),
+            )
+        } else {
+            parse(ecosystem, "manifest", manifest)
+        }
+        .into_iter()
+        .map(|package| (package.name, package.version, package.spec))
+        .collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows
+    }
 
     #[test]
     fn cargo_only_reports_public_crates_and_does_not_guess_a_matching_lock_version() {
@@ -430,7 +344,7 @@ mod tests {
             source = "registry+https://github.com/rust-lang/crates.io-index"
         "#;
         assert_eq!(
-            parse(Ecosystem::Cargo, manifest, Some(lock)),
+            fixture(Ecosystem::Cargo, manifest, Some(lock)),
             vec![
                 ("actual".into(), Some("1.2.3".into()), "1".into()),
                 ("broad".into(), None, "1".into()),
@@ -443,7 +357,7 @@ mod tests {
     fn go_retains_exact_requirements_except_applicable_replacements() {
         let manifest = "module example.test/app\nrequire (\nexample.test/local v1.0.0\nexample.test/keep v1.2.3 // indirect\n)\nrequire example.test/fork v1.0.0\nreplace(\nexample.test/local => ../local\nexample.test/keep v1.0.0 => ../old\n)\nreplace example.test/fork v1.0.0 => example.test/other v1.0.1";
         assert_eq!(
-            parse(Ecosystem::Go, manifest, None),
+            fixture(Ecosystem::Go, manifest, None),
             vec![(
                 "example.test/keep".into(),
                 Some("v1.2.3".into()),
@@ -467,7 +381,7 @@ mod tests {
             internal = {version = "1", source = "private"}
         "#;
         assert_eq!(
-            parse(Ecosystem::Python, manifest, None),
+            fixture(Ecosystem::Python, manifest, None),
             vec![
                 (
                     "foo-bar".into(),

@@ -1,7 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import { resolve } from "node:path";
 import { jobsFor } from "./catalog.mjs";
 import { attempt } from "./harness.mjs";
-import { runPairs } from "./prewarm.mjs";
+import { screen } from "./screening.mjs";
 import { createInferenceBridge, inferenceModel } from "./inference.mjs";
 
 function scriptedBridge(script) {
@@ -12,8 +13,10 @@ function scriptedBridge(script) {
       const title = JSON.stringify(messages).includes("You title chat sessions.");
       const response = title ? "Shift handoff" : script(messages);
       const content = typeof response === "string" ? [{ type: "text", text: response }] : [{ type: "toolCall", id: "lookup", ...response }];
-      return { result: async () => ({ role: "assistant", content, stopReason: typeof response === "string" ? "stop" : "toolUse",
-        usage: { input: 5, output: 2, cacheRead: 3, cacheWrite: 0, totalTokens: 10 } }) };
+      return { result: async () => ({
+        role: "assistant", content, stopReason: typeof response === "string" ? "stop" : "toolUse",
+        usage: { input: 5, output: 2, cacheRead: 3, cacheWrite: 0, totalTokens: 10 },
+      }) };
     } });
 }
 
@@ -55,12 +58,13 @@ async function control(batch, [name, index, input, answer], wait) {
   });
   process.stderr.write(`Checking sandboxed ${name}…\n`);
   async function acquire() {
-    if (await wait()) return create();
+    await wait();
+    return create();
   }
   const bridge = wait ? acquire : create();
   const row = await attempt(job, batch, undefined, undefined, bridge);
   if (!row.passed || row.toolUsage[name]?.errors) throw new Error(`Sandboxed ${name} outcome mismatch.`);
-  return row.promptMs;
+  return row;
 }
 
 export async function runSandboxed() {
@@ -73,29 +77,27 @@ export async function runSandboxed() {
   return { mode: "sandboxed", provider: "offline", results };
 }
 
-async function measureStartup(items, paired) {
-  const batch = batchOptions();
-  const promptMs = {};
-  async function run(item, _index, wait) {
-    promptMs[item[0]] = await control(batch, item, wait);
-  }
-  const start = performance.now();
-  if (paired) await runPairs(items, run);
-  else for (const item of items) await run(item);
-  return { wallMs: performance.now() - start, promptMs };
+function outcome(row) {
+  const { target, correct, passed, usage, titleUsage, workerUsage, costUsd } = row;
+  const { calls, errors } = row.toolUsage[target];
+  return { target, correct, passed, calls, errors, usage, titleUsage, workerUsage, costUsd };
 }
 
-export async function compareStartup() {
-  const items = controls.filter(([name]) => name === "read" || name === "check");
-  const warmup = { serial: await measureStartup(items, false), paired: await measureStartup(items, true) };
-  const rounds = [];
-  for (let i = 0; i < 8; i++) {
-    const order = [1, 2].includes(i % 4) ? items.toReversed() : items;
-    const round = {};
-    for (const mode of i % 2 ? ["paired", "serial"] : ["serial", "paired"]) {
-      round[mode] = await measureStartup(order, mode === "paired");
-    }
-    rounds.push(round);
-  }
-  return { mode: "sandboxed", provider: "offline", warmup, rounds };
+export async function compareScreen() {
+  const batch = batchOptions();
+  const serial = [];
+  const adaptive = [];
+  const start = performance.now();
+  for (const item of controls) serial.push(await control(batch, item));
+  const middle = performance.now();
+  const { peak } = await screen(controls.length, async (index, wait) => {
+    adaptive[index] = await control(batch, controls[index], wait);
+  });
+  const wallMs = { serial: middle - start, adaptive: performance.now() - middle };
+  const results = adaptive.map(outcome);
+  if (!isDeepStrictEqual(serial.map(outcome), results)) throw new Error("Adaptive control outcomes or usage diverged.");
+  const mean = rows => Object.fromEntries(Object.keys(rows[0].timing).map(key =>
+    [key, rows.reduce((total, row) => total + row.timing[key], 0) / rows.length]));
+  const meanAttempt = { serial: mean(serial), adaptive: mean(adaptive) };
+  return { mode: "sandboxed", provider: "offline", comparison: "screen", peak, wallMs, meanAttempt, results };
 }

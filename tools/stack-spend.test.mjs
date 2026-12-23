@@ -3,8 +3,10 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { startWorker } from "../src-tauri/src/pi-rpc-worker.js";
 
 const source = new URL("../src-tauri/src/", import.meta.url);
 const workerUrl = new URL("stack-worker.js", source).href;
@@ -14,9 +16,12 @@ const rpc = moduleUrl(`
   export let runPiWorker;
   export function setup(run) { runPiWorker = run; }
 `);
-const helper = moduleUrl(`export function execFile(_file, _args, _options, callback) {
+const helper = moduleUrl(`let scope;
+export const setupScope = (handler) => { scope = handler; };
+export function execFile(_file, _args, { signal }, callback) {
   return { stdin: { on() {}, end(input) {
     const { member, action } = JSON.parse(input);
+    if (action === 'nestedmembers' && scope) return scope(signal, callback);
     queueMicrotask(() => callback(null, JSON.stringify({ text: action === 'checkout' ? member.path : '', isError: false })));
   } } };
 }`);
@@ -29,8 +34,8 @@ const hooks = registerHooks({
     return next(specifier, context);
   },
 });
-const [{ default: coordinator }, { default: worker }, { setup }] = await Promise.all([
-  import(new URL("stack-coordinator.js", source)), import(workerUrl), import(rpc),
+const [{ default: coordinator }, { default: worker, delegate }, { setup }, { setupScope }] = await Promise.all([
+  import(new URL("stack-coordinator.js", source)), import(workerUrl), import(rpc), import(helper),
 ]).finally(() => hooks.deregister());
 
 function extension(register) {
@@ -144,4 +149,49 @@ test("stack usage keeps the repo_work call ID and accounts for a titled child wh
   }
   assert.equal(usage.length, 9);
   assert.equal(agentDirs.size, 2);
+});
+
+test("cancelling a local stack lead during scope discovery closes both operations before sending its task", async (t) => {
+  const root = resolve("synthetic-stack");
+  const env = {
+    ARMETIQ_STACK_WORKER_SCRATCH: root, ARMETIQ_STACK_PI: "fixture", ARMETIQ_STACK_HELPER_EXE: "fixture",
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  const controller = new AbortController();
+  t.after(() => { controller.abort(); setupScope(undefined); });
+  const events = [];
+  setupScope((signal, done) => {
+    events.push("scanning");
+    signal.addEventListener("abort", () => {
+      events.push("scan cancelled");
+      done(new Error("cancelled"));
+    }, { once: true });
+  });
+  setup(async ({ prepare, signal }) => {
+    events.push("spawned");
+    const closed = Promise.withResolvers();
+    const worker = {
+      closed: closed.promise,
+      close() { events.push("worker closed"); closed.resolve(); },
+      request() { assert.fail("Sent an RPC before scope discovery completed"); },
+    };
+    await startWorker(worker, signal, () => prepare(worker));
+    assert.fail("Sent the task without its checkout scope");
+  });
+  const member = { path: root, target: { kind: "local" } };
+  const pending = assert.rejects(delegate({ member, members: [member, { ...member, path: join(root, "nested") }],
+    lead: true, skills: [] }, "task", { provider: "fixture", id: "model" }, "off", controller.signal, {}), /cancelled/);
+  await setImmediate();
+  assert.deepEqual(events, ["spawned", "scanning"]);
+  controller.abort();
+  await pending;
+  assert.ok(events.includes("worker closed"));
+  assert.ok(events.includes("scan cancelled"));
 });

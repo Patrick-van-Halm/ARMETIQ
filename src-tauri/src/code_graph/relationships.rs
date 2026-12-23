@@ -1,7 +1,6 @@
 use super::{
-    RepoScan, ScanMode,
+    RepoScan,
     ecosystems::{self, Ecosystem},
-    npm_dependencies, registry_dependencies,
 };
 use crate::{
     stack_git::GitTarget,
@@ -12,6 +11,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+mod manifests;
 mod worker_scope;
 
 pub(crate) use worker_scope::nested_members;
@@ -50,67 +50,49 @@ pub(super) struct ExternalPackage {
     pub(super) spec: String,
     #[serde(skip)]
     pub(super) aliases: Vec<String>,
+    #[serde(skip)]
+    pub(super) manifest_path: String,
+    #[serde(skip)]
+    pub(super) declaration_key: String,
+    #[serde(skip)]
+    pub(super) lockfile: Option<String>,
+    #[serde(skip)]
+    pub(super) version_reason: Option<&'static str>,
 }
 
-fn external_packages(
-    manifests: &BTreeMap<String, String>,
-    git: impl Fn(&[&str]) -> Option<String>,
-) -> Vec<ExternalPackage> {
-    let read_lock = |pathspec| {
-        git(&[
-            "grep",
-            "--untracked",
-            "--no-color",
-            "--no-textconv",
-            "--no-line-number",
-            "-h",
-            "-I",
-            "-e",
-            "^",
-            "--",
-            pathspec,
-        ])
-    };
-    let mut packages = Vec::new();
-    if let Some(text) = manifests.get("package.json") {
-        let lockfile = read_lock(":(top,literal)npm-shrinkwrap.json")
-            .or_else(|| read_lock(":(top,literal)package-lock.json"));
-        packages.extend(npm_dependencies::parse(text, lockfile.as_deref()));
-    }
-    for (name, ecosystem) in ecosystems::MANIFESTS {
-        if let Some(text) = manifests.get(*name) {
-            let lockfile = match ecosystem {
-                Ecosystem::Cargo => read_lock(":(top,literal)Cargo.lock"),
-                Ecosystem::Go | Ecosystem::Python => None,
-            };
-            packages.extend(
-                registry_dependencies::parse(*ecosystem, text, lockfile.as_deref())
-                    .into_iter()
-                    .map(|(name, version, spec)| ExternalPackage {
-                        ecosystem: (*ecosystem).into(),
-                        name,
-                        version,
-                        spec,
-                        aliases: Vec::new(),
-                    }),
-            );
+pub(super) enum VersionEvidence {
+    Locked(String),
+    Declared(String),
+    Unresolved(&'static str),
+}
+
+impl ExternalPackage {
+    pub(super) fn new(
+        ecosystem: Kind,
+        name: &str,
+        spec: &str,
+        manifest_path: &str,
+        declaration_key: String,
+        lockfile: Option<&str>,
+        evidence: VersionEvidence,
+    ) -> Self {
+        let (version, lockfile, version_reason) = match evidence {
+            VersionEvidence::Locked(version) => (Some(version), lockfile.map(str::to_owned), None),
+            VersionEvidence::Declared(version) => (Some(version), None, None),
+            VersionEvidence::Unresolved(reason) => (None, None, Some(reason)),
+        };
+        Self {
+            ecosystem,
+            name: name.into(),
+            version,
+            spec: spec.into(),
+            aliases: Vec::new(),
+            manifest_path: manifest_path.into(),
+            declaration_key,
+            lockfile,
+            version_reason,
         }
     }
-    packages.sort_by(|left, right| {
-        (&left.name, left.ecosystem, &left.version, &left.spec).cmp(&(
-            &right.name,
-            right.ecosystem,
-            &right.version,
-            &right.spec,
-        ))
-    });
-    packages.dedup_by(|left, right| {
-        left.name == right.name
-            && left.ecosystem == right.ecosystem
-            && left.version == right.version
-            && left.spec == right.spec
-    });
-    packages
 }
 
 #[derive(Default)]
@@ -138,6 +120,22 @@ struct NodePackage {
 }
 
 impl NodePackage {
+    fn workspace_patterns(&self) -> impl Iterator<Item = (bool, Pattern)> {
+        let paths = match self.workspaces.as_ref() {
+            Some(Workspaces::Paths(paths) | Workspaces::Object { packages: paths }) => {
+                paths.as_slice()
+            }
+            None => &[],
+        };
+        paths.iter().filter_map(|path| {
+            let (include, path) = path
+                .strip_prefix('!')
+                .map_or((true, path.as_str()), |p| (false, p));
+            let path = path.trim_start_matches("./").trim_end_matches('/');
+            Pattern::new(path).ok().map(|pattern| (include, pattern))
+        })
+    }
+
     fn dependency_names(&self) -> impl Iterator<Item = &str> {
         [
             &self.dependencies,
@@ -167,7 +165,8 @@ pub(super) struct Metadata {
     origin: Option<Url>,
     submodules: Vec<Submodule>,
     package: Option<NodePackage>,
-    packages: Vec<(Kind, ecosystems::Package)>,
+    nested_node: Vec<NodePackage>,
+    packages: Vec<(Kind, bool, ecosystems::Package)>,
     windows: bool,
 }
 
@@ -176,16 +175,17 @@ impl Metadata {
         runner: &Runner<'_>,
         root: &str,
         files: &[String],
-        stack: bool,
-        mode: ScanMode,
+        read_checkout_links: bool,
+        read_external_packages: bool,
+        include_nested_packages: bool,
     ) -> (Self, Vec<ExternalPackage>) {
         let git = |args: &[&str]| git_text(runner, root, args);
         let has = |path| files.iter().any(|file| file == path);
-        let origin = stack
+        let origin = read_checkout_links
             .then(|| git(&["config", "--null", "--get", "remote.origin.url"]))
             .flatten()
             .and_then(|value| remote_url(value.trim_end_matches('\0')));
-        let submodules = if stack && has(".gitmodules") {
+        let submodules = if read_checkout_links && has(".gitmodules") {
             git(&[
                 "config",
                 "--no-includes",
@@ -199,21 +199,32 @@ impl Metadata {
         } else {
             Vec::new()
         };
-        let manifest_names = std::iter::once("package.json")
-            .chain(ecosystems::MANIFESTS.iter().map(|(name, _)| *name));
-        let pathspecs: Vec<_> = manifest_names
-            .filter(|name| has(name))
-            .map(|name| format!(":(top,literal){name}"))
-            .collect();
-        let manifests = read_manifests(git, &pathspecs);
+        let manifests = manifests::read(
+            files
+                .iter()
+                .filter(|path| include_nested_packages || !path.contains('/'))
+                .map(String::as_str),
+            git,
+        );
         let package = manifests
+            .node
             .get("package.json")
-            .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok());
-        let packages = ecosystems::MANIFESTS
+            .and_then(|text| parse_node(text));
+        let nested_node = manifests
+            .node
             .iter()
-            .filter_map(|(name, ecosystem)| {
-                let package = ecosystems::parse(*ecosystem, manifests.get(*name)?)?;
-                Some(((*ecosystem).into(), package))
+            .filter_map(|(path, text)| {
+                (*path != "package.json")
+                    .then(|| parse_node(text))
+                    .flatten()
+            })
+            .collect();
+        let packages = manifests
+            .registry
+            .iter()
+            .filter_map(|(path, (ecosystem, text))| {
+                let package = ecosystems::parse(*ecosystem, text)?;
+                Some(((*ecosystem).into(), !path.contains('/'), package))
             })
             .collect();
         (
@@ -221,33 +232,38 @@ impl Metadata {
                 origin,
                 submodules,
                 package,
+                nested_node,
                 packages,
                 windows: cfg!(windows) && matches!(runner.target, Target::Local),
             },
             // Edges use manifest identities, not external registry versions or lockfiles.
-            match mode {
-                ScanMode::Connections => Vec::new(),
-                ScanMode::Dependencies | ScanMode::Full => external_packages(&manifests, git),
+            if read_external_packages {
+                manifests.external_packages(git)
+            } else {
+                Vec::new()
             },
         )
     }
 
-    fn package_names(&self) -> impl Iterator<Item = (Kind, &str)> {
+    fn package_names(&self) -> impl Iterator<Item = (Kind, bool, &str)> {
         self.package
             .iter()
-            .filter_map(|package| Some((Kind::Npm, package.name.as_deref()?)))
+            .map(|package| (true, package))
+            .chain(self.nested_node.iter().map(|package| (false, package)))
+            .filter_map(|(root, package)| Some((Kind::Npm, root, package.name.as_deref()?)))
             .chain(
-                self.packages
-                    .iter()
-                    .filter_map(|(kind, package)| Some((*kind, package.name.as_deref()?))),
+                self.packages.iter().filter_map(|(kind, root, package)| {
+                    Some((*kind, *root, package.name.as_deref()?))
+                }),
             )
     }
 
     fn dependencies(&self) -> impl Iterator<Item = (Kind, &str)> {
         self.package
             .iter()
+            .chain(&self.nested_node)
             .flat_map(|package| package.dependency_names().map(|name| (Kind::Npm, name)))
-            .chain(self.packages.iter().flat_map(|(kind, package)| {
+            .chain(self.packages.iter().flat_map(|(kind, _, package)| {
                 package
                     .dependencies
                     .iter()
@@ -256,19 +272,9 @@ impl Metadata {
     }
 
     fn workspace_patterns(&self) -> impl Iterator<Item = (bool, Pattern)> {
-        let paths = match self.package.as_ref().and_then(|p| p.workspaces.as_ref()) {
-            Some(Workspaces::Paths(paths) | Workspaces::Object { packages: paths }) => {
-                paths.as_slice()
-            }
-            None => &[],
-        };
-        paths.iter().filter_map(|path| {
-            let (include, path) = path
-                .strip_prefix('!')
-                .map_or((true, path.as_str()), |p| (false, p));
-            let path = path.trim_start_matches("./").trim_end_matches('/');
-            Pattern::new(path).ok().map(|pattern| (include, pattern))
-        })
+        self.package
+            .iter()
+            .flat_map(NodePackage::workspace_patterns)
     }
 }
 
@@ -284,39 +290,16 @@ fn read_manifests(
     git: impl Fn(&[&str]) -> Option<String>,
     pathspecs: &[String],
 ) -> BTreeMap<String, String> {
-    let package_files = if pathspecs.is_empty() {
-        None
-    } else {
-        let args: Vec<_> = [
-            "grep",
-            "--untracked",
-            "--no-color",
-            "--no-textconv",
-            "--no-line-number",
-            "-H",
-            "-z",
-            "-I",
-            "-e",
-            "^",
-            "--",
-        ]
-        .into_iter()
-        .chain(pathspecs.iter().map(String::as_str))
-        .collect();
-        git(&args)
-    };
-    let mut manifests = BTreeMap::<String, String>::new();
-    for (file, line) in package_files
-        .as_deref()
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|row| row.split_once('\0'))
-    {
-        let content = manifests.entry(file.to_owned()).or_default();
-        content.push_str(line);
-        content.push('\n');
-    }
-    manifests
+    manifests::read_texts(
+        pathspecs
+            .iter()
+            .filter_map(|pathspec| pathspec.strip_prefix(":(top,literal)")),
+        &git,
+    )
+}
+
+fn parse_node(text: &str) -> Option<NodePackage> {
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
 }
 
 fn parse_submodules(config: &str) -> Vec<Submodule> {
@@ -478,37 +461,49 @@ fn links_for(scans: &[RepoScan], source: usize) -> Vec<Relationship> {
     links
 }
 
-pub(super) fn connect(scans: &mut [RepoScan]) {
-    let mut packages = HashMap::<Kind, HashMap<String, Option<usize>>>::new();
+pub(super) fn resolve(scans: &mut [RepoScan], include_relationships: bool) {
+    // All checkout identities matter even when only one project's registry rows are needed.
+    let mut packages = HashMap::<Kind, HashMap<String, (bool, Option<usize>)>>::new();
     for (index, scan) in scans.iter().enumerate() {
-        for (kind, name) in scan.metadata.package_names() {
+        for (kind, root, name) in scan.metadata.package_names() {
             packages
                 .entry(kind)
                 .or_default()
                 .entry(name.to_owned())
-                .and_modify(|repo| *repo = None)
-                .or_insert(Some(index));
+                .and_modify(|(is_root, repo)| {
+                    // A checkout's root identity outranks a nested copy of that package.
+                    if root && !*is_root {
+                        (*is_root, *repo) = (true, Some(index));
+                    } else if root == *is_root && *repo != Some(index) {
+                        *repo = None;
+                    }
+                })
+                .or_insert((root, Some(index)));
         }
     }
-    let links: Vec<_> = scans
-        .iter()
-        .enumerate()
-        .map(|(index, scan)| {
-            let mut links = links_for(scans, index);
-            for (kind, dependency) in scan.metadata.dependencies() {
-                if let Some(Some(repo)) =
-                    packages.get(&kind).and_then(|names| names.get(dependency))
-                    && *repo != index
-                {
-                    add(&mut links, *repo, kind);
+    if include_relationships {
+        let links: Vec<_> = scans
+            .iter()
+            .enumerate()
+            .map(|(index, scan)| {
+                let mut links = links_for(scans, index);
+                for (kind, dependency) in scan.metadata.dependencies() {
+                    if let Some((_, Some(repo))) =
+                        packages.get(&kind).and_then(|names| names.get(dependency))
+                        && *repo != index
+                    {
+                        add(&mut links, *repo, kind);
+                    }
                 }
-            }
-            links.sort_by_key(|link| (link.repo, link.kind));
-            links
-        })
-        .collect();
-    for (scan, links) in scans.iter_mut().zip(links) {
-        scan.relationships = links;
+                links.sort_by_key(|link| (link.repo, link.kind));
+                links
+            })
+            .collect();
+        for (scan, links) in scans.iter_mut().zip(links) {
+            scan.relationships = links;
+        }
+    }
+    for scan in scans {
         scan.external_packages.retain(|package| {
             !packages
                 .get(&package.ecosystem)

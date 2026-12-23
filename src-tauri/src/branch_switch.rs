@@ -1,6 +1,8 @@
 //! Lists and switches the open checkout's local branches from the header's branch menu.
 use crate::{
-    Host, HostState, branch_watch::CHANGED_EVENT, run_blocking, workspace,
+    Host, HostState,
+    branch_watch::CHANGED_EVENT,
+    run_blocking, workspace,
     worktree_removal::{CheckoutReservation, RemovalScope},
 };
 use serde::Serialize;
@@ -127,7 +129,12 @@ pub async fn switch_workspace_branch(
         if !target.current {
             switch(&root, &branch)?;
         }
-        if let Some(open) = host.lock()?.workspace.as_mut().filter(|open| open.root == root) {
+        if let Some(open) = host
+            .lock()?
+            .workspace
+            .as_mut()
+            .filter(|open| open.root == root)
+        {
             open.branch = Some(branch);
         }
         // Remote folders have no HEAD watch, so announce the switch directly.

@@ -95,7 +95,7 @@ function toolRoute(entries, query, offset, limit) {
       if (part?.type === "toolCall") {
         // Raw shell command or codemode source, searched by route queries beyond the short preview.
         const command = [part.arguments?.command, part.arguments?.code].find((value) => typeof value === "string");
-        calls.set(part.id, { tool: part.name, request: id, args: limit ? routeArgument(part.arguments) : "", command });
+        calls.set(part.id, { tool: part.name, request: id, args: limit ? part.arguments : undefined, command });
       }
     }
   }
@@ -106,6 +106,7 @@ function toolRoute(entries, query, offset, limit) {
     if (!call) continue;
     call.result = id;
     call.failed = message.isError === true;
+    if (!matcher && !call.failed && call.tool !== "codemode") continue;
     const text = textOf(message);
     if (call.tool === "codemode") {
       call.seconds = /^Script (?:completed|failed)\r?\nWall time ([\d.]+) seconds\b/.exec(text)?.[1];
@@ -125,6 +126,7 @@ function toolRoute(entries, query, offset, limit) {
   const rows = [];
   const failures = [];
   let index = 0;
+  let matches = 0;
   let slowest;
   for (const call of calls.values()) {
     index++;
@@ -138,16 +140,19 @@ function toolRoute(entries, query, offset, limit) {
       failures.push(`${call.tool} [${call.result}]${evidence ? ` ${evidence}` : ""}`);
       if (failures.length > 3) failures.shift();
     }
-    if (!limit) continue;
-    let args = excerpt(call.args, 110);
+    if (!limit || matches > offset + limit) continue;
+    const preview = routeArgument(call.args);
+    let args = excerpt(preview, 110);
     if (matcher && call.match === undefined && `${call.tool} ${args}`.search(matcher) < 0) {
       // Look past the preview and center the excerpt on the matching argument.
-      const line = call.command?.split(/\r?\n/).find((text) => text.search(matcher) >= 0) ?? call.args;
+      const line = call.command?.split(/\r?\n/).find((text) => text.search(matcher) >= 0) ?? preview;
       const match = line.search(matcher);
       if (match < 0) continue;
       const start = Math.max(0, match - 24);
       args = `${start ? "…" : ""}${excerpt(line.slice(start).trimStart(), Math.max(110, query.length + 25))}`;
     }
+    matches++;
+    if (matches <= offset || matches > offset + limit) continue;
     const summary = matcher || !call.failed ? evidence : "";
     rows.push(`${index}. ${call.tool}${call.failed ? " FAILED" : call.result ? "" : " pending"}${call.seconds === undefined ? "" : ` ${call.seconds}s`} [${call.request}${call.result ? ` → ${call.result}` : ""}]${args ? ` ${args}` : ""}${summary ? ` | ${summary}` : ""}`);
   }
@@ -156,9 +161,9 @@ function toolRoute(entries, query, offset, limit) {
     `${calls.size} recorded top-level calls${totals ? `: ${totals}` : ""}.${slowest ? ` Slowest codemode: ${slowest.seconds}s [${slowest.result}].` : ""}`,
     ...(counts.has("codemode") ? ["Script sites are not execution counts."] : []),
     ...(failures.length ? [`Recent failures: ${failures.reverse().join("; ")}`] : []),
-    ...rows.slice(offset, offset + limit),
-    ...(limit > 0 && rows.length === 0 ? ["No matching calls."] : []),
-    ...(limit > 0 && rows.length > offset + limit ? [`Next offset: ${offset + limit}`] : []),
+    ...rows,
+    ...(limit > 0 && matches === 0 ? ["No matching calls."] : []),
+    ...(limit > 0 && matches > offset + limit ? [`Next offset: ${offset + limit}`] : []),
   ].join("\n");
 }
 

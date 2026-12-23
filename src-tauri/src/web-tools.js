@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { compactPreview, literalPattern, search } from "./output-excerpts.js";
+import { patternView, readTextRange } from "./read-views.js";
 import { exposure } from "./tool-exposure.js";
 import { saveScreenshot } from "./screenshot.js";
 import { registerComputerUse } from "./computer-use.js";
@@ -262,13 +263,16 @@ export default function (pi) {
     name: "browser_use",
     exposure: exposure("browser_use"),
     label: "Use built-in browser",
-    description: "For the current ARMETIQ Browser tab, call read, screenshot, or the requested diagnostic directly; list tabs only to find a different tab. Use the live tab: screenshot it to show the page in chat, read its text and numbered controls (also to find text on the page), search DuckDuckGo, open a URL (including localhost) in this or a new tab, list tabs (action tabs), switch_tab or close_tab, or click, type, press keys, scroll and choose dropdown options. Read diagnostics from the selected tab: console (recent messages and uncaught script errors), network (a bounded list of HTTP responses and failed requests, without credentials, URL queries, headers or bodies), memory (JavaScript heap usage), sources (loaded scripts and stylesheets, not their contents), or performance (a metrics snapshot). Diagnostics cannot run JavaScript or arbitrary DevTools commands. Use emulate to preview a different device in the current tab. Supply a viewportPreset name or ID, or width and height in CSS pixels and optional mobile; optionally supply a userAgentPreset name or ID. Omitted settings return to defaults; emulate alone clears both. Changing the user agent reloads the page. Use read, screenshot, or diagnostics afterward. You work in a tab hidden from the user, so their tab is left alone; open and search reuse it or start one. To keep control for a sequence of actions, call lock; it works only on a tab marked (own) in tabs, so call new_tab first if yours is not. Call release before asking the user for input, and before starting a known sign-in flow. Release unlocks and reveals your tab to the user; show alone does not release it. Any remaining lock clears when the run ends. Use show to bring your tab, or a tab number, into the user's view, optionally highlighting an element by index or target, e.g. a sign-in form they must fill in. Interactions reply with the current numbered controls; prefer index from the latest list. Browser permissions govern actions, including diagnostics and emulate. Detected sign-ins are handed to the user; wait for them to finish instead of retrying. Use web_search or web_fetch when a live page is not needed.",
+    description: "For the current ARMETIQ Browser tab, call read, screenshot, or the requested diagnostic directly; list tabs only to find a different tab. Use the live tab: screenshot it to show the page in chat, read its text and numbered controls (for body only, pass offset and/or limit for numbered lines or pattern for regex matches, as in read), search DuckDuckGo, open a URL (including localhost) in this or a new tab, list tabs (action tabs), switch_tab or close_tab, or click, type, press keys, scroll and choose dropdown options. Read diagnostics from the selected tab: console (recent messages and uncaught script errors), network (a bounded list of HTTP responses and failed requests, without credentials, URL queries, headers or bodies), memory (JavaScript heap usage), sources (loaded scripts and stylesheets, not their contents), or performance (a metrics snapshot). Diagnostics cannot run JavaScript or arbitrary DevTools commands. Use emulate to preview a different device in the current tab. Supply a viewportPreset name or ID, or width and height in CSS pixels and optional mobile; optionally supply a userAgentPreset name or ID. Omitted settings return to defaults; emulate alone clears both. Changing the user agent reloads the page. Use read, screenshot, or diagnostics afterward. You work in a tab hidden from the user, so their tab is left alone; open and search reuse it or start one. To keep control for a sequence of actions, call lock; it works only on a tab marked (own) in tabs, so call new_tab first if yours is not. Call release before asking the user for input, and before starting a known sign-in flow. Release unlocks and reveals your tab to the user; show alone does not release it. Any remaining lock clears when the run ends. Use show to bring your tab, or a tab number, into the user's view, optionally highlighting an element by index or target, e.g. a sign-in form they must fill in. Interactions reply with the current numbered controls; prefer index from the latest list. Browser permissions govern actions, including diagnostics and emulate. Detected sign-ins are handed to the user; wait for them to finish instead of retrying. Use web_search or web_fetch when a live page is not needed.",
     promptSnippet: "Use the ARMETIQ browser, including device preview and diagnostics, subject to browser permissions",
     parameters: Type.Object({
       action: Type.Union(["search", "open", "new_tab", "tabs", "switch_tab", "close_tab", "show", "lock", "release", "read", "console", "network", "memory", "sources", "performance", "emulate", "screenshot", "click", "type", "press", "scroll", "select"].map((name) => Type.Literal(name))),
       query: Type.Optional(Type.String({ minLength: 1, maxLength: 400, description: "Required for search" })),
       url: Type.Optional(Type.String({ maxLength: 2048, pattern: "^https?://", description: "Required for open and new_tab" })),
       tab: Type.Optional(Type.Integer({ minimum: 1, description: "Tab number from tabs, for switch_tab, close_tab and show" })),
+      offset: Type.Optional(Type.Integer({ minimum: 1, description: "Read: first body line, 1-based" })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, description: "Read: body line count" })),
+      pattern: Type.Optional(Type.String({ minLength: 1, description: "Read: regex over the page body instead of a range" })),
       index: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000, description: "Element number from the latest read or interaction reply" })),
       target: Type.Optional(Type.String({ minLength: 1, maxLength: 500, description: "CSS selector or visible text, instead of index" })),
       x: Type.Optional(Type.Number({ minimum: 0, description: "Click point in screenshot pixels, with y, instead of target" })),
@@ -281,7 +285,7 @@ export default function (pi) {
       mobile: Type.Optional(Type.Boolean({ description: "For emulate with custom dimensions: use mobile viewport behavior (default false)" })),
       userAgentPreset: Type.Optional(Type.String({ minLength: 1, description: "For emulate: settings user agent preset name or ID. Built-in IDs: iphone, pixel, ipad. No raw user agent strings." })),
     }),
-    async execute(_id, { action, query, url, tab, index, target, x, y, text, pages, viewportPreset, width, height, mobile, userAgentPreset }, signal, _update, ctx) {
+    async execute(_id, { action, query, url, tab, offset, limit, pattern, index, target, x, y, text, pages, viewportPreset, width, height, mobile, userAgentPreset }, signal, _update, ctx) {
       if (!ctx.hasUI) return error("ARMETIQ must be open to use its Browser tab.");
       const interaction = ["click", "type", "press", "scroll", "select", "show"].includes(action);
       const named = index !== undefined || target;
@@ -307,9 +311,20 @@ export default function (pi) {
       }
       const input = preview ?? (action === "search" ? query?.trim() : opens ? url?.trim() : tabAction ? String(tab) : interaction ? JSON.stringify({ index, target, x, y, text, pages, tab: action === "show" ? tab : undefined }) : "");
       if ((action === "search" || opens) && !input) return error("Supply a search query or URL for this action.");
-      const result = await requestBrowser(ctx, signal, action, input);
+      const bodyOnly = action === "read" && (offset != null || limit != null || pattern != null);
+      const result = await requestBrowser(ctx, signal, action, bodyOnly ? "body" : input);
       if (!result) return error("Browser action was not approved or was cancelled.");
       if (typeof result.error === "string") return error(result.error);
+      if (bodyOnly) {
+        if (typeof result.body !== "string" || typeof result.header !== "string") return error("ARMETIQ returned an invalid browser body.");
+        try {
+          const view = pattern ? patternView(result.body, "body", pattern) : readTextRange(result.body, offset ?? 1, limit ?? 2000);
+          const warning = result.truncated ? "\nPage content is truncated." : "";
+          return { content: [{ type: "text", text: `${result.header}${warning}\n\n${view}` }], details: {} };
+        } catch (cause) {
+          return error(cause.message);
+        }
+      }
       if (action === "screenshot") {
         const { image: data } = result;
         const directory = join(tmpdir(), "armetiq-screenshots");

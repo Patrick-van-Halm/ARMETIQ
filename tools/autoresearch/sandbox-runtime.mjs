@@ -4,6 +4,7 @@ import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises"
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { needsGraphHelper } from "./tools/index.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const native = resolve(here, "../sandboxed");
@@ -45,8 +46,15 @@ export async function runtimeIdentity() {
     packages: await digest(join(prefix, "package-lock.json")), git: await digest(join(process.env.ProgramFiles, "Git/mingw64/bin/git.exe")) };
 }
 
-// Independent copies only: the worker can modify its runtime. Drain all pending
-// writes before propagating a failure so cleanup never races a copy.
+// Do not let cleanup race outstanding writes when a sibling fails.
+export async function drain(tasks) {
+  const results = await Promise.allSettled(tasks);
+  const failure = results.find(result => result.status === "rejected");
+  if (failure) throw failure.reason;
+  return results.map(result => result.value);
+}
+
+// Independent copies only: the worker can modify its runtime.
 async function copyRuntime(source, destination, omit = []) {
   const pending = [""];
   const files = [];
@@ -69,9 +77,7 @@ async function copyRuntime(source, destination, omit = []) {
       await copyFile(join(source, file), join(destination, file));
     }
   });
-  for (const result of await Promise.allSettled(workers)) {
-    if (result.status === "rejected") throw result.reason;
-  }
+  await drain(workers);
 }
 
 export async function stageRuntime(root, job, provider) {
@@ -100,17 +106,20 @@ export async function stageRuntime(root, job, provider) {
   }
   await copyFile(join(native, "child-process.mjs"), join(bin, "child-process.mjs"));
   await copyFile(join(here, "fixtures", provider), join(bin, "provider.js"));
+  if (needsGraphHelper(job.mode) || job.suite === "stack" || ["repo_work", "repo_steer", "checkout_mcp"].includes(job.target)) {
+    if (!process.env.ARMETIQ_VAULT_EXE) throw new Error("Set ARMETIQ_VAULT_EXE to the native ARMETIQ helper binary.");
+    await copyFile(process.env.ARMETIQ_VAULT_EXE, join(bin, "armetiq.exe"));
+  }
+  return executable;
+}
+
+export async function stageRelay(root) {
   const worker = join(root, "extensions/pi-rpc-worker.js");
   const code = await readFile(worker, "utf8");
   const marker = "onRecord?.(record);";
   if (code.split(marker).length !== 2) throw new Error("Unsupported Pi worker relay version.");
   const relay = await readFile(join(here, "fixtures/nested-worker.js"), "utf8");
   await writeFile(worker, `${code.replace(marker, `if (!forwardInput(this, record)) ${marker}`)}\n${relay}`);
-  if (job.mode === "architecture" || job.suite === "stack" || ["repo_work", "repo_steer", "checkout_mcp"].includes(job.target)) {
-    if (!process.env.ARMETIQ_VAULT_EXE) throw new Error("Set ARMETIQ_VAULT_EXE to the native ARMETIQ helper binary.");
-    await copyFile(process.env.ARMETIQ_VAULT_EXE, join(bin, "armetiq.exe"));
-  }
-  return executable;
 }
 
 export async function sandboxLaunch({ root, executable, args, env }) {

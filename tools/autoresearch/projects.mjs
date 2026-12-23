@@ -58,14 +58,14 @@ const projects = {
 export async function checkout(cwd, repo, base) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
   env.GIT_TERMINAL_PROMPT = "0";
-  const git = (...args) => exec("git", args, { cwd, env, timeout: 60_000 });
+  const git = (...args) => exec("git", args, { cwd, env, timeout: 60_000, windowsHide: true });
   await git("init", "--quiet", "--template=");
   await git("fetch", "--quiet", "--no-tags", "--depth=1", `https://github.com/${repo}.git`, base);
   await git("checkout", "--quiet", "--detach", base);
 }
 
 async function verifyProject(command, args, cwd, env) {
-  const { stdout } = await exec(command, args, { cwd, env, timeout: 15_000 });
+  const { stdout } = await exec(command, args, { cwd, env, timeout: 15_000, windowsHide: true });
   return stdout.endsWith("ARMETIQ project verification passed\n");
 }
 

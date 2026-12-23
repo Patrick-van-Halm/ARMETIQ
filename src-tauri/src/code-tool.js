@@ -9,6 +9,14 @@ import { selectServer } from "./lsp-servers.js";
 import { findAstGrep, structuralSearch } from "./structural-search.js";
 import { exposure } from "./tool-exposure.js";
 
+export function serverApproval(ctx) {
+  return ctx?.hasUI ? (label, root, reason, requestSignal) => ctx.ui.confirm(
+    `armetiq-code-trust:Allow ${label} for this project?`,
+    `${reason}\n\nProject: ${root}\n\nOnly approve projects you trust. This choice lasts for this session.`,
+    { signal: requestSignal },
+  ) : undefined;
+}
+
 const sharedActions = new Set(["callers", "callees", "implementations", "context", "rename", "fixes", "fix"]);
 const fileActions = new Set(["outline", "diagnostics", "fixes", "fix"]);
 const actions = ["servers", "outline", "find", "body", "references", "callers", "callees", "implementations", "context", "diagnostics", "rename", "fixes", "fix", "tests", "pattern"];
@@ -72,11 +80,7 @@ export function registerCodeTool(pi, cwd, navigator, external, servers, setup) {
           const id = selectServer(cwd, path, servers, server);
           if (!id && !server) return result("No native language server profile for that file type. Use read or grep.", true);
           if (id !== "typescript") {
-            const approve = ctx?.hasUI ? (label, root, reason, requestSignal) => ctx.ui.confirm(
-              `armetiq-code-trust:Allow ${label} for this project?`,
-              `${reason}\n\nProject: ${root}\n\nOnly approve projects you trust. This choice lasts for this session.`,
-              { signal: requestSignal },
-            ) : undefined;
+            const approve = serverApproval(ctx);
             if (sharedActions.has(action)) return result(await shared(languageServerBackend(external, { path, symbol, server }, signal, approve)));
             return result(await external.run({ action, path, symbol, line, column, skip, server }, signal, approve));
           }

@@ -117,7 +117,21 @@ fn read_request(input: impl Read) -> Result<Request, String> {
     if bytes.len() as u64 > REQUEST_LIMIT {
         return Err("Code Graph request is too large.".into());
     }
-    serde_json::from_slice(&bytes).map_err(|error| format!("Invalid Code Graph request: {error}"))
+    let request: Request = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Invalid Code Graph request: {error}"))?;
+    if request.offset > 100_000
+        || request
+            .project
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty() || s.encode_utf16().count() > 256)
+        || request
+            .query
+            .as_ref()
+            .is_some_and(|s| s.encode_utf16().count() > 256)
+    {
+        return Err("Invalid Code Graph project, query or offset.".into());
+    }
+    Ok(request)
 }
 
 fn select_project(repos: &[Repo], ids: &[String], project: &str) -> Result<usize, String> {
@@ -130,10 +144,14 @@ fn select_project(repos: &[Repo], ids: &[String], project: &str) -> Result<usize
         .filter(|(_, repo)| repo.0 == project);
     match (labels.next(), labels.next()) {
         (Some((index, _)), None) => Ok(index),
-        (Some(_), Some(_)) => {
-            Err("Multiple projects have that label. Use an overview project ID.".into())
-        }
-        _ => Err("Unknown project. Use a project label or ID from the overview.".into()),
+        (Some(_), Some(_)) => Err(format!(
+            "Multiple projects have that label. Use an ID: {}",
+            shorten(&ids.join(", "), 1000)
+        )),
+        _ => Err(format!(
+            "Unknown project. Use a label or ID: {}",
+            shorten(&ids.join(", "), 1000)
+        )),
     }
 }
 
@@ -179,15 +197,22 @@ fn scan(request: Request, repos: Vec<Repo>, trust: &Path) -> Result<Response, St
         }
     };
     let accepts = |index| selected.is_none_or(|selected| selected == index);
-    // Resolve package identities across the entire stack before filtering the output.
     let mode = match request.section {
         Section::Overview => ScanMode::Connections,
-        Section::Dependencies => ScanMode::Dependencies,
+        Section::Dependencies => ScanMode::Dependencies { selected },
     };
     let scans = scan_repos(repos, trust, mode)?;
+    let no_links = scans.len() == 1
+        && matches!(request.section, Section::Overview)
+        && scans[0].relationships.is_empty();
+    let failed = scans
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| accepts(*index))
+        .all(|(_, scan)| scan.error.is_some());
     for (index, scan) in scans.into_iter().enumerate() {
         let id = &ids[index];
-        // Errors in non-selected repositories can suppress connections to the selected project.
+        // Non-selected repositories can still affect links and package identity filtering.
         scan_diagnostics(&mut diagnostics, id, scan.error.as_deref(), scan.truncated);
         match request.section {
             Section::Overview => overview_rows(index, &scan, &ids, selected, &mut rows),
@@ -195,11 +220,24 @@ fn scan(request: Request, repos: Vec<Repo>, trust: &Path) -> Result<Response, St
             Section::Dependencies => {}
         }
     }
-    diagnostics.extend(
-        rows.into_iter()
-            .filter(|row| query.is_empty() || row.to_lowercase().contains(&query)),
-    );
-    Ok(page(header, diagnostics, request.offset))
+    if failed {
+        return Err(shorten(&diagnostics.join("\n"), 3000).into_owned());
+    }
+    let mut heading = header.to_string();
+    if let Some(index) = selected {
+        heading.push_str(&format!("\nProject: {}", shorten(&ids[index], 400)));
+    }
+    if no_links {
+        heading.push_str("\nFor file relationships in this checkout, use section=imports.");
+    }
+    if !diagnostics.is_empty() {
+        heading.push_str("\nPartial scan: ");
+        heading.push_str(&shorten(&diagnostics.join("\n"), 1000));
+    }
+    rows.retain(|row| query.is_empty() || row.to_lowercase().contains(&query));
+    rows.sort();
+    rows.dedup();
+    Ok(page(&heading, rows, request.offset))
 }
 
 fn scan_diagnostics(rows: &mut Vec<String>, id: &str, error: Option<&str>, truncated: bool) {
@@ -251,8 +289,13 @@ fn dependency_rows(id: &str, scan: &RepoScan, rows: &mut Vec<String>) {
         } else {
             format!(" (npm alias: {})", package.aliases.join(", "))
         };
+        let basis = package
+            .lockfile
+            .as_deref()
+            .unwrap_or_else(|| package.version_reason.unwrap_or("exact declaration"));
         rows.push(format!(
-            "{id}: {kind:?} {name} {exact} (declared {spec:?}){aliases}{url}"
+            "{id}: {kind:?} {name} {exact} (declared {spec:?}){aliases}{url} [{}:{}; {basis}]",
+            package.manifest_path, package.declaration_key
         ));
     }
 }
@@ -314,8 +357,12 @@ fn page(header: &str, rows: Vec<String>, offset: usize) -> Response {
     for (index, row) in rows.iter().enumerate().skip(offset) {
         let row = shorten(row, ROW_LIMIT);
         if text.len() + 1 + row.len() + MORE.len() + CONTINUATION_BYTES > TEXT_LIMIT {
-            text.push_str(MORE);
-            next_offset = Some(index);
+            if index > 100_000 || index == offset {
+                text.push_str("\nPage limit reached. Narrow the query.");
+            } else {
+                text.push_str(MORE);
+                next_offset = Some(index);
+            }
             break;
         }
         text.push('\n');
@@ -377,6 +424,17 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn rejects_invalid_filters_before_repository_access() {
+        for input in [
+            r#"{"offset":100001}"#,
+            r#"{"project":" "}"#,
+            r#"{"section":"trace"}"#,
+        ] {
+            assert!(read_request(input.as_bytes()).is_err());
+        }
     }
 
     #[test]

@@ -315,7 +315,9 @@ fn checkout_workspace(
     group: Option<Group>,
 ) -> Result<Workspace, String> {
     let branch = group.as_ref().map(|group| group.branch.clone());
-    let members = group.as_ref().map_or(&stack.members, |group| &group.members);
+    let members = group
+        .as_ref()
+        .map_or(&stack.members, |group| &group.members);
     Ok(Workspace {
         selected_path: root.into(),
         root: root.into(),
@@ -410,7 +412,8 @@ fn named_file_members(members: Vec<Member>) -> Vec<(String, Member)> {
 
 pub(crate) fn checkout_member_roots(root: &Path, main: &Path) -> Result<Vec<PathBuf>, String> {
     let (stack, group) = snapshot(root, main)?;
-    group.map_or(stack.members, |group| group.members)
+    group
+        .map_or(stack.members, |group| group.members)
         .iter()
         .map(|member| virtual_member_root(&member.target, &member.path))
         .collect()

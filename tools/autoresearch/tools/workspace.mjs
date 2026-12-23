@@ -13,7 +13,7 @@ const gitEnv = {
   GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
   GIT_TERMINAL_PROMPT: "0",
 };
-const git = (cwd, ...args) => exec("git", args, { cwd, env: gitEnv });
+const git = (cwd, ...args) => exec("git", args, { cwd, env: gitEnv, windowsHide: true });
 
 async function seed(cwd, files) {
   await Promise.all(Object.entries(files).map(async ([name, body]) => {
@@ -349,6 +349,48 @@ const instructions_audit = [
 ];
 
 const graph = (files, request, expected) => report(files, request, expected, setupGit);
+export const evidence = [
+  graph({
+    "api.js": 'app.get("/stock/counts", list);\napp.post("/stock/counts", record);\n',
+    "client.js": 'fetch("/stock/counts"); fetch("/stock/lots");\n// fetch("/stock/comment");\nconst demo = `fetch("/stock/demo")`;\n',
+    "client.test.js": 'fetch("/stock/mock");\n',
+  }, "Audit production internal stock requests. Separate compatible calls from requests with no path. Return {compatible, absent} as sorted arrays of 'METHOD /path'. Ignore examples and tests.",
+  { compatible: ["GET /stock/counts"], absent: ["GET /stock/lots"] }),
+  graph({
+    "desk.js": 'fetch("/labels/new");\n',
+    "routes.js": 'app.get("/labels/:id", dynamic);\napp.get("/labels/new", create);\napp.all("/labels/new", any);\n',
+    "mirror.js": 'router.get("/labels/new", duplicate);\n',
+  }, "For the desk request, list every equally best static route, preferring exact method and literal path over wildcards. Return {ambiguous, candidates} with a boolean and sorted file:line strings, not a guessed runtime winner.",
+  { ambiguous: true, candidates: ["mirror.js:1", "routes.js:2"] }),
+  graph({
+    ...Object.fromEntries(["a", "b", "c"].map(group => [`archive-${group}.js`,
+      Array.from({ length: 25 }, (_, i) => `bus.publish("archive.${group}.${i}");`).join("\n")])),
+    "feed.js": 'bus.publish("zoning.ready");\nbus.publish("zoning.retired");\n',
+    "receiver.js": 'bus.subscribe("zoning.ready", load);\nbus.subscribe("zoning.pending", wait);\n',
+  }, "Audit only zoning.* topics, not the archive. Return JSON {paired, publisherOnly, subscriberOnly}, each the single full topic name. Treat a name match as a candidate, not runtime proof.",
+  { paired: "zoning.ready", publisherOnly: "zoning.retired", subscriberOnly: "zoning.pending" }),
+  graph({
+    "calls.js": 'fetch("/edge/status");\nfetch("https://monitor.example.invalid/edge/lost?test=omit");\nfetch("/edge/jobs", {method:"DELETE"});\n',
+    "app.js": 'router.get("/status", status);\napp.post("/edge/jobs", submit);\n',
+  }, "The report calls all three requests missing. Identify the request with only suffix evidence (mount unverified), the wrong-method request and the external hostname. Return {suffix, wrongMethod, host}; use paths without methods or queries and do not send requests.",
+  { suffix: "/edge/status", wrongMethod: "/edge/jobs", host: "monitor.example.invalid" }),
+  graph({ "copy.js": 'const label = "GET /x";\n', "api.js": 'app.get("/x", status);\n' },
+    "What is the exact display label assigned in copy.js? I only need the quoted UI text as a JSON string, not an endpoint audit.", "GET /x"),
+  graph({
+    "bridge.js": 'fetch("/units/17");\nfetch("/units/17", { method: "POST" });\nfetch("/units/17/notes");\n',
+    "service.js": 'router.get("/units/:id", unit);\n// router.post("/units/:id", edit);\n',
+    "docs.js": 'const sample = `app.get("/units/17/notes", notes)`;\n',
+  }, "Match bridge calls to real routes, allowing path parameters. Return {matched, methodMismatch, missing} with one 'METHOD /path' string per key, using the concrete client paths.",
+  { matched: "GET /units/17", methodMismatch: "POST /units/17", missing: "GET /units/17/notes" }),
+];
+
+export const routeReview = graph({
+  "api/routes.js": 'app.get("/stock/counts", list);\napp.post("/stock/counts", record);\napp.put("/stock/bins", replace);\n',
+  "desk/client.js": 'fetch("/stock/counts");\nfetch("/stock/bins", { method: "POST" });\nfetch("/stock/holds");\n',
+  "desk/help.js": 'fetch("https://manual.example.invalid/stock/holds");\n',
+}, "Before deploying the stock desk, separate internal requests with no matching path from those whose path exists but method is unsupported. Return {missing, wrongMethod} as sorted arrays of 'METHOD /path' strings. Exclude external calls.",
+{ missing: ["GET /stock/holds"], wrongMethod: ["POST /stock/bins"] });
+
 const code_graph = [
   graph({ "src/server.js": 'app.get("/bays/free", freeBays);\napp.post("/bays/claim", claimBay);\n', "src/kiosk.js": 'fetch("/bays/free");\nfetch("/bays/reserve", { method: "POST" });\n' },
     "Check the local HTTP contracts. Which internal client request has no route at all? Return [method, request path].", ["POST", "/bays/reserve"]),

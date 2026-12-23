@@ -3,8 +3,8 @@ import { realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { checkWorkspacePath, SymbolLookupError, workspacePathProblem } from "./code-navigation.js";
-import { lspCodeActions, lspSymbolAction } from "./lsp-actions.js";
+import { checkWorkspacePath, reuseCodeEvidence, SymbolLookupError, workspacePathProblem } from "./code-navigation.js";
+import { lspCodeActions, lspSymbolAction, prepareHierarchy } from "./lsp-actions.js";
 import { projectSetupIssue, serverProject, serverSetupIssue } from "./lsp-discovery.js";
 import { prepareLauncher } from "./lsp-launchers.js";
 import { extract, locationsOf, referenceLabels, utf16Column } from "./lsp-locations.js";
@@ -17,7 +17,7 @@ import { prepareWsl, wslMountPath } from "./lsp-wsl.js";
 const pageSize = 50;
 const fileActions = new Set(["diagnostics", "fixes", "fix"]);
 // Actions that need the server's cross-file index.
-const indexedActions = new Set(["references", "diagnostics", "callers", "callees", "implementations", "rename", "fixes", "fix"]);
+const indexedActions = new Set(["references", "diagnostics", "callers", "callees", "graphTrace", "implementations", "rename", "fixes", "fix"]);
 const kinds = ["", "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum", "interface", "function", "variable", "const", "string", "number", "boolean", "array", "object", "key", "null", "enum member", "struct", "event", "operator", "type parameter"];
 
 function flatten(symbols, language, parents = []) {
@@ -172,7 +172,7 @@ export class LspNavigator {
     }
   }
 
-  async run({ action, path, symbol, line, column, skip = 0, newName, server: requested }, signal, approve) {
+  async run({ action, path, symbol, line, column, skip = 0, newName, server: requested }, signal, approve, traceProjects) {
     signal?.throwIfAborted();
     if (this.closed) throw new SymbolLookupError("The language-server session is closed.");
     const resolved = resolve(this.cwd, path.replace(/^@/, ""));
@@ -217,12 +217,23 @@ export class LspNavigator {
       throw new SymbolLookupError("Roslyn needs a solution (.sln or .slnx) containing the project for reliable references and diagnostics.");
     }
     const key = `${id}:${root}`;
+    // Bulk change analysis may reuse open documents but must never launch a fleet of servers.
+    if (action === "graphSymbols" || (action === "graphTrace" && server.unity)) {
+      const project = this.projects.get(key);
+      if (!project || project.client.closed) throw new SymbolLookupError(`Open this project with code first to use ${server.label}.`);
+      return this.query(project, language, file, workspace, { action, symbol }, signal);
+    }
     await this.authorize(key, server, root, approve, signal);
     if (server.unity) await ensureUnitySolution(server, root, signal);
     if (this.closed) throw new SymbolLookupError("The language-server session is closed.");
     signal?.throwIfAborted();
     // An unversioned push can belong to an older edit. ccls changes its column units
     // when a buffer differs from its disk index, so give it a fresh session too.
+    if (server.diskUtf32Navigation && traceProjects) {
+      // Hierarchy items are opaque and must stay on the connection that prepared them.
+      if (!traceProjects.has(key)) traceProjects.set(key, new OpenProject(this.prepare(server, root, workspace), root));
+      return this.query(traceProjects.get(key), language, file, workspace, { action, symbol }, signal);
+    }
     if (server.diskUtf32Navigation || (action === "diagnostics" && server.unversionedDiagnostics)) {
       const project = new OpenProject(this.prepare(server, root, workspace), root);
       try {
@@ -290,8 +301,10 @@ export class LspNavigator {
       const { start } = await this.typescript.locate(symbol, this.label(file), signal);
       return this.references(navigate, { line: start.line - 1, character: start.offset - 1 }, project, workspace, skip, language, signal);
     }
-    const rows = flatten(await navigate("textDocument/documentSymbol"), language);
+    const rows = await reuseCodeEvidence(() => [project, "documentSymbol", uri, version], signal,
+      async () => flatten(await navigate("textDocument/documentSymbol"), language));
     const location = (row) => `${row.kind} ${row.names.join(".")} ${this.label(file)}:${row.position.line + 1}`;
+    if (action === "graphSymbols") return { rows, lines };
     if (action === "outline" || action === "find") {
       const found = action === "outline" ? rows : rows.filter((row) => row.names.join(".").toLowerCase().includes(symbol.toLowerCase()));
       const shown = found.slice(0, pageSize).map(location);
@@ -331,6 +344,10 @@ export class LspNavigator {
         .filter(([word]) => language === "fortran" ? word.toLowerCase() === name.toLowerCase() : word === name);
       if (identifiers.length !== 1) throw new SymbolLookupError("Could not locate the declaration name on its reported line. Use grep for text.");
       selection = { ...position, character: identifiers[0].index };
+    }
+    if (action === "graphTrace") {
+      const items = await prepareHierarchy(project, document, navigate, selection, signal);
+      return { project, items };
     }
     if (action !== "references") {
       return lspSymbolAction(action, { project, document, navigate, position: selection, workspace, newName, signal });

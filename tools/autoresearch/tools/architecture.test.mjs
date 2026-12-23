@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -89,6 +90,36 @@ const controls = [
     },
   },
 ];
+
+test("offline Pi exposes direct and transitive consumers through code_graph", { skip: nativeSkip, timeout: 45_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "armetiq-file-graph-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10 }));
+  const cwd = join(root, "workspace");
+  await mkdir(cwd);
+  execFileSync("git", ["init", "-q"], { cwd });
+  await writeFile(join(cwd, "store.js"), "export const value = 5;\n");
+  await writeFile(join(cwd, "service.js"), 'export { value } from "./store.js";\n');
+  await writeFile(join(cwd, "client.js"), 'import { value } from "./service.js";\n');
+  const call = series(
+    { section: "imports", path: "store.js", direction: "in" },
+    { section: "impact", path: "store.js", query: "client.js" },
+    { section: "changes", scope: "unstaged", query: "store.js" },
+  );
+  const evidence = [];
+  const result = await prompt({
+    cwd, target: "code_graph", prompt: "Which files consume store.js directly and through service.js?",
+    env: { ARMETIQ_GRAPH_HELPER: helper, ARMETIQ_VAULT_EXE: "", ARMETIQ_CREDENTIAL_DIR: "", ARMETIQ_TEST_CALL: JSON.stringify(call) },
+    extraExtensions: [offlineProvider],
+    onRecord(event) {
+      if (event.type === "tool_execution_end" && event.toolName === "code_graph") evidence.push(event.result.content[0].text);
+    },
+  }, root, { model: "eval-local/fixture", extensionsDir }, executable);
+  assert.equal(evidence.length, 3, JSON.stringify([result.answer, evidence]));
+  assert.match(evidence[0], /service\.js:1.*store\.js/);
+  assert.doesNotMatch(evidence[0], /client\.js/);
+  assert.match(evidence[1], /client\.js.*2 hops.*service\.js.*store\.js/);
+  assert.match(evidence[2], /Changed file store\.js \(untracked\).*unstaged/);
+});
 
 for (const [index, control] of controls.entries()) {
   test(`architecture ${control.phase} grades the requested outcome`, async t => {

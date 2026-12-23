@@ -215,6 +215,16 @@ export function checkoutRouter({ members, addresses, skills, prepare, start = (o
         });
       });
     },
+    async endTurn() {
+      await Promise.all(Array.from(slots, async ([index, slot]) => {
+        const tail = slot.tail;
+        await tail;
+        // A later call may have reused this checkout while the queue drained.
+        if (slots.get(index) !== slot || slot.tail !== tail) return;
+        slots.delete(index);
+        slot.worker?.close();
+      }));
+    },
     close() {
       lifetime.abort();
       for (const { worker } of slots.values()) worker?.close();

@@ -102,7 +102,7 @@ export function usePiWorkspace(
     updateSession,
     dispatchPrompt,
     sendPrompt,
-    continueAfterLimit,
+    continueReply,
     steerPrompt,
     sendSteer,
     editSteer,
@@ -594,13 +594,6 @@ export function usePiWorkspace(
         notify("failure");
       // A recall finished: send the merged steer, or the ones left after an edit.
       if (view.recall && !next.recall && next.steeringId) void sendSteer(next);
-      if (
-        s.session?.processId === processId &&
-        s.operation === "summarize" &&
-        ((event.type === "response" && event.command === "compact") ||
-          !next.session?.connected)
-      )
-        update((state) => ({ ...state, operation: null }));
       if (view.run && !next.run) {
         void setBrowserTabLock("clear", processId).catch((error: unknown) =>
           console.error("Could not release the agent's browser tab", error),
@@ -755,6 +748,7 @@ export function usePiWorkspace(
     if (
       !canChangeSession(s) ||
       view.run ||
+      view.compacting ||
       view.dialogs.length ||
       view.providerAuth ||
       view.stopping ||
@@ -949,13 +943,14 @@ export function usePiWorkspace(
         };
       }),
     openSavedSession,
-    summarize: () => summarizeSession(current.current, update),
+    summarize: (selection?: Model["afterCompact"]) =>
+      summarizeSession(current.current, updateSession, selection),
     getSessionView,
     changeSessionHistory,
     archiveWorktreeSessions,
     startProviderSetup,
     sendPrompt,
-    continueAfterLimit,
+    continueReply,
     steerPrompt,
     editSteer,
     sendSteersNow,

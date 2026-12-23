@@ -7,7 +7,7 @@ export function git(cwd, ...args) {
     "-c", "core.fsmonitor=false", "-c", "core.hooksPath=.git/no-hooks",
     "-c", "core.attributesFile=", "-c", "core.quotePath=false", ...args,
   ], {
-    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000,
+    cwd, windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000,
     env: {
       ...cleanEnv, GIT_CONFIG_NOSYSTEM: "1", GIT_NO_REPLACE_OBJECTS: "1",
       GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",

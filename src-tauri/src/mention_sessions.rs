@@ -216,14 +216,17 @@ fn lists_sessions_across_workspaces_by_last_user_message() {
     let stack = data.path().join("stacks").join(id(10));
     let group = stack.join("groups").join("feature");
     fs::create_dir_all(&group).unwrap();
+    let member = serde_json::json!({
+        "path": a, "common": a.join(".git"), "target": {"kind": "local"}
+    });
     fs::write(
         stack.join("stack.json"),
-        serde_json::json!({"id": id(10), "name": "My stack", "members": []}).to_string(),
+        serde_json::json!({"id": id(10), "name": "My stack", "members": [&member]}).to_string(),
     )
     .unwrap();
     fs::write(
         group.join("group.json"),
-        r#"{"branch":"feature","members":[]}"#,
+        serde_json::json!({"branch": "feature", "members": [&member]}).to_string(),
     )
     .unwrap();
     let write = |root: &Path, n, time: u64, archived: bool| {

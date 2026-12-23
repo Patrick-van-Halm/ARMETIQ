@@ -55,6 +55,10 @@ export function quotaEvidence(model, failure) {
     return { confirmed: true, resetsAt: armetiqQuota?.resetsAt, period, approximateModelScope: true };
   }
   if (normalizedQuota(armetiqQuota)) return { confirmed: true, resetsAt: armetiqQuota.resetsAt };
+  // Unlike a generic 429, this Codex error explicitly identifies the usage limit.
+  if (hostedCodexModel(model) && /^Codex error: The usage limit has been reached\.?$/i.test(errorMessage)) {
+    return { confirmed: true, probeAccount: readCodexLimitWindows };
+  }
   // Pi currently uses this error text for generic JSON 429 responses too.
   const codex = hostedCodexModel(model) && errorMessage.match(codexMessage);
   if (codex) return { confirmed: false, minutes: codex[1], probeAccount: readCodexLimitWindows };
@@ -161,7 +165,7 @@ async function redeemCodexReset({ headers }, credit) {
 // How long a reading stays fresh. Claude starts its agent for each reading, so it waits longer.
 const sources = {
   ...otherSources,
-  "openai-codex": { fresh: 60_000, auth: (registry) => codexAuth(registry), read: codexUsage },
+  "openai-codex": { fresh: 60_000, supportsResets: true, auth: (registry) => codexAuth(registry), read: codexUsage },
   "claude-code": {
     fresh: 300_000,
     // Hover may launch an agent. Keep it opt-in and throttle repeated focus changes.
@@ -200,6 +204,7 @@ export default function (pi) {
     ui?.notify(`armetiq-usage:${JSON.stringify({
       sourceId, provider, reading, refreshing, failed, connected, invalidated,
       revision: (entry ? entry.revision : readCache()[provider]?.revision) ?? null,
+      supportsResets: sources[provider]?.supportsResets,
       hoverRefreshMs: sources[provider]?.hoverRefreshMs, publishedAt: Date.now(),
     })}`);
   }

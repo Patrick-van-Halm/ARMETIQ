@@ -9,7 +9,7 @@ import { initializeWorker, PiWorker } from "./pi-rpc-worker.js";
 import { workerPool } from "./worker-pool.js";
 import {
   checkpointWorker, durableWorker, finishWorkerUsage, onWorkerRecord, problem, publishWorker,
-  readJson, record, registerWorkerTools, result, runTurn, workerCheckpoints, workerRecall, workerSessionArgs, workerTaskLabel, workerUpdates,
+  readJson, record, registerWorkerTools, result, runTurn, workerCheckpoints, workerRecaller, workerSessionArgs, workerTaskLabel, workerUpdates,
 } from "./subagent-runtime.js";
 
 async function routing() {
@@ -143,7 +143,8 @@ export default async function (pi) {
       if (entry.type === "custom_message" && entry.customType === "armetiq-subagent") reserve(entry.details?.subagent?.id);
     }
   });
-  pi.on("context", ({ messages }, ctx) => workerRecall(messages, workerCheckpoints(ctx.sessionManager.getBranch())));
+  const recallWorkers = workerRecaller();
+  pi.on("context", ({ messages }, ctx) => recallWorkers(messages, ctx.sessionManager));
   let closed = false;
   const activeRoutes = new Set();
   const needed = (peer) => [...subagents.values()].some((sub) => sub.question?.to === peer.id);

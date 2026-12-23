@@ -30,8 +30,6 @@ pub(crate) fn write_coding_tools(scratch: &Path) -> Result<(), String> {
                 ("tool-declarations.js", include_str!("tool-declarations.js")),
                 ("codemode-output.js", include_str!("codemode-output.js")),
                 ("file-tools.js", include_str!("file-tools.js")),
-                ("read-views.js", include_str!("read-views.js")),
-                ("enclosing-blocks.js", include_str!("enclosing-blocks.js")),
                 ("run-output.js", include_str!("run-output.js")),
                 ("workspace-tools.js", include_str!("workspace-tools.js")),
                 ("wait-for.js", include_str!("wait-for.js")),
@@ -61,6 +59,45 @@ pub(crate) fn write_coding_tools(scratch: &Path) -> Result<(), String> {
                 ("instruction-audit.js", include_str!("instruction-audit.js")),
                 ("local-contracts.js", include_str!("local-contracts.js")),
                 ("stack-contracts.js", include_str!("stack-contracts.js")),
+                ("contract-findings.js", include_str!("contract-findings.js")),
+                ("contract-syntax.js", include_str!("contract-syntax.js")),
+                ("graph-query.js", include_str!("graph-query.js")),
+                ("graph-git-env.js", include_str!("graph-git-env.js")),
+                ("graph-imports.js", include_str!("graph-imports.js")),
+                (
+                    "graph-import-languages.js",
+                    include_str!("graph-import-languages.js"),
+                ),
+                (
+                    "graph-import-resolver.js",
+                    include_str!("graph-import-resolver.js"),
+                ),
+                ("graph-import-scan.js", include_str!("graph-import-scan.js")),
+                ("graph-changes.js", include_str!("graph-changes.js")),
+                (
+                    "graph-changes-evidence.js",
+                    include_str!("graph-changes-evidence.js"),
+                ),
+                ("graph-changes-git.js", include_str!("graph-changes-git.js")),
+                ("graph-lsp.js", include_str!("graph-lsp.js")),
+                (
+                    "graph-changes-live-symbols.js",
+                    include_str!("graph-changes-live-symbols.js"),
+                ),
+                (
+                    "graph-changes-declarations.js",
+                    include_str!("graph-changes-declarations.js"),
+                ),
+                (
+                    "graph-import-local.js",
+                    include_str!("graph-import-local.js"),
+                ),
+                (
+                    "graph-import-lexical.js",
+                    include_str!("graph-import-lexical.js"),
+                ),
+                ("graph-trace.js", include_str!("graph-trace.js")),
+                ("graph-trace-tauri.js", include_str!("graph-trace-tauri.js")),
             ]
             .into_iter()
             .try_for_each(|(name, source)| std::fs::write(scratch.join(name), source))
@@ -78,6 +115,13 @@ pub(crate) fn write_coding_tools(scratch: &Path) -> Result<(), String> {
 
 fn write_web_tools(scratch: &Path) -> Result<(), String> {
     std::fs::write(scratch.join("web-tools.js"), include_str!("web-tools.js"))
+        .and_then(|()| std::fs::write(scratch.join("read-views.js"), include_str!("read-views.js")))
+        .and_then(|()| {
+            std::fs::write(
+                scratch.join("enclosing-blocks.js"),
+                include_str!("enclosing-blocks.js"),
+            )
+        })
         .and_then(|()| std::fs::write(scratch.join("screenshot.js"), include_str!("screenshot.js")))
         .and_then(|()| {
             std::fs::write(

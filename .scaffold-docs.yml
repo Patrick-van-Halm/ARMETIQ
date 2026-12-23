@@ -1,0 +1,10 @@
+# README.md and docs/native-lsp-coverage.md. Also compare uncommitted changes.
+last_synced_sha: "7c62326"
+last_synced_date: "2026-12-22"
+audience:
+  primary: Windows users installing ARMETIQ and learning the desktop workflows through visual guides.
+  secondary:
+    - Contributors running the app from source and checking their changes.
+    - Developers configuring language servers for their projects.
+  inferred: true
+ask_audience: true

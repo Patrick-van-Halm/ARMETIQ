@@ -1,7 +1,149 @@
 // Cross-repository contracts from a text scan: HTTP routes and calls, environment variables, and message topics.
 // Matching is heuristic. Results say where they come from so the coordinator can verify them.
+import { boundary, contractCode, withoutRustTests } from "./contract-syntax.js";
+export { classifyContracts, contractError, contractReport } from "./contract-findings.js";
+export { selectGraphProjects as selectContractProject } from "./graph-query.js";
+
+export const contractLineLimit = 40;
+export const contractTruncated = "[Output truncated]";
+export const contractFileLimit = `--max-count=${contractLineLimit}`;
+export const contractSourceLimit = 600_000;
+
+export function contractScan(repo, text, truncated = false) {
+  const sample = grepRows(text);
+  return { repo, rows: extractContracts(repo, sample.files), truncated: truncated || sample.truncated, capped: sample.capped };
+}
+
+export function parseContractSource(repo, file, source) {
+  return extractContracts(repo, new Map([[file.replaceAll("\\", "/"), source.split("\n").map((text, i) => ({ line: i + 1, text }))]]));
+}
+
+// Parses one project's `git grep -n` output; the scan wrapper additionally reports coverage.
+export function parseContracts(repo, output) {
+  return extractContracts(repo, grepRows(output).files);
+}
+
+function grepRows(output) {
+  const files = new Map();
+  let truncated = false;
+  for (const entry of output.split("\n")) {
+    if (entry === contractTruncated) truncated = true;
+    const match = /^((?:[^:\n]|:(?!\d+:))+):(\d+):(.*)$/.exec(entry);
+    if (!match) continue;
+    const file = match[1].replaceAll("\\", "/");
+    if (!relativeSource(file) || testFile.test(file)) continue;
+    const rows = files.get(file) ?? [];
+    if (!rows.length) files.set(file, rows);
+    rows.push({ line: Number(match[2]), text: match[3] });
+  }
+  const capped = [...files.values()].filter((lines) => lines.length >= contractLineLimit).length;
+  return { files, truncated, capped };
+}
+
+const relativeSource = (file) => !/^(?:\/|\w:)|(?:^|\/)\.\.(?:\/|$)/.test(file);
+
+function extractContracts(repo, files) {
+  const rows = [];
+  for (const [file, entries] of files) {
+    if (!relativeSource(file) || testFile.test(file)) continue;
+    rows.push(...extractFile(repo, file, entries));
+  }
+  return rows;
+}
+
+function extractFile(repo, file, entries) {
+  const sorted = entries.toSorted((a, b) => a.line - b.line);
+  const source = sorted.map(({ text }) => text).join("\n");
+  const lexical = contractCode(source);
+  const code = file.endsWith(".rs") ? withoutRustTests(lexical) : lexical;
+  const rows = [];
+  let prefix;
+  let offset = source.length + 1;
+  let contiguous = offset;
+  // Walk backwards to record how far each line has uninterrupted source context.
+  const cuts = sorted.map(() => 0);
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    if (sorted[i + 1]?.line !== sorted[i].line + 1) contiguous = offset - 1;
+    cuts[i] = contiguous;
+    offset -= sorted[i].text.length + 1;
+  }
+  offset = 0;
+  for (const [index, { line, text }] of sorted.entries()) {
+    const start = offset;
+    offset += text.length + 1;
+    const visible = code.slice(start, start + text.length);
+    const positions = [...visible.matchAll(httpStarts)].map((hit) => hit.index);
+    for (const [position, column] of positions.entries()) {
+      const from = start + column;
+      const to = start + (positions[position + 1] ?? text.length);
+      const fragment = source.slice(from, to);
+      if (fragment.startsWith("fetch")) {
+        rows.push(httpObservation({ repo, file, line, column: column + 1 }, "consumer", fetchCall(source, code, from, cuts[index])));
+        continue;
+      }
+      const controller = controllerPrefix(fragment);
+      if (controller !== undefined) {
+        prefix = controller;
+        continue;
+      }
+      const at = { repo, file, line, column: column + 1 };
+      const route = httpProvider(fragment, file);
+      if (route?.spring && prefix === undefined && route.method === "ANY") prefix = route.path;
+      else if (route) rows.push(httpObservation(at, "provider", route, prefix));
+      else {
+        const call = httpConsumer(fragment);
+        if (call) rows.push(httpObservation(at, "consumer", call));
+        else if (clientStart.test(fragment)) rows.push(httpObservation(at, "consumer", {}));
+      }
+    }
+    rows.push(...namedObservations({ repo, file, line }, text, visible));
+  }
+  return rows;
+}
+
+function httpObservation(at, role, call, prefix) {
+  const path = prefix === undefined ? (role === "provider" && call.path === "" ? "/" : call.path) : join(prefix, call.path ?? "");
+  const normalized = path === undefined ? null : normalizeRoute(path);
+  return { ...at, kind: "http", role, method: call.method ?? "UNKNOWN", ...(call.methods?.length ? { methods: call.methods } : {}),
+    ...normalized, ...(!normalized || call.uncertain ? { uncertain: call.uncertain ?? "Dynamic URL or unsupported route expression" } : {}) };
+}
+
+function controllerPrefix(text) {
+  return /^@Controller\(\s*['"`]([^'"`]*)/.exec(text)?.[1] ?? /^APIRouter\([^)]*prefix\s*=\s*['"]([^'"]*)/.exec(text)?.[1] ??
+    /^\[Route\(\s*"([^"]*)"/.exec(text)?.[1];
+}
+
+function fetchCall(source, code, start, end) {
+  const open = code.indexOf("(", start);
+  const close = boundary(code, open, end);
+  const path = /^\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1(?=\s*[,)]|\s*$)/.exec(source.slice(open + 1, close < 0 ? end : close + 1));
+  if (!path) return { uncertain: "Dynamic URL or incomplete call boundary" };
+  if (close < 0) return { path: path[2], uncertain: "Incomplete fetch call boundary; method not established" };
+  const afterUrl = open + 1 + path[0].length;
+  const options = code.slice(afterUrl, close).trim();
+  if (!options) return { method: "GET", path: path[2] };
+  const object = code.indexOf("{", afterUrl);
+  if (object < 0 || !/^,\s*\{/.test(options)) return { path: path[2], uncertain: "Dynamic fetch options; method not established" };
+  const objectEnd = boundary(code, object);
+  let methodName = "GET";
+  for (let i = object + 1; i < objectEnd;) {
+    const property = /^\s*(?:method|['"]method['"])\s*:\s*(['"])([A-Za-z]+)\1\s*(?=[,}])/.exec(source.slice(i, objectEnd + 1));
+    const field = code.slice(i, objectEnd).trimStart();
+    const dynamic = field.startsWith("...") || field.startsWith("[") || /^\s*(?:method\b|['"]method['"])/.test(source.slice(i, objectEnd));
+    if (property) methodName = method(property[2]);
+    else if (dynamic) methodName = "UNKNOWN";
+    for (; i < objectEnd && code[i] !== ","; i++) {
+      if ("({[".includes(code[i])) i = boundary(code, i);
+    }
+    i++;
+  }
+  return { method: methodName, path: path[2], ...(methodName === "UNKNOWN" ? { uncertain: "Dynamic fetch options; method not established" } : {}) };
+}
 
 const q = "['\"`]";
+const clients = "axios|ky|got|http|https|client|api|apiClient|\\$http|this\\.http|httpClient|requests|httpx|session|superagent|request";
+const clientStart = new RegExp(String.raw`^(?:(?:${clients})\.(?:get|post|put|patch|delete|head)\s*\(|http\.(?:Get|Post|Head|NewRequest)|(?:Get|Post|Put|Patch|Delete|GetFromJson|PostAsJson|PutAsJson|GetString)Async)`);
+
 // Coarse POSIX ERE patterns for `git grep -E`; the JavaScript parsers below decide what each line means.
 export const contractPatterns = [
   `\\.(get|post|put|patch|delete|all|route)[[:space:]]*\\([[:space:]]*${q}`,
@@ -13,57 +155,66 @@ export const contractPatterns = [
   "\\[(Http(Get|Post|Put|Patch|Delete)|Route)\\(",
   "APIRouter\\(",
   "export[[:space:]]+(async[[:space:]]+)?(function|const)[[:space:]]+(GET|POST|PUT|PATCH|DELETE)",
-  `fetch\\([[:space:]]*${q}`,
+  `(^|[^[:alnum:]_$.])(fetch|(${clients})\\.(get|post|put|patch|delete|head))[[:space:]]*\\(`,
   "(Get|Post|Put|Patch|Delete|GetFromJson|PostAsJson|PutAsJson|GetString)Async\\(",
   "http\\.(Get|Post|Head|NewRequest)",
   "process\\.env|import\\.meta\\.env|os\\.(Getenv|getenv|environ)|env::var|GetEnvironmentVariable|System\\.getenv|ENV\\[",
   "^[[:space:]]*(-[[:space:]]*)?(export[[:space:]]+)?[A-Z][A-Z0-9_]{2,}[[:space:]]*[=:]|^ENV[[:space:]]",
   `\\.(publish|subscribe|emit|produce|consume|on)\\([[:space:]]*${q}`,
+  "^[[:space:]]*(/\\*|\\*/|<!--|-->|#\\[[[:space:]]*(cfg\\(test\\)|([[:alnum:]_]+::)*test)|mod[[:space:]]+tests[[:space:]]*\\{|method[[:space:]]*:)",
+  "^[}][[:space:]]*$",
 ];
 
 const testFile = /(^|\/)(__tests__|tests?|specs?|fixtures?|mocks?|e2e)\/|[._-](test|spec)\.[^/.]+$|_test\.(go|py)$/i;
 const envFile = /(^|\/)(\.env[^/]*|[^/]*\.env|docker-compose[^/]*\.ya?ml|compose[^/]*\.ya?ml|Dockerfile[^/]*)$/i;
-const clients = "axios|ky|got|http|https|client|api|apiClient|\\$http|this\\.http|httpClient|requests|httpx|session|superagent|request";
 const servers = "app|router|server|routes?|r|e|g|mux|v\\d|\\w+Router|\\w+Routes";
 const method = (value) => (value ? value.toUpperCase() : "ANY");
+const httpStarts = new RegExp(String.raw`(?<![\w$.])(?:fetch\s*\(|(?:${clients}|${servers})\.(?:get|post|put|patch|delete|all|options|head|route|GET|POST|PUT|PATCH|DELETE|Any)\s*\(|http\.(?:Get|Post|Head|NewRequest\w*)\s*\(|(?:Get|Post|Put|Patch|Delete|GetFromJson|PostAsJson|PutAsJson|GetString)Async\s*\(|Handle(?:Func)?\s*\(|APIRouter\s*\(|export\s+(?:async\s+)?(?:function|const)\s+(?:GET|POST|PUT|PATCH|DELETE)\b)|@(?:\w+\.(?:get|post|put|patch|delete|api_route)|(?:Get|Post|Put|Patch|Delete|Request)Mapping|Get|Post|Put|Patch|Delete|All|Controller)\b|#\[(?:get|post|put|patch|delete)\(|\[(?:Route|HttpGet|HttpPost|HttpPut|HttpPatch|HttpDelete)\b`, "g");
 
-// Leading base-URL expressions and query strings are dropped; parameters become {}.
-// `origin` keeps where a call is sent: its host, or a base-URL expression such as ${API_BASE}.
+// Use only the host and normalized path; never surface credentials, query, fragment or base expressions.
 export function normalizeRoute(raw) {
-  let path = String(raw).trim();
-  const origin = /^https?:\/\/([^/]+)/i.exec(path);
-  path = path.replace(/^https?:\/\/[^/]*/i, "");
-  const base = /^(\$\{[^}]*\}|\{[^}]*\})+/.exec(path)?.[0];
-  path = path.slice(base?.length ?? 0).split(/[?#]/)[0];
-  if (!path.startsWith("/")) return null;
-  path = path.replace(/\$\{[^}]*\}|\{[^}]*\}|:[A-Za-z_]\w*|<[^>]+>|\[[^\]]+\]/g, "{}").replace(/\/+/g, "/").replace(/\/$/, "") || "/";
-  const host = origin?.[1].replace(/:\d+$/, "").toLowerCase();
-  // Single-label hosts are usually service names on a shared network, such as http://api:8080.
-  const external = Boolean(host) && host.includes(".") && !/^(localhost|127\.|0\.0\.0\.0|host\.docker\.internal)/.test(host);
-  const result = { path: path.toLowerCase(), external };
-  const from = origin?.[1].toLowerCase() ?? base;
-  return from ? { ...result, origin: from } : result;
+  let path = raw.trim();
+  const absolute = /^(https?:)?\/\/([^/?#]+)/i.exec(path);
+  let origin;
+  let external = false;
+  if (absolute) {
+    if (/[{}\\]/.test(absolute[2])) return null;
+    let url;
+    try { url = new URL(absolute[0], "https://localhost"); } catch { return null; }
+    origin = url.host;
+    const host = url.hostname;
+    const local = /^(?:localhost|host\.docker\.internal|0\.0\.0\.0|\[::1\])$|^127\./.test(host);
+    // Single-label addresses may be internal; a host name alone never proves a service identity.
+    external = !local && /[.:]/.test(host);
+    path = path.slice(absolute[0].length) || "/";
+  }
+  const base = /^(?:\$?\{[^}]*\})+/.exec(path)?.[0];
+  path = path.slice(base?.length ?? 0).replace(/\$?\{[^}]*\}/g, "{}").split(/[?#]/)[0];
+  if (absolute && !path) path = "/";
+  if (!path.startsWith("/") || path.includes("\\")) return null;
+  path = path.replace(/:[A-Za-z_]\w*|<[^>]+>|\[[^\]]+\]/g, "{}").replace(/\/+/g, "/").replace(/\/$/, "") || "/";
+  return { path, external, ...(origin ? { origin } : {}), ...(base ? { dynamicBase: true } : {}) };
 }
 
 const join = (prefix, path) => `/${prefix.replace(/^\/|\/$/g, "")}/${path.replace(/^\//, "")}`.replace(/\/+/g, "/").replace(/(.)\/$/, "$1");
 
 function httpProvider(text, file) {
   let m;
-  if ((m = new RegExp(`\\b(?:${servers})\\.(get|post|put|patch|delete|all|options|head)\\s*\\(\\s*(${q})([^'"\`]*)\\2\\s*,`).exec(text))) return { method: method(m[1] === "all" ? "" : m[1]), path: m[3] };
-  if ((m = /@\w+\.(get|post|put|patch|delete|api_route)\(\s*['"]([^'"]*)['"]/.exec(text))) return { method: method(m[1] === "api_route" ? "" : m[1]), path: m[2] };
-  if ((m = /\.route\(\s*['"]([^'"]+)['"](.*)$/.exec(text))) {
+  if ((m = new RegExp(`^(?:${servers})\\.(get|post|put|patch|delete|all|options|head)\\s*\\(\\s*(${q})([^'"\`]*)\\2\\s*,`).exec(text)) && m.index === 0) return { method: method(m[1] === "all" ? "" : m[1]), path: m[3] };
+  if ((m = /@\w+\.(get|post|put|patch|delete|api_route)\(\s*['"]([^'"]*)['"]/.exec(text)) && m.index === 0) return { method: method(m[1] === "api_route" ? "" : m[1]), path: m[2] };
+  if ((m = /^\w+\.route\(\s*['"]([^'"]+)['"](.*)$/.exec(text)) && m.index === 0) {
     const listed = /methods\s*=\s*\[([^\]]*)\]/.exec(m[2])?.[1]?.match(/\w+/g) ?? [...m[2].matchAll(/\b(get|post|put|patch|delete)\(/g)].map((x) => x[1]);
     return { method: listed.length === 1 ? method(listed[0]) : "ANY", path: m[1], methods: listed.map(method) };
   }
-  if ((m = /@(Get|Post|Put|Patch|Delete|Request)Mapping\s*(?:\(\s*(?:(?:value|path)\s*=\s*)?\{?\s*"([^"]*)")?/.exec(text))) {
+  if ((m = /@(Get|Post|Put|Patch|Delete|Request)Mapping\s*(?:\(\s*(?:(?:value|path)\s*=\s*)?\{?\s*"([^"]*)")?/.exec(text)) && m.index === 0) {
     return { method: m[1] === "Request" ? method(/RequestMethod\.(\w+)/.exec(text)?.[1]) : method(m[1]), path: m[2] ?? "", spring: m[1] === "Request" };
   }
-  if ((m = /@(Get|Post|Put|Patch|Delete|All)\(\s*(?:['"`]([^'"`]*)['"`])?\s*\)/.exec(text))) return { method: method(m[1] === "All" ? "" : m[1]), path: m[2] ?? "" };
-  if ((m = /\.(GET|POST|PUT|PATCH|DELETE|Any)\(\s*"([^"]+)"/.exec(text))) return { method: method(m[1] === "Any" ? "" : m[1]), path: m[2] };
-  if ((m = /Handle(?:Func)?\(\s*"(?:([A-Z]+)\s+)?(\/[^"]*)"/.exec(text))) return { method: method(m[1]), path: m[2] };
-  if ((m = /#\[(get|post|put|patch|delete)\("([^"]+)"/.exec(text))) return { method: method(m[1]), path: m[2] };
-  if ((m = /\[Http(Get|Post|Put|Patch|Delete)(?:\(\s*"([^"]*)")?/.exec(text))) return { method: method(m[1]), path: m[2] ?? "" };
-  if ((m = /export\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b/.exec(text))) {
+  if ((m = /@(Get|Post|Put|Patch|Delete|All)\(\s*(?:['"`]([^'"`]*)['"`])?\s*\)/.exec(text)) && m.index === 0) return { method: method(m[1] === "All" ? "" : m[1]), path: m[2] ?? "" };
+  if ((m = /^\w+\.(GET|POST|PUT|PATCH|DELETE|Any)\(\s*"([^"]+)"/.exec(text)) && m.index === 0) return { method: method(m[1] === "Any" ? "" : m[1]), path: m[2] };
+  if ((m = /Handle(?:Func)?\(\s*"(?:([A-Z]+)\s+)?(\/[^"]*)"/.exec(text)) && m.index === 0) return { method: method(m[1]), path: m[2] };
+  if ((m = /#\[(get|post|put|patch|delete)\("([^"]+)"/.exec(text)) && m.index === 0) return { method: method(m[1]), path: m[2] };
+  if ((m = /\[Http(Get|Post|Put|Patch|Delete)(?:\(\s*"([^"]*)")?/.exec(text)) && m.index === 0) return { method: method(m[1]), path: m[2] ?? "" };
+  if ((m = /export\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b/.exec(text)) && m.index === 0) {
     // Next.js App Router: app/(group)/users/[id]/route.ts serves /users/{id}.
     const route = /(?:^|\/)app\/(.*?)\/?route\.[cm]?[jt]sx?$/.exec(file);
     if (route) return { method: m[1], path: `/${route[1].split("/").filter((part) => !/^\(.*\)$/.test(part)).join("/")}` };
@@ -73,13 +224,12 @@ function httpProvider(text, file) {
 
 function httpConsumer(text) {
   let m;
-  if ((m = new RegExp(`\\bfetch\\(\\s*(${q})([^'"\`]+)\\1`).exec(text))) return { method: method(/method:\s*['"](\w+)/.exec(text)?.[1] ?? "GET"), path: m[2] };
-  if ((m = new RegExp(`(?:^|[^\\w$.])(?:${clients})\\.(get|post|put|patch|delete|head)\\s*\\(\\s*f?(${q})([^'"\`]+)\\2`).exec(text))) return { method: method(m[1]), path: m[3] };
-  if ((m = /\b(Get|Post|Put|Patch|Delete|GetFromJson|PostAsJson|PutAsJson|GetString)Async\(\s*\$?"([^"]+)"/.exec(text))) {
+  if ((m = new RegExp(`(?:^|[^\\w$.])(?:${clients})\\.(get|post|put|patch|delete|head)\\s*\\(\\s*f?(${q})([^'"\`]+)\\2`).exec(text)) && m.index === 0) return { method: method(m[1]), path: m[3] };
+  if ((m = /\b(Get|Post|Put|Patch|Delete|GetFromJson|PostAsJson|PutAsJson|GetString)Async\(\s*\$?"([^"]+)"/.exec(text)) && m.index === 0) {
     return { method: method(m[1].replace(/FromJson|AsJson|String/, "")), path: m[2] };
   }
-  if ((m = /http\.(Get|Post|Head)\(\s*"([^"]+)"/.exec(text))) return { method: method(m[1]), path: m[2] };
-  if ((m = /http\.NewRequest(?:WithContext)?\([^"]*"(GET|POST|PUT|PATCH|DELETE)"\s*,\s*"([^"]+)"/.exec(text))) return { method: m[1], path: m[2] };
+  if ((m = /http\.(Get|Post|Head)\(\s*"([^"]+)"/.exec(text)) && m.index === 0) return { method: method(m[1]), path: m[2] };
+  if ((m = /http\.NewRequest(?:WithContext)?\([^"]*"(GET|POST|PUT|PATCH|DELETE)"\s*,\s*"([^"]+)"/.exec(text)) && m.index === 0) return { method: m[1], path: m[2] };
   return null;
 }
 
@@ -90,180 +240,23 @@ const envReads = [
   /ENV\[['"]([A-Z][A-Z0-9_]+)['"]\]/g,
 ];
 
-function parseLine(repo, file, line, text) {
+const topicPattern = /[\w$]+\.(publish|emit|produce|subscribe|consume|on)\s*\(\s*(['"\x60])([\p{L}\p{N}\p{M}_.:/-]{3,})\2/gu;
+function namedObservations(at, text, code) {
   const rows = [];
-  const at = { repo, file, line };
-  const route = httpProvider(text, file);
-  if (route) rows.push({ ...at, kind: "http", role: "provider", ...route });
-  else {
-    const call = httpConsumer(text);
-    if (call) rows.push({ ...at, kind: "http", role: "consumer", ...call });
+  for (const pattern of envReads) {
+    for (const hit of text.matchAll(pattern)) {
+      if (code[hit.index] === text[hit.index]) rows.push({ ...at, column: hit.index + 1, kind: "env", role: "consumer", name: hit[1] });
+    }
   }
-  for (const pattern of envReads) for (const [, name] of text.matchAll(pattern)) rows.push({ ...at, kind: "env", role: "consumer", name });
-  if (envFile.test(file)) {
-    const name = /^\s*(?:-\s*)?(?:export\s+)?(?:ENV\s+)?([A-Z][A-Z0-9_]{2,})\s*[=:\s]/.exec(text)?.[1];
-    if (name) rows.push({ ...at, kind: "env", role: "provider", name });
+  if (envFile.test(at.file)) {
+    const name = /^\s*(?:-\s*)?(?:export\s+)?(?:ENV\s+)?([A-Z][A-Z0-9_]{2,})\s*[=:\s]/.exec(code)?.[1];
+    if (name) rows.push({ ...at, column: text.indexOf(name) + 1, kind: "env", role: "provider", name });
   }
-  const topic = new RegExp(`\\.(publish|emit|produce|subscribe|consume|on)\\(\\s*(${q})([\\w.:/-]{3,})\\2`).exec(text);
-  if (topic && (topic[1] !== "on" || /(socket|io|channel|bus|emitter|ws|nc|consumer|subscriber|pubsub|redis)\w*\.on\(/i.test(text))) {
-    rows.push({ ...at, kind: "topic", role: ["publish", "emit", "produce"].includes(topic[1]) ? "provider" : "consumer", name: topic[3] });
+  for (const hit of text.matchAll(topicPattern)) {
+    const [, action, , name] = hit;
+    if (code[hit.index] !== text[hit.index]) continue;
+    if (action === "on" && !/^(?:socket|io|channel|bus|emitter|ws|nc|consumer|subscriber|pubsub|redis)\w*\.on/i.test(hit[0])) continue;
+    rows.push({ ...at, column: hit.index + 1, kind: "topic", role: ["publish", "emit", "produce"].includes(action) ? "provider" : "consumer", name });
   }
   return rows;
-}
-
-// Parses `git grep -n` output for one repository.
-export function parseContracts(repo, output) {
-  const rows = [];
-  const prefixes = new Map();
-  for (const entry of output.split("\n")) {
-    const m = /^(.+?):(\d+):(.*)$/.exec(entry);
-    if (!m || m[3].length > 500 || testFile.test(m[1])) continue;
-    const [, file, line, text] = m;
-    if (/^\s*(\/\/|\*|\/\*|# |<!--)/.test(text)) continue;
-    // Controller-level prefixes apply to routes later in the same file.
-    const prefix = /@Controller\(\s*['"`]([^'"`]*)/.exec(text)?.[1] ?? /APIRouter\([^)]*prefix\s*=\s*['"]([^'"]*)/.exec(text)?.[1] ??
-      /^\s*\[Route\(\s*"([^"]*)"/.exec(text)?.[1];
-    if (prefix !== undefined) {
-      prefixes.set(file, prefix);
-      continue;
-    }
-    for (const row of parseLine(repo, file, Number(line), text)) {
-      if (row.spring && !prefixes.has(file) && row.method === "ANY") {
-        prefixes.set(file, row.path);
-        continue;
-      }
-      if (row.kind === "http") {
-        const normalized = normalizeRoute(row.role === "provider" && prefixes.has(file) ? join(prefixes.get(file), row.path) : row.path);
-        if (!normalized) continue;
-        Object.assign(row, normalized);
-      }
-      rows.push(row);
-    }
-  }
-  return rows;
-}
-
-const segments = (path) => path.split("/").filter(Boolean);
-function routeMatch(provider, consumer) {
-  const want = segments(consumer.path);
-  const have = segments(provider.path);
-  const same = (a, b) => a.length === b.length && a.every((part, i) => part === b[i] || part === "{}" || b[i] === "{}");
-  if (same(have, want)) return "exact";
-  // A router mounted under a prefix, such as app.use("/api", router), serves its routes below that prefix.
-  if (have.length >= 1 && want.length > have.length && same(have, want.slice(want.length - have.length))) return "suffix";
-  return null;
-}
-const methodFits = (provider, consumer) => provider.method === "ANY" || consumer.method === "ANY" || provider.method === consumer.method ||
-  provider.methods?.includes(consumer.method);
-const where = (row) => `${row.repo} ${row.file}:${row.line}`;
-const call = (row) => `${row.method} ${row.path} (${where(row)})`;
-
-function destination({ origin }) {
-  if (!origin) return "relative URL";
-  return /^\$?\{/.test(origin) ? `${origin} (base URL set in code)` : origin;
-}
-
-function byKey(rows, key) {
-  const groups = new Map();
-  for (const row of rows) groups.set(key(row), [...(groups.get(key(row)) ?? []), row]);
-  return [...groups].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
-}
-
-function groupLines(lines, groups, limit) {
-  for (const [name, list] of groups.slice(0, limit)) {
-    lines.push(`  ${name}: ${list.slice(0, 4).map(call).join(", ")}${list.length > 4 ? `, +${list.length - 4} more` : ""}`);
-  }
-  if (groups.length > limit) lines.push(`  +${groups.length - limit} more`);
-}
-
-function httpReport(rows, lines, scope) {
-  const providers = rows.filter((row) => row.kind === "http" && row.role === "provider");
-  const consumers = rows.filter((row) => row.kind === "http" && row.role === "consumer" && !row.external);
-  const external = rows.filter((row) => row.kind === "http" && row.role === "consumer" && row.external);
-  if (!providers.length && !consumers.length && !external.length) {
-    lines.push("HTTP: no routes or calls found.");
-    return;
-  }
-  const hosts = byKey(external, (row) => row.origin);
-  const matched = [];
-  let sameRepo = 0;
-  const missing = [];
-  const mismatched = [];
-  const used = new Set();
-  for (const consumer of consumers) {
-    const candidates = providers.map((provider) => ({ provider, match: routeMatch(provider, consumer) })).filter(({ match }) => match);
-    const fitting = candidates.filter(({ provider }) => methodFits(provider, consumer));
-    const best = fitting.find(({ match }) => match === "exact") ?? fitting[0];
-    if (best) {
-      used.add(best.provider);
-      if (best.provider.repo !== consumer.repo) matched.push({ consumer, ...best });
-      else sameRepo++;
-    } else if (candidates.length) mismatched.push({ consumer, methods: [...new Set(candidates.map(({ provider }) => `${provider.method} in ${provider.repo}`))] });
-    else missing.push(consumer);
-  }
-  lines.push(`HTTP: ${providers.length} routes, ${consumers.length} internal calls (${sameRepo} served in the same repo), ${external.length} external calls to ${hosts.length} hosts.`);
-  if (matched.length) {
-    lines.push(`Cross-repo calls with a matching route (${matched.length}):`);
-    for (const { consumer, provider, match } of matched.slice(0, 25)) {
-      lines.push(`  ${consumer.method} ${consumer.path}: ${where(consumer)} -> ${where(provider)}${match === "suffix" ? ` (route ${provider.path}; mount prefix not verified)` : ""}`);
-    }
-  }
-  if (mismatched.length) {
-    lines.push(`Calls whose path matches but method does not (${mismatched.length}):`);
-    for (const { consumer, methods } of mismatched.slice(0, 15)) lines.push(`  ${consumer.method} ${consumer.path}: ${where(consumer)}; routes have ${methods.join(", ")}`);
-  }
-  if (missing.length) {
-    lines.push(`Calls with no matching route in ${scope} (${missing.length}), by destination:`);
-    groupLines(lines, byKey(missing, destination), 12);
-  }
-  if (hosts.length) {
-    lines.push(`External hosts called (${hosts.length}):`);
-    groupLines(lines, hosts, 12);
-  }
-  const unused = providers.filter((provider) => !used.has(provider));
-  if (unused.length) {
-    const byRepo = new Map();
-    for (const provider of unused) byRepo.set(provider.repo, [...(byRepo.get(provider.repo) ?? []), provider]);
-    lines.push(`Routes not called from ${scope} (${unused.length}; may serve outside clients):`);
-    for (const [repo, list] of byRepo) lines.push(`  ${repo}: ${list.slice(0, 8).map((p) => `${p.method} ${p.path}`).join(", ")}${list.length > 8 ? `, +${list.length - 8} more` : ""}`);
-  }
-}
-
-function namedReport(rows, kind, heading, lines, scope) {
-  const names = new Map();
-  for (const row of rows.filter((entry) => entry.kind === kind)) {
-    if (!names.has(row.name)) names.set(row.name, { provider: new Set(), consumer: new Set() });
-    names.get(row.name)[row.role].add(row.repo);
-  }
-  const shared = [...names].filter(([, sides]) => new Set([...sides.provider, ...sides.consumer]).size > 1);
-  const orphan = [...names].filter(([, sides]) => sides.consumer.size && !sides.provider.size);
-  const unused = kind === "topic" ? [...names].filter(([, sides]) => sides.provider.size && !sides.consumer.size) : [];
-  // Env reads count as unset only when the scan saw an env, compose or Docker file to define them in.
-  const unset = kind === "env" && [...names.values()].some((sides) => sides.provider.size) ? orphan : [];
-  const list = (entries) => entries.slice(0, 15).map(([name]) => name).join(", ");
-  if (!shared.length && !(kind === "topic" ? orphan.length + unused.length : unset.length)) return;
-  lines.push(`${heading}: ${names.size} names.`);
-  if (shared.length) {
-    lines.push(`  Used by more than one repo (${shared.length}):`);
-    for (const [name, { provider, consumer }] of shared.slice(0, 20)) {
-      lines.push(`    ${name}: ${kind === "env" ? "defined" : "published"} in ${[...provider].join(", ") || "none"}; ${kind === "env" ? "read" : "consumed"} in ${[...consumer].join(", ") || "none"}`);
-    }
-  }
-  if (orphan.length && kind === "topic") lines.push(`  Consumed but never published in ${scope} (${orphan.length}): ${list(orphan)}`);
-  if (unused.length) lines.push(`  Published but never consumed in ${scope} (${unused.length}): ${list(unused)}`);
-  if (unset.length) lines.push(`  Read but never defined in env, compose or Docker files in ${scope} (${unset.length}): ${list(unset)}`);
-}
-
-// `scope` names what was scanned in the report: "the stack" or "this repo".
-export function contractReport(scans, scope = "the stack") {
-  const rows = scans.flatMap((scan) => scan.rows ?? []);
-  const what = scans.length === 1 ? scans[0].repo : `${scans.length} repos`;
-  const lines = [
-    `Contracts from a text scan of ${what}. Treat matches as leads; verify in code before relying on them.`,
-    `Scanned: ${scans.map((scan) => scan.error ? `${scan.repo} failed (${scan.error})` : `${scan.repo} ${scan.rows.length} rows${scan.truncated ? " (truncated)" : ""}`).join("; ")}`,
-  ];
-  httpReport(rows, lines, scope);
-  namedReport(rows, "env", "Environment variables", lines, scope);
-  namedReport(rows, "topic", "Message topics and events", lines, scope);
-  return lines.join("\n");
 }

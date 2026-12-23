@@ -77,8 +77,9 @@ const checkoutTools = ["+codemode", "+grep", "+find", "+ls", "+tool_search"];
 const commonArgs = ["--no-session", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files"];
 const extensionArgs = (dir, files) => files.flatMap((file) => ["-e", join(dir, file)]);
 const helperExecutable = () => process.env.ARMETIQ_STACK_HELPER_EXE ?? process.env.ARMETIQ_VAULT_EXE;
-const helperEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  /^(systemroot|windir|comspec|path|pathext|home|userprofile|appdata|localappdata|programdata|temp|tmp|tmpdir|ARMETIQ_STACK_TRUST_DIR|ARMETIQ_WSL_HOME)$/i.test(key)));
+const filteredEnv = (keys, allow) => Object.fromEntries(keys.filter(allow).map((key) => [key, process.env[key]]));
+const helperEnv = (keys = Object.keys(process.env)) => filteredEnv(keys, (key) =>
+  /^(systemroot|windir|comspec|path|pathext|home|userprofile|appdata|localappdata|programdata|temp|tmp|tmpdir|ARMETIQ_STACK_TRUST_DIR|ARMETIQ_WSL_HOME)$/i.test(key));
 const backendEnv = new Set([
   "ARMETIQ_WSL_DISTRO", "ARMETIQ_JULIA_LS_DEPOT", "ARMETIQ_ELIXIR_LIB", "MIX_HOME",
   ...Object.values(serverProfiles).flatMap(({ entryEnv, wslEntry }) => [entryEnv, wslEntry].filter(Boolean)),
@@ -88,14 +89,17 @@ function conversationId() {
   return /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) ? id : undefined;
 }
 // Do not give the checkout shell the coordinator's manifest, repo credentials, or raw provider keys.
-const localWorkerEnv = () => ({
-  ...helperEnv(),
-  ARMETIQ_CONVERSATION_ID: conversationId(),
-  ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    backendEnv.has(key.toUpperCase()) || /^(ProgramFiles(?:\(x86\))?|ProgramW6432|XDG_DATA_HOME|ARMETIQ_(?:STACK_(?:PI|HELPER_EXE|WORKER_SCRATCH)|PI_INSTALL|VAULT_EXE|CREDENTIAL_DIR|CONTEXT_LIMITS|AGENTS_FILE|SPEED_FILE|GRAPH_HELPER|LSP_TOOLS_DIR|PROCESS_OWNERS_DIR))$/i.test(key))),
-  ...(process.env.ARMETIQ_STACK_TRUST_DIR && { ARMETIQ_MEMORY_DIR: join(dirname(process.env.ARMETIQ_STACK_TRUST_DIR), "memory") }),
-  ARMETIQ_SUBAGENT_ROLE: "worker",
-});
+const localWorkerEnv = () => {
+  const keys = Object.keys(process.env);
+  return {
+    ...helperEnv(keys),
+    ARMETIQ_CONVERSATION_ID: conversationId(),
+    ...filteredEnv(keys, (key) =>
+      backendEnv.has(key.toUpperCase()) || /^(ProgramFiles(?:\(x86\))?|ProgramW6432|XDG_DATA_HOME|ARMETIQ_(?:STACK_(?:PI|HELPER_EXE|WORKER_SCRATCH)|PI_INSTALL|VAULT_EXE|CREDENTIAL_DIR|CONTEXT_LIMITS|AGENTS_FILE|SPEED_FILE|GRAPH_HELPER|LSP_TOOLS_DIR|PROCESS_OWNERS_DIR))$/i.test(key)),
+    ...(process.env.ARMETIQ_STACK_TRUST_DIR && { ARMETIQ_MEMORY_DIR: join(dirname(process.env.ARMETIQ_STACK_TRUST_DIR), "memory") }),
+    ARMETIQ_SUBAGENT_ROLE: "worker",
+  };
+};
 
 function checkoutArgs(scratch) {
   return [...commonArgs, "--tools", checkoutTools.join(","), "-e", "builtin:codemode", "-e", "builtin:tool-search", "-e", "builtin:mcp", ...extensionArgs(scratch, workerExtensions)];
@@ -198,18 +202,32 @@ export async function delegate({ members, ...assignment }, prompt, model, level,
   const observeAssistant = publish && ((usage) => publish({ workerId, phase: "assistant", ...usage }));
   publish?.({ workerId, phase: "started" });
   try {
-    if (assignment.lead && members?.length > 1) {
-      assignment.nestedMembers = await loadNestedMembers(assignment.member, members, assignment.addresses, signal);
-    }
+    const needsScope = assignment.lead && members?.length > 1;
+    const overlapScope = needsScope && assignment.member.target.kind === "local";
+    const readScope = (active) => loadNestedMembers(assignment.member, members, assignment.addresses, active);
+    if (needsScope && !overlapScope) assignment.nestedMembers = await readScope(signal);
     return await runPiWorker({
       ...await workerProcess(assignment, signal),
       // Lets the worker's browser and research requests reach the caller's UI (`run.ui`).
       onStart: (worker) => Object.assign(run, { worker, signal }),
       model,
       effort: level,
-      prepare: (worker) => workerCommand(worker, `/armetiq-stack-init ${JSON.stringify({
-        ...assignment, ...(publish && assignment.lead && { observeUsage: true }),
-      })}`, "The Pi worker rejected its checkout scope."),
+      prepare: async (worker) => {
+        if (overlapScope) {
+          // Start Pi after checkout validation, but don't send the task until its scope is installed.
+          const stopped = new AbortController();
+          void worker.closed.then(() => stopped.abort());
+          try {
+            assignment.nestedMembers = await readScope(AbortSignal.any([signal, stopped.signal]));
+          } catch (error) {
+            if (!signal.aborted && worker.error) throw new Error(worker.error);
+            throw error;
+          }
+        }
+        await workerCommand(worker, `/armetiq-stack-init ${JSON.stringify({
+          ...assignment, ...(publish && assignment.lead && { observeUsage: true }),
+        })}`, "The Pi worker rejected its checkout scope.");
+      },
       message: `Repository task:\n${prompt}`,
       signal,
       onReady: run.onReady,

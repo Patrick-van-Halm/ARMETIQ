@@ -17,32 +17,83 @@ ${followUpGuidance} Use ask for blocking decisions.
 For long tasks, update one line at phase changes: "${checkpointPrefix} goal; done; next; blockers; checks". Write "${checkpointPrefix} closed" when done or superseded. Newer instructions override notes. Continue approved work.
 Verify the requested outcome. Exercise runtime flows and relevant failures, not just static checks. Compare visual changes with matching before/after views (read with more). Fix and recheck failures in scope.`;
 
-export function restorePlanCheckpoint(messages, branch) {
-  const summary = messages.findIndex(({ role }) => role === "compactionSummary");
+// Pi appends context edits as new entries; the existing parent chain stays intact.
+// Retain only the prior leaf and the caller's derived state, not the branch array.
+export function trackContextBranch(rebuild, extend) {
+  let previousSession;
+  let previousLeaf;
+  let state;
+  return (session) => {
+    const leaf = session.getLeafEntry?.();
+    if (session !== previousSession || !leaf || (previousLeaf && session.getEntry(previousLeaf.id) !== previousLeaf)) {
+      state = rebuild(session.getBranch());
+    } else if (leaf !== previousLeaf) {
+      const entries = [];
+      let entry = leaf;
+      while (entry && entry !== previousLeaf) {
+        entries.push(entry);
+        entry = entry.parentId ? session.getEntry(entry.parentId) : undefined;
+      }
+      entries.reverse();
+      state = entry === previousLeaf ? extend(state, entries, session) : rebuild(entries);
+    }
+    previousSession = session;
+    previousLeaf = leaf;
+    return state;
+  };
+}
+
+function planCheckpointLine(entry) {
+  if (entry.type !== "message") return undefined;
+  const { message } = entry;
+  if (message.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error") return undefined;
+  const line = message.content.flatMap((block) => block.type === "text" ? block.text.split("\n") : [])
+    .findLast((text) => text.startsWith(checkpointPrefix))?.trim();
+  return line === checkpointPrefix ? undefined : line;
+}
+
+function findPlanCheckpoint(branch) {
   const compaction = branch.findLast(({ type }) => type === "compaction");
-  // Don't turn a summary-only request into an assistant prefill.
-  if (summary === -1 || !compaction || !messages.slice(summary + 1).some(({ role }) => role !== "system")) return messages;
+  if (!compaction) return undefined;
   const firstKept = branch.findIndex(({ id }) => id === compaction.firstKeptEntryId);
-  if (firstKept < 1) return messages;
+  if (firstKept < 1) return undefined;
 
   const edited = new Set();
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
     if (entry.type === "context_edit") edited.add(entry.targetId);
-    if (entry.type !== "message") continue;
-    const { message } = entry;
     // Don't resurrect a plan across a newer request already folded into the summary.
-    if (message.role === "user" && i < firstKept) break;
-    if (message.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error") continue;
-    const line = message.content.flatMap((block) => block.type === "text" ? block.text.split("\n") : [])
-      .findLast((text) => text.startsWith(checkpointPrefix))?.trim();
-    if (!line || line === checkpointPrefix) continue;
+    if (entry.type === "message" && entry.message.role === "user" && i < firstKept) break;
+    const line = planCheckpointLine(entry);
+    if (!line) continue;
     if (i >= firstKept || edited.has(entry.id) || line === `${checkpointPrefix} closed` || line.length > 1200) break;
     // Retain assistant provenance and chronology without replaying old tool calls or signatures.
-    const { api, provider, model, usage, timestamp } = message;
-    return messages.toSpliced(summary + 1, 0, {
-      role: "assistant", content: [{ type: "text", text: line }], api, provider, model, usage, timestamp, stopReason: "stop",
-    });
+    const { api, provider, model, usage, timestamp } = entry.message;
+    return { id: entry.id, line, provenance: { api, provider, model, usage, timestamp } };
   }
-  return messages;
+  return undefined;
+}
+
+export function planCheckpointRestorer() {
+  const checkpointFor = trackContextBranch(findPlanCheckpoint, (checkpoint, entries, session) => {
+    if (entries.some(({ type }) => type === "compaction")) return findPlanCheckpoint(session.getBranch());
+    // Without a fresh compaction, appends can only supersede or edit the old checkpoint.
+    if (checkpoint && entries.some((entry) =>
+      (entry.type === "context_edit" && entry.targetId === checkpoint.id) || planCheckpointLine(entry))) return undefined;
+    return checkpoint;
+  });
+  return (messages, session) => {
+    const summary = messages.findIndex(({ role }) => role === "compactionSummary");
+    if (summary === -1) return messages;
+    // Don't turn a summary-only request into an assistant prefill.
+    for (let i = summary + 1; i < messages.length; i++) {
+      if (messages[i].role === "system") continue;
+      const checkpoint = checkpointFor(session);
+      if (checkpoint) return messages.toSpliced(summary + 1, 0, {
+        role: "assistant", content: [{ type: "text", text: checkpoint.line }], ...checkpoint.provenance, stopReason: "stop",
+      });
+      break;
+    }
+    return messages;
+  };
 }

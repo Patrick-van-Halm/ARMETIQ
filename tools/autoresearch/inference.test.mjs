@@ -5,13 +5,30 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
+import { loginAccess } from "./host-login.mjs";
 import { PiWorker } from "../../src-tauri/src/pi-rpc-worker.js";
-import { codexRequestCeilingUsd, createCodexInferenceBridge, createInferenceBridge, createInferenceBudget, inferenceModel, inferenceTitle } from "./inference.mjs";
+import { codexRequestCeilingUsd, createCodexInferenceBridge, createInferenceBridge, createInferenceBudget, createTrialBudget, inferenceModel, inferenceTitle } from "./inference.mjs";
 
 const [provider, id] = inferenceModel.split("/");
 const model = { provider, id, api: "openai-codex-responses", contextWindow: 500000,
   cost: { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1 } };
 const sentinel = "offline-host-token";
+
+test("host login requests only read-only Codex access and rejects unscoped or stale replies", async () => {
+  const env = { ARMETIQ_VAULT_EXE: process.execPath, ARMETIQ_CREDENTIAL_DIR: tmpdir(), SystemRoot: tmpdir(), EXTRA: sentinel };
+  const valid = { type: "oauth", access: sentinel, expires: Date.now() + 600_000 };
+  const read = async (exe, request, scope) => {
+    assert.equal(exe, process.execPath);
+    assert.deepEqual(request, { op: "read", provider: "openai-codex" });
+    assert.deepEqual(scope, { SystemRoot: tmpdir(), ARMETIQ_CREDENTIAL_DIR: tmpdir(), ARMETIQ_VAULT_TERRA_READ_ONLY: "1" });
+    return valid;
+  };
+  assert.equal(await loginAccess(read, env), sentinel);
+  for (const reply of [null, { ...valid, refresh: "private" }, { ...valid, type: "api_key" },
+    { ...valid, expires: Date.now() + 360_000 }, { ...valid, access: "bad\nvalue" }]) {
+    await assert.rejects(loginAccess(async () => reply, env), /No valid access-only/);
+  }
+});
 const emptyRequest = { messages: [{ role: "user", content: "Check the dispatch." }] };
 const event = (request = emptyRequest) => ({ type: "extension_ui_request", method: "input", title: inferenceTitle,
   placeholder: JSON.stringify(request) });
@@ -33,6 +50,17 @@ test("host rejects control fields, oversized prompts and unsafe tool schemas bef
   ]) assert.deepEqual(await unwrap(bridge.reply(event(request))), { ok: false, code: "invalid_request" });
   assert.equal(bridge.reply({ ...event(), method: "select" }), undefined);
   assert.equal(bridge.stats().requests, 0);
+});
+
+test("only the host can select a shared cache route for continuation requests", async () => {
+  const routes = [];
+  const bridge = bridgeWith((_, __, options) => {
+    routes.push(options.sessionId);
+    return assistant([text("ok")]);
+  });
+  const request = { ...event(), sessionId: "untrusted" };
+  for (const route of [undefined, "chat", "chat"]) assert.ok((await unwrap(bridge.reply(request, route))).ok);
+  assert.deepEqual(routes, [undefined, "chat", "chat"]);
 });
 
 test("host supplies only fixed controls, returns inert tool requests, and reconciles usage from host rates", async () => {
@@ -81,6 +109,40 @@ test("a trial holds one shared in-flight allowance while each job stops on its o
   assert.deepEqual(await unwrap(first.reply(event())), { ok: false, code: "unavailable" });
   assert.equal((await unwrap(second.reply(event()))).ok, true);
   assert.equal(budget.stats().costUsd, first.stats().costUsd + second.stats().costUsd);
+});
+
+test("one serial trial queues its fourth concurrent request until a receipt frees capacity", async () => {
+  const budget = createTrialBudget(inferenceModel, 10);
+  const releases = Array.from({ length: 3 }, () => budget.reserve(codexRequestCeilingUsd));
+  assert.equal(budget.stats().reservedUsd, 7.89);
+  const waiting = budget.waitForRelease();
+  assert.ok(waiting);
+  assert.equal(budget.reserve(codexRequestCeilingUsd), undefined);
+  releases[0](0.01);
+  await waiting;
+  const fourth = budget.reserve(codexRequestCeilingUsd);
+  fourth(0.01);
+  releases[1]();
+  releases[2]();
+  assert.deepEqual(budget.stats(), { costUsd: 0.02, reservedUsd: 0, uncertainUsd: 5.26 });
+});
+
+test("parallel admission waits for receipts and never spends a missing receipt twice", async () => {
+  for (const missing of [false, true]) {
+    const budget = createInferenceBudget({ maxCostUsd: 0.6, queue: true });
+    const first = Promise.withResolvers();
+    const active = bridgeWith(() => ({ result: () => first.promise }), { budget });
+    let sent = 0;
+    const queued = bridgeWith(() => { sent++; return assistant([text("Queued")]); }, { budget });
+    const a = active.reply(event());
+    const b = queued.reply(event());
+    assert.equal(sent, 0);
+    first.resolve(missing ? null : await assistant([text("First")]).result());
+    await a;
+    assert.equal((await unwrap(b)).ok, !missing);
+    assert.equal(sent, Number(!missing));
+    assert.equal(budget.stats().reservedUsd, 0);
+  }
 });
 
 test("host times out a stalled stream, including when it ignores cancellation", async () => {

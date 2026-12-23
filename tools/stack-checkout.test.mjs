@@ -69,6 +69,14 @@ test("routes exact tool arguments to the selected checkout, lazily reusing only 
   assert.deepEqual(await router.call(members[0], "read", args), read);
   assert.deepEqual(launches, ["alpha", "beta", "alpha"]);
   assert.deepEqual(closed, ["alpha"]);
+
+  const queued = router.call(members[0], "read", args);
+  const ending = router.endTurn();
+  assert.deepEqual(await queued, read);
+  await ending;
+  assert.deepEqual(closed.sort(), ["alpha", "alpha", "beta"]);
+  assert.equal((await router.call(members[1], "read", args)).structuredContent.cwd, "beta");
+  assert.deepEqual(launches, ["alpha", "beta", "alpha", "beta"]);
 });
 
 test("checks each direct path, including aliases and tools that supply multiple paths", (t) => {

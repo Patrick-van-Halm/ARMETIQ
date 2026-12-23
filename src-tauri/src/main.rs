@@ -68,9 +68,9 @@ use std::{
 use runtime::PiProcess;
 use serde::Serialize;
 use session_store::{
-    app_data, archive_marker, archive_session, discard_empty_session_dir,
-    load_sessions, prune_unused_sessions, session_exists, session_is_archived, valid_id,
-    visible_sessions, workspace_sessions, worktrees_directory,
+    app_data, archive_marker, archive_session, discard_empty_session_dir, load_sessions,
+    prune_unused_sessions, session_exists, session_is_archived, valid_id, visible_sessions,
+    workspace_sessions, worktrees_directory,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 

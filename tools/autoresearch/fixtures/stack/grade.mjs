@@ -41,7 +41,7 @@ ${task.verify}
 process.stdout.write("contracts passed\\n");
 `], {
     cwd, input: JSON.stringify(urls.map((url, index) => [url, sources[index]])),
-    encoding: "utf8", timeout: 5000,
+    encoding: "utf8", timeout: 5000, windowsHide: true,
     env: { NODE_V8_COVERAGE: "", SystemRoot: process.env.SystemRoot ?? "" },
   });
   return exit === 0 && stdout.endsWith("contracts passed\n");

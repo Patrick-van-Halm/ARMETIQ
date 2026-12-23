@@ -245,7 +245,10 @@ fn dangling_single_worktree_requires_force_and_keeps_other_refs() {
     ));
     assert!(remove("different-branch", true).is_err());
     assert!(root.is_dir());
-    assert!(matches!(remove("feature", true), Ok(WorktreeRemoval::Removed)));
+    assert!(matches!(
+        remove("feature", true),
+        Ok(WorktreeRemoval::Removed)
+    ));
     assert!(!root.exists());
     checked_git(&main, &["rev-parse", "--verify", "HEAD"]).unwrap();
 }

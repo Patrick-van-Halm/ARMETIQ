@@ -6,7 +6,7 @@ import { reportDelivery } from "./background-reports.js";
 import { registerCodeGraph } from "./graph-tool.js";
 import { outputStyle } from "./output-style.js";
 import { armetiqGuide } from "./pi-knowledge.js";
-import { contractPatterns, contractReport, parseContracts } from "./stack-contracts.js";
+import { contractError, contractPatterns, contractReport, contractScan, selectContractProject } from "./stack-contracts.js";
 import { checkpointType, pullRequestSummary, recoverTasks } from "./stack-task-state.js";
 import { delegate, instructionsLimit, invokeHelper, loadRepositoryInstructions, outputLimit, problem, stackUsagePrefix, toolResult, traceRun } from "./stack-worker.js";
 import { durableWorker, publishWorker } from "./subagent-runtime.js";
@@ -150,24 +150,22 @@ export default function (pi, workspace) {
   });
 
   registerCodeGraph(pi, async (signal, project) => {
-    if (!repos) return { text: "Stack instructions were not loaded.", isError: true };
+    if (!repos) return contractError("Stack instructions were not loaded.");
     const active = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal;
-    const selected = project?.trim().toLowerCase();
-    const entries = Array.from(repos).filter(([repo, { member }]) =>
-      !selected || repo.toLowerCase() === selected || member.label?.toLowerCase() === selected || repo.toLowerCase().endsWith(`:${selected}`));
-    if (!entries.length) return { text: "No stack repository matches that project.", isError: true };
-    const scan = async ([repo, { member }]) => {
+    if (active.aborted) return contractError("Contract scan cancelled.");
+    const selection = selectContractProject(project, [...repos.keys()]);
+    if (selection.error) return contractError(selection.error);
+    const scans = await Promise.all(selection.ids.map(async (repo) => {
       try {
-        const reply = await invokeHelper(member, "search", active, contractPatterns);
-        if (reply.isError) return { repo, error: reply.text.slice(0, 200) };
-        return { repo, rows: parseContracts(repo, reply.text), truncated: reply.text.endsWith("[Output truncated]") };
-      } catch (error) {
-        return { repo, error: problem(error) };
+        const reply = await invokeHelper(repos.get(repo).member, "search", active, contractPatterns);
+        return reply.isError ? { repo, error: true } : contractScan(repo, reply.text);
+      } catch {
+        return { repo, error: true };
       }
-    };
-    const scans = await Promise.all(entries.map(scan));
-    return { text: contractReport(scans), isError: scans.every((entry) => entry.error) };
-  });
+    }));
+    if (active.aborted) return contractError("Contract scan cancelled.");
+    return contractReport(scans, project?.trim() ? "selected stack project only" : "all selected stack projects");
+  }, { repos: () => repos, checkout: (member, signal) => invokeHelper(member, "checkout", signal) });
 
   // Running and queued repo workers, so the run stays open until each reports and Stop can end them.
   const jobs = new Set();

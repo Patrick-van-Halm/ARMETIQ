@@ -12,8 +12,9 @@ import { setupProject } from "./projects.mjs";
 import { setupResearch } from "./research.mjs";
 import { setupStack } from "./stack.mjs";
 import { observe } from "./usage.mjs";
-import { setupTool } from "./tools/index.mjs";
-import { runtimeIdentity, sandboxLaunch, stageRuntime, validateTree } from "./sandbox-runtime.mjs";
+import { needsGraphHelper, setupTool } from "./tools/index.mjs";
+import { drain, runtimeIdentity, sandboxLaunch, stageRelay, stageRuntime, validateTree } from "./sandbox-runtime.mjs";
+import { graphToolNames } from "./graph-variants.mjs";
 import { toolGrade } from "./tool-metrics.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -41,16 +42,16 @@ export async function plan(split, directory = source, model = "openai-codex/gpt-
   }
   evaluator.push("../../src-tauri/src/pi-rpc-worker.js", "../../src-tauri/src/name-session.js");
   const jobs = jobsFor(split, pack);
-  const nativeGraph = jobs.some(job => job.mode === "architecture" || (execution === "sandboxed" &&
+  const nativeGraph = jobs.some(job => needsGraphHelper(job.mode) || (execution === "sandboxed" &&
     (job.suite === "stack" || ["repo_work", "repo_steer", "checkout_mcp"].includes(job.target))));
-  if (execution === "sandboxed") evaluator.push("../sandboxed/child-process.mjs");
+  if (execution === "sandboxed") evaluator.push("../sandboxed/child-process.mjs", "../../src-tauri/src/provider-auth.js");
   const helper = process.env.ARMETIQ_VAULT_EXE;
   const graphHelperHash = nativeGraph && helper
     ? createHash("sha256").update(await readFile(helper)).digest("hex") : null;
   return {
     execution, ...(execution === "sandboxed" && { runtime: process.env.ARMETIQ_PI_NODE ? await runtimeIdentity() : null }),
     ...(nativeGraph && { graphHelperHash }),
-    model, split, pack, datasetVersion: "6", extensionsDir,
+    model, split, pack, datasetVersion: "8", extensionsDir,
     caseCount: jobs.length / rounds, rounds, attempts: jobs.length,
     extensionHash: await fingerprint(extensionsDir, (await readdir(extensionsDir)).filter(extensionFile)),
     datasetAndGraderHash: await fingerprint(here, evaluator), jobs,
@@ -59,7 +60,7 @@ export async function plan(split, directory = source, model = "openai-codex/gpt-
 
 async function stageWorkers(dir, scratch) {
   await mkdir(scratch);
-  await Promise.all((await readdir(dir)).filter(extensionFile).map(name => name === "web-html.js"
+  await drain((await readdir(dir)).filter(extensionFile).map(name => name === "web-html.js"
     ? build({ entryPoints: [join(dir, name)], outfile: join(scratch, name), bundle: true, format: "esm", platform: "node" })
     : copyFile(join(dir, name), join(scratch, name))));
 }
@@ -69,6 +70,19 @@ async function sessionDirectory(root) {
   const session = join(root, "sessions", randomUUID());
   await mkdir(session, { recursive: true });
   return session;
+}
+
+async function stackTools(extensionsDir) {
+  let marker;
+  try {
+    marker = await readFile(join(extensionsDir, "graph-variant.js"), "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return "repo_work,repo_steer,code_graph,codemode";
+  }
+  const variant = /^export default "(grouped|individual)";\n$/.exec(marker)?.[1];
+  if (!variant) throw new Error("Invalid graph variant marker.");
+  return ["repo_work", "repo_steer", ...graphToolNames(variant), "codemode"].join(",");
 }
 
 async function launchOptions(fixture, root, extensionsDir, executable, sandboxed) {
@@ -96,7 +110,7 @@ async function launchOptions(fixture, root, extensionsDir, executable, sandboxed
     "name-session.js", join(here, "fixtures/catalog-observer.js")]);
   const args = ["--no-session", "--session-dir", session, "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--no-prompt-templates",
     ...(stack ? ["--no-builtin-tools", "--no-approve"] : ["-e", "builtin:tool-search"]),
-    "--tools", fixture.tools ?? (stack ? "repo_work,repo_steer,code_graph,codemode" : "+codemode,+grep,+find,+ls"), "-e", "builtin:codemode",
+    "--tools", fixture.tools ?? (stack ? await stackTools(extensionsDir) : "+codemode,+grep,+find,+ls"), "-e", "builtin:codemode",
     ...[...extensions].flatMap(name => ["-e", resolve(extensionsDir, name)]), ...(fixture.extraArgs ?? [])];
   return { args, env };
 }
@@ -104,7 +118,12 @@ async function launchOptions(fixture, root, extensionsDir, executable, sandboxed
 export async function prompt(fixture, root, { model, extensionsDir, sandboxed, beforePrompt }, executable) {
   const options = await launchOptions(fixture, root, extensionsDir, executable, sandboxed);
   const launch = sandboxed ? await sandboxLaunch({ ...options, root, executable }) : { ...options, executable };
-  const telemetry = observe({ target: fixture.target, titleExpected: launch.env.ARMETIQ_SUBAGENT_ROLE !== "worker" });
+  const { ARMETIQ_GRAPH_HELPER, ARMETIQ_GRAPH_TUNNEL, ARMETIQ_SERVER_BRIDGE } = launch.env;
+  const telemetry = observe({
+    target: fixture.target, expectedActions: fixture.expectedActions,
+    nativeGraph: Boolean(ARMETIQ_GRAPH_HELPER || (ARMETIQ_GRAPH_TUNNEL && ARMETIQ_SERVER_BRIDGE)),
+    titleExpected: launch.env.ARMETIQ_SUBAGENT_ROLE !== "worker",
+  });
   let failure;
   let verdict;
   const worker = new PiWorker({ ...launch, cwd: fixture.cwd, onRecord(event) {
@@ -185,21 +204,25 @@ export async function attempt(job, batch, executable, exercises, bridge) {
   if (!["external", "sandboxed"].includes(batch.execution)) throw new Error("Explicit execution mode required.");
   const acquire = typeof bridge === "function" ? bridge : undefined;
   if (sandboxed !== Boolean(bridge)) throw new Error("Sandboxed attempts require an isolated inference bridge.");
-  let beforePrompt;
-  if (acquire) {
-    bridge = undefined;
-    beforePrompt = async () => {
+  const started = performance.now();
+  const timing = {};
+  if (acquire) bridge = undefined;
+  async function beforePrompt() {
+    const ready = performance.now();
+    timing.setupMs = ready - started;
+    if (acquire) {
       bridge = await acquire();
       if (!bridge) throw new Error("Sandboxed attempt cancelled before prompt.");
-    };
+    }
+    timing.admissionMs = performance.now() - ready;
   }
   const root = await checkoutRoot();
   let fixture;
   try {
     const extensionsDir = sandboxed ? join(root, "extensions") : batch.extensionsDir;
     if (sandboxed) {
-      await stageWorkers(batch.extensionsDir, extensionsDir);
-      executable = await stageRuntime(root, job, "inference.js");
+      [executable] = await drain([stageRuntime(root, job, "inference.js"), stageWorkers(batch.extensionsDir, extensionsDir)]);
+      await stageRelay(root);
     }
     if (job.suite === "tools") fixture = await setupTool(job, root, extensionsDir, executable, await sessionDirectory(root), sandboxed);
     else if (job.suite === "projects") fixture = await setupProject(job.case, root, sandboxed);
@@ -218,13 +241,17 @@ export async function attempt(job, batch, executable, exercises, bridge) {
     }
     const correct = await fixture.verify(answer, metrics);
     const row = { ...job, ...metrics, execution: batch.execution, promptStarted: true, correct };
-    return { ...row, passed: toolGrade(job, row) };
+    timing.promptMs = metrics.promptMs;
+    return { ...row, timing, passed: toolGrade(job, row) };
   } finally {
     try {
       bridge?.close();
       await fixture?.dispose?.();
     } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 10 });
+      if (timing.promptMs !== undefined) {
+        timing.finishMs = performance.now() - started - timing.setupMs - timing.admissionMs - timing.promptMs;
+      }
     }
   }
 }

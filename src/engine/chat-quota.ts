@@ -132,15 +132,52 @@ export function invalidateChatQuota(quota: ChatQuota, settings: ModelSettings) {
     : disableQuotaRecovery(quota);
 }
 
-export function recoverableChatQuota(state: SessionView): ChatQuota | null {
+function currentFailure(state: SessionView): ChatQuota | null {
   const quota = state.chatQuota;
-  return quota?.confirmed &&
+  return quota &&
     !quota.recoveryDisabled &&
     !state.run &&
     !state.stopping &&
     !state.modelSettingsError &&
     sameQuotaSelection(quota, state.modelSettings)
     ? quota
+    : null;
+}
+
+export function recoverableChatQuota(state: SessionView) {
+  const failure = currentFailure(state);
+  return failure?.confirmed ? failure : null;
+}
+
+export function networkErrorMessage(error: string) {
+  if (
+    /\b(?:ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|connection timed out|request timed out)\b/i.test(
+      error,
+    )
+  )
+    return "The connection timed out. Check your connection and try again.";
+  if (
+    /\b(?:ECONNRESET|EPIPE|UND_ERR_SOCKET|socket hang up|socket connection was closed unexpectedly)\b/i.test(
+      error,
+    )
+  )
+    return "The connection closed before the reply finished.";
+  if (
+    /\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|fetch failed|failed to fetch|network error)\b/i.test(
+      error,
+    )
+  )
+    return "Couldn’t reach the provider. Check your connection and try again.";
+  return null;
+}
+
+export function retryableNetworkReply(state: SessionView) {
+  const failure = currentFailure(state);
+  return failure &&
+    !failure.confirmed &&
+    failure.message === state.error &&
+    networkErrorMessage(failure.message)
+    ? failure
     : null;
 }
 

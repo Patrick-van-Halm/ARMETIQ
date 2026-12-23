@@ -126,7 +126,9 @@ fn stack_and_linked_groups_browse_and_save_shared_user_files() {
     fs::create_dir(&repo).unwrap();
     fs::create_dir_all(&group).unwrap();
     fs::create_dir(main.join("notes")).unwrap();
-    let member = serde_json::json!({"path": repo, "label": "repo", "target": {"kind": "local"}});
+    let member = serde_json::json!({
+        "path": repo, "common": repo.join(".git"), "label": "repo", "target": {"kind": "local"}
+    });
     fs::write(
         main.join("stack.json"),
         serde_json::json!({"id": id, "name": "Stack", "members": [&member]}).to_string(),

@@ -2,14 +2,17 @@
 // execution; only the system messages sent with each request change. Every byte here is resent on
 // every model turn, so descriptions say only what changes the model's choice or call.
 
+import { projectGraphAvailable } from "./tool-exposure.js";
+
 const ruleParts = [
+  ["code_graph", "code_graph for contracts and project links. For direct packages, use section=dependencies to find declaring manifests, aliases and lockfile versions; use file reads for transitive dependencies. For changed symbols and Git impact use section=changes, scope staged (HEAD to index) or unstaged (index to worktree); filter a single file with query, not path. Use section=imports for direct file edges, impact for transitive edges, trace for call paths. Check diagnostics before inferring absence"],
   ["code", "code for symbols, references and call sites (include the defining file); a complete rename preview shows affected code, so review it then apply without separate lookups"], [null, "grep first for logs, text and regex (context 0–2, limit 1–50)"], [null, "find for globs"], [null, "ls for directory entries"],
   [null, "read for file contents (pattern for matching blocks of one known file)"], ["project_info", "project_info for languages, scripts and the test command"],
   ["git", "git for status, diff (inspect uncommitted patches), log and show (never shell lookups)"], ["check", process.env.ARMETIQ_SUBAGENT_ROLE === "worker"
     ? "check for configured tests, builds, lint or literal argv (program + args); never guess a checker"
     : "check for scripts needing exit status, tests, builds and lint (program + args); never guess a checker"],
 ];
-export const readRule = (active = []) => `Choose by evidence: ${ruleParts.filter(([tool]) => !tool || active.includes(tool)).map(([, part]) => part).join(", ")}, bash for shell commands requiring exact stdout. Never list, search or view files through the shell. Reuse unchanged results in context; read only missing ranges.`;
+export const readRule = (active = []) => `Choose by evidence: ${ruleParts.filter(([tool]) => !tool || active.includes(tool)).map(([tool, part]) => tool === "code_graph" && !projectGraphAvailable() ? "code_graph section=contracts lists HTTP routes, client calls with external hosts, environment variables and message topics together. Omit query for an inventory; narrow or page only when needed" : part).join(", ")}, bash for shell commands requiring exact stdout. Never list, search or view files through the shell. Reuse unchanged results in context; read only missing ranges.`;
 export const scopeRule = "Read affected code first. Fix the cause with the smallest complete change. Prefer existing code, standard libraries, native features, then installed dependencies. Preserve validation, security, accessibility and unrelated work.";
 export const testRule = "Run required checks. For a bug fix, first ask: would any existing test fail on the original code? If yes, leave test files unchanged, even for extra edge cases. If no, add the smallest useful regression test. Honor explicit test requests.";
 // Each model turn resends the whole context, so fewer turns cost fewer tokens and less time.
@@ -48,7 +51,7 @@ const descriptions = new Map([
   ["read", `${readLead}.`],
   ["bash", "Run a program for its output and exit code. For exact stdout (including test output), use this tool. Not for file lookup or edits. If clipped, read the saved log."],
   ["edit", "Replace exact text in existing files. Each edits[].oldText must match its original file exactly once and not overlap another; keep it short. Put every change in one call; edits[].path targets another file."],
-  ["write", "Create or overwrite a whole file; parent folders are created. Use edit for changes to an existing file."],
+  ["write", "Create or overwrite a whole file, including missing parent folders. Success confirms the write; no separate existence check needed. Use edit for changes to existing files."],
   ["tool_search", "Load tools listed under More tools, or MCP tools, by name or topic. Matches become callable directly from the next call."],
 ]);
 

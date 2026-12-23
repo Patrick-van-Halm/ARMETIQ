@@ -156,6 +156,11 @@ export type SessionView = {
   historyParts: unknown[][] | null;
   sessionTokens: number | null;
   contextTokens: number | null;
+  compacting: boolean;
+  afterCompact: Extract<
+    ModelSettingsChange,
+    { kind: "model" | "agent" }
+  > | null;
   autoCompaction: "running" | "finished" | "failed" | "cancelled" | null;
   lastMessageAt: number | null;
   /** When the user last sent a message; the session list orders by this only. */
@@ -223,7 +228,6 @@ export type Model = SessionView & {
     | "restore"
     | "start"
     | "settings"
-    | "summarize"
     | "worktree"
     | "session-history"
     | null;
@@ -244,6 +248,8 @@ export const emptySession: SessionView = {
   historyParts: null,
   sessionTokens: null,
   contextTokens: null,
+  compacting: false,
+  afterCompact: null,
   autoCompaction: null,
   lastMessageAt: null,
   lastUserMessageAt: 0,
@@ -350,7 +356,12 @@ export function canChangeSession(state: Model): boolean {
 }
 
 export function canUseSession(state: Model): boolean {
-  return canChangeSession(state) && !state.run && !state.dialogs.length;
+  return (
+    canChangeSession(state) &&
+    !state.compacting &&
+    !state.run &&
+    !state.dialogs.length
+  );
 }
 
 export function isBlankSession(state: Model, checkout?: string): boolean {
@@ -382,6 +393,8 @@ export function canCompose(state: Model): boolean {
       state.session.ready &&
       !state.session.setup &&
       canChangeSession(state) &&
+      !state.compacting &&
+      !state.afterCompact &&
       !state.dialogs.length &&
       (state.modelSettings
         ? state.modelSettings.active

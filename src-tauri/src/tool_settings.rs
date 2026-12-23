@@ -177,9 +177,9 @@ pub(crate) fn stack_scopes_have_settings(
     indices: impl Iterator<Item = usize>,
 ) -> Result<bool, String> {
     let prefs = preferences(data)?;
-    Ok(indices.map(|index| stack_scope(id, index)).any(|scope| {
-        prefs.overrides.contains_key(&scope) || prefs.project_skills.contains(&scope)
-    }))
+    Ok(indices
+        .map(|index| stack_scope(id, index))
+        .any(|scope| prefs.overrides.contains_key(&scope) || prefs.project_skills.contains(&scope)))
 }
 
 fn enabled(prefs: &Preferences, scope: &str, inherits: Option<&str>, path: &Path) -> bool {

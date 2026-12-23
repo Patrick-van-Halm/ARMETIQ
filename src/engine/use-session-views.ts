@@ -10,7 +10,11 @@ import { sessionBrowserProfile } from "../browser/browser-profile";
 import { sentSelection } from "../models/model-choice";
 import { afterModelRefresh } from "../models/model-refresh";
 import { autoContinueEnabled } from "../settings/auto-continue-setting";
-import { type ChatQuota, recoverableChatQuota } from "./chat-quota";
+import {
+  type ChatQuota,
+  recoverableChatQuota,
+  retryableNetworkReply,
+} from "./chat-quota";
 import {
   firstLoopStep,
   type LoopPlan,
@@ -186,6 +190,7 @@ export function useSessionViews(
           previous.unread !== view.unread ||
           previous.dialogs !== view.dialogs ||
           previous.stopping !== view.stopping ||
+          previous.compacting !== view.compacting ||
           previous.run !== view.run
         )
           update((state) => ({ ...state }));
@@ -225,6 +230,8 @@ export function useSessionViews(
         !view.session?.connected ||
         !view.session.ready ||
         view.run ||
+        view.compacting ||
+        view.afterCompact ||
         view.steeringId ||
         view.dialogs.length ||
         !message?.trim()
@@ -336,16 +343,18 @@ export function useSessionViews(
       void dispatchPrompt(current.current, "queue");
   }
 
-  async function continueAfterLimit(quota: ChatQuota, automatic = false) {
+  async function continueReply(failure: ChatQuota, automatic = false) {
     const eligible = (s: Model) =>
       canCompose(s) &&
       !s.steeringId &&
-      recoverableChatQuota(s) === quota &&
+      (failure.confirmed
+        ? recoverableChatQuota(s) === failure
+        : !automatic && retryableNetworkReply(s) === failure) &&
       (!automatic ||
         (autoContinueEnabled() &&
-          quota.auto &&
-          quota.resetsAt !== null &&
-          Date.now() >= quota.resetsAt));
+          failure.auto &&
+          failure.resetsAt !== null &&
+          Date.now() >= failure.resetsAt));
     if (!eligible(current.current)) return false;
     await afterModelRefresh();
     const s = current.current;
@@ -644,6 +653,7 @@ export function useSessionViews(
         const view = getSessionView(id);
         return (
           view?.run ||
+          view?.compacting ||
           view?.dialogs.length ||
           (view?.session?.connected && !view.session.ready)
         );
@@ -731,7 +741,7 @@ export function useSessionViews(
     startLoop,
     setLoopPlan: (loopPlan: LoopPlan) => update((s) => ({ ...s, loopPlan })),
     sendPrompt,
-    continueAfterLimit,
+    continueReply,
     steerPrompt,
     sendSteer,
     editSteer,
