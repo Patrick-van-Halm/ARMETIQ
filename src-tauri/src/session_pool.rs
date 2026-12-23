@@ -148,9 +148,10 @@ fn prepare_restore(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let data = app_data(app)?;
-    if let Some((workspace, Some(id))) = restore_workspace(&data, None)? {
+    if let Some((workspace, id)) = restore_workspace(&data, None)? {
         state.require_workspace_available(&workspace)?;
-        state.spare = Some(start(app, &workspace, Some(id))?);
+        // If there is no session to resume, warm the spare that workspace opening would fill.
+        state.spare = Some(start(app, &workspace, id)?);
     }
     Ok(())
 }
